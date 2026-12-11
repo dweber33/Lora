@@ -1,7 +1,9 @@
-"""Multi-modal LoRA training engine for Image (SD1.5/SDXL/Flux), Text (LLM/QLoRA), and Voice (Whisper/SpeechT5/Orpheus)."""
+"""Multi-modal LoRA training engine for Image (SD1.5/SDXL/Flux), Text (LLM/QLoRA), and Voice (Whisper/SpeechT5)."""
 
 from __future__ import annotations
 
+import gc
+import hashlib
 import json
 import math
 import random
@@ -13,12 +15,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from PIL import Image
+from PIL import Image, ImageDraw, ImageOps
 
 from lora_studio.core.config import TrainingConfig
 from lora_studio.core.dataset import scan_dataset
 from lora_studio.core.presets import Modality, ModelFamily, get_model_spec
-from lora_studio.core.text_dataset import scan_text_dataset
+from lora_studio.core.text_dataset import TextExample, scan_text_dataset
 from lora_studio.core.voice_dataset import scan_voice_dataset
 
 EVENT_PREFIX = "__LORA_EVENT__:"
@@ -48,8 +50,8 @@ def parse_event_line(line: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-def _is_cancelled(cancel_flag: Optional[Path]) -> bool:
-    return bool(cancel_flag and cancel_flag.exists())
+def _flag_set(flag: Optional[Path]) -> bool:
+    return bool(flag and flag.exists())
 
 
 def _save_run_metadata(
@@ -69,14 +71,10 @@ def _save_run_metadata(
         "completed_at": datetime.now(timezone.utc).isoformat(),
         **summary_extra,
     }
-    (out_dir / "training_summary.json").write_text(
-        json.dumps(summary, indent=2),
-        encoding="utf-8",
-    )
+    (out_dir / "training_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
 
 def _count_dataset_items(config: TrainingConfig) -> Tuple[int, str]:
-    """Return (item_count, human_summary) for the active modality."""
     modality = config.get_modality()
     if modality == Modality.IMAGE:
         ds = scan_dataset(config.dataset_dir, target_resolution=config.resolution, trigger_word=config.trigger_word)
@@ -92,122 +90,74 @@ def _count_dataset_items(config: TrainingConfig) -> Tuple[int, str]:
     return ds.clip_count, f"{ds.clip_count} audio clip(s) ({ds.transcribed_count} transcribed, {ds.total_duration_sec:.1f}s)"
 
 
-def _run_dry_run(config: TrainingConfig, cancel_flag: Optional[Path] = None) -> int:
-    """Fast, zero-VRAM practice run across Image, Text, or Voice datasets."""
-    modality = config.get_modality()
-    emit_event("stage", stage=f"Scanning {modality.value} dataset (Practice Dry-Run)...")
-    item_count, desc = _count_dataset_items(config)
-    if item_count == 0:
-        emit_event("error", message=f"No readable {modality.value} training items found in '{config.dataset_dir}'.")
-        return 1
+def extract_diffusers_lora_state_dict(model: Any) -> Dict[str, Any]:
+    """Extract PEFT LoRA weights and convert keys to Diffusers/ComfyUI/A1111 format (no `.default.`)."""
+    from diffusers.utils import convert_state_dict_to_diffusers
+    from peft.utils import get_peft_model_state_dict
 
-    out_dir = config.project_output_path()
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    total_steps = max(12, min(40, config.estimate_total_steps(item_count)))
-    epochs = max(1, config.epochs)
-    steps_per_epoch = max(1, math.ceil(total_steps / epochs))
-
-    emit_event("log", message=f"Practice Dry-Run started ({modality.value.upper()}) on {desc}. Simulating {total_steps} steps...")
-    emit_event("stage", stage=f"Training {modality.value.title()} LoRA (Practice Dry-Run)")
-
-    # Modality-realistic loss scales
-    if modality == Modality.IMAGE:
-        start_loss, floor_loss, jitter = 0.28, 0.045, 0.012
-    elif modality == Modality.TEXT:
-        start_loss, floor_loss, jitter = 1.95, 0.58, 0.055
-    else:
-        start_loss, floor_loss, jitter = 1.45, 0.34, 0.045
-
-    rng = random.Random(config.seed)
-    start_time = time.monotonic()
-    losses: List[float] = []
-    checkpoints: List[str] = []
-
-    for step in range(1, total_steps + 1):
-        if _is_cancelled(cancel_flag):
-            emit_event("cancelled", message="Training stopped by user during Practice Dry-Run.")
-            return 0
-
-        time.sleep(0.05)
-        progress_ratio = step / total_steps
-        epoch = min(epochs, ((step - 1) // steps_per_epoch) + 1)
-
-        base_loss = (start_loss - floor_loss) * math.exp(-2.1 * progress_ratio) + floor_loss
-        loss = max(0.02, base_loss + rng.uniform(-jitter, jitter))
-        losses.append(loss)
-
-        lr = config.learning_rate * (0.5 * (1.0 + math.cos(math.pi * progress_ratio)))
-        elapsed = time.monotonic() - start_time
-        eta = max(0.0, (elapsed / step) * (total_steps - step))
-
-        emit_event(
-            "progress",
-            step=step,
-            total_steps=total_steps,
-            epoch=epoch,
-            total_epochs=epochs,
-            loss=round(loss, 5),
-            lr=lr,
-            eta_seconds=round(eta, 1),
-        )
-
-        if step % steps_per_epoch == 0 and config.save_every_n_epochs > 0:
-            if epoch % config.save_every_n_epochs == 0 and epoch < epochs:
-                ckpt_file = out_dir / f"{config.project_name}_epoch{epoch:02d}_dryrun.txt"
-                ckpt_file.write_text(
-                    f"Dry-run {modality.value} checkpoint at epoch {epoch}, step {step}, loss {loss:.5f}\n",
-                    encoding="utf-8",
-                )
-                checkpoints.append(str(ckpt_file))
-                emit_event("checkpoint", path=str(ckpt_file), epoch=epoch, step=step)
-
-    final_note = out_dir / f"{config.project_name}_DRY_RUN_README.txt"
-    final_note.write_text(
-        f"This folder was created by LoRA Studio's Practice / Dry-Run Mode ({modality.value.upper()}).\n"
-        "Turn off 'Practice / Dry-Run Mode' to train a real GPU LoRA adapter.\n",
-        encoding="utf-8",
-    )
-    _save_run_metadata(
-        out_dir,
-        config,
-        {
-            "dry_run": True,
-            "items": item_count,
-            "total_steps": total_steps,
-            "final_loss": round(losses[-1], 5) if losses else None,
-            "checkpoints": checkpoints,
-            "output_file": str(final_note),
-        },
-    )
-    emit_event(
-        "completed",
-        output_dir=str(out_dir),
-        output_file=str(final_note),
-        final_loss=round(losses[-1], 5) if losses else 0.0,
-        dry_run=True,
-    )
-    return 0
+    peft_state = get_peft_model_state_dict(model)
+    return convert_state_dict_to_diffusers(peft_state)
 
 
-def _check_ml_imports(modality: Modality) -> Tuple[bool, List[str]]:
-    required = ["torch", "peft", "transformers", "safetensors"]
-    if modality == Modality.IMAGE:
-        required.extend(["torchvision", "diffusers"])
-    missing: List[str] = []
-    for mod in required:
-        try:
-            __import__(mod)
-        except ImportError:
-            missing.append(mod)
-    return (len(missing) == 0, missing)
+def encode_multiturn_example(
+    tokenizer: Any,
+    messages: List[Dict[str, str]],
+    max_seq_length: int,
+) -> Optional[Dict[str, List[int]]]:
+    """Tokenize single- or multi-turn chats masking every non-assistant token with -100.
+
+    Returns None if no assistant target tokens remain within `max_seq_length` (drops overlong prompts).
+    """
+    use_chat_tpl = hasattr(tokenizer, "apply_chat_template") and bool(getattr(tokenizer, "chat_template", None))
+    eos = getattr(tokenizer, "eos_token", "") or ""
+
+    def _render_prefix(turns: List[Dict[str, str]], add_gen_prompt: bool) -> str:
+        if use_chat_tpl:
+            return tokenizer.apply_chat_template(turns, tokenize=False, add_generation_prompt=add_gen_prompt)
+        parts: List[str] = []
+        for msg in turns:
+            role = msg["role"].capitalize()
+            parts.append(f"{role}: {msg['content']}")
+        rendered = "\n".join(parts)
+        if add_gen_prompt:
+            return f"{rendered}\nAssistant: " if rendered else "Assistant: "
+        return f"{rendered}{eos}"
+
+    full_text = _render_prefix(messages, add_gen_prompt=False)
+    full_ids: List[int] = list(tokenizer(full_text, add_special_tokens=False).input_ids)
+    if len(full_ids) > max_seq_length:
+        full_ids = full_ids[:max_seq_length]
+
+    if len(full_ids) < 2:
+        return None
+
+    labels = [-100] * len(full_ids)
+    for idx, msg in enumerate(messages):
+        if msg.get("role") != "assistant":
+            continue
+        before_str = _render_prefix(messages[:idx], add_gen_prompt=True)
+        after_str = _render_prefix(messages[: idx + 1], add_gen_prompt=False)
+        start = len(tokenizer(before_str, add_special_tokens=False).input_ids)
+        end = len(tokenizer(after_str, add_special_tokens=False).input_ids)
+        if start >= len(full_ids):
+            break
+        clamped_end = min(end, len(full_ids))
+        for pos in range(start, clamped_end):
+            labels[pos] = full_ids[pos]
+
+    # Drop overlong examples where no real assistant tokens fit inside the window
+    supervised = sum(1 for tok in labels if tok != -100)
+    if supervised < 2:
+        return None
+
+    return {"input_ids": full_ids, "labels": labels}
 
 
-def _build_lr_lambda(
-    scheduler_name: str,
-    warmup_steps: int,
-    total_steps: int,
-) -> Callable[[int], float]:
+# =============================================================================
+# SHARED UNIFIED TRAINING LOOP
+# =============================================================================
+
+def _build_lr_lambda(scheduler_name: str, warmup_steps: int, total_steps: int) -> Callable[[int], float]:
     warmup = max(0, warmup_steps)
     total = max(1, total_steps)
 
@@ -251,16 +201,285 @@ def _select_device_and_dtype(config: TrainingConfig):
     return device, weight_dtype
 
 
+def _run_training_loop(
+    *,
+    config: TrainingConfig,
+    out_dir: Path,
+    dataloader: Any,
+    trainable_params: List[Any],
+    forward_step: Callable[[Any], Any],
+    save_fn: Callable[[Path], None],
+    use_grad_scaler: bool,
+    cancel_flag: Optional[Path] = None,
+    save_cancel_flag: Optional[Path] = None,
+    sample_fn: Optional[Callable[[Path, int], None]] = None,
+) -> Tuple[str, int, float, List[str]]:
+    """Shared gradient-accumulation loop for Image, Text, and Voice LoRA training.
+
+    Returns (status: 'completed'|'cancelled'|'saved_and_stopped', global_step, final_loss, checkpoints).
+    """
+    import torch
+
+    steps_per_epoch = max(1, math.ceil(len(dataloader) / max(1, config.gradient_accumulation_steps)))
+    total_steps = steps_per_epoch * config.epochs
+
+    optimizer = torch.optim.AdamW(trainable_params, lr=config.learning_rate, weight_decay=1e-2)
+    lr_scheduler = torch.optim.lr_scheduler.LambdaLR(
+        optimizer,
+        lr_lambda=_build_lr_lambda(config.lr_scheduler, config.lr_warmup_steps, total_steps),
+    )
+    scaler = torch.amp.GradScaler("cuda", enabled=use_grad_scaler)
+
+    global_step = 0
+    accum_loss = 0.0
+    accum_count = 0
+    checkpoints: List[str] = []
+    final_loss = 0.0
+    start_time = time.monotonic()
+
+    for epoch in range(1, config.epochs + 1):
+        for batch_idx, batch in enumerate(dataloader):
+            if _flag_set(save_cancel_flag):
+                emit_event("stage", stage=f"Stopping & saving LoRA at epoch {epoch}, step {global_step}...")
+                save_fn(out_dir)
+                return ("saved_and_stopped", global_step, final_loss, checkpoints)
+            if _flag_set(cancel_flag):
+                emit_event("cancelled", message=f"Training stopped by user at epoch {epoch}, step {global_step}.")
+                return ("cancelled", global_step, final_loss, checkpoints)
+
+            loss = forward_step(batch)
+            scaled_loss = loss / max(1, config.gradient_accumulation_steps)
+            if use_grad_scaler:
+                scaler.scale(scaled_loss).backward()
+            else:
+                scaled_loss.backward()
+
+            accum_loss += float(loss.detach().item())
+            accum_count += 1
+
+            should_step = (
+                (batch_idx + 1) % max(1, config.gradient_accumulation_steps) == 0
+                or (batch_idx + 1) == len(dataloader)
+            )
+            if should_step:
+                if use_grad_scaler:
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(trainable_params, config.max_grad_norm)
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    torch.nn.utils.clip_grad_norm_(trainable_params, config.max_grad_norm)
+                    optimizer.step()
+
+                lr_scheduler.step()
+                optimizer.zero_grad(set_to_none=True)
+
+                global_step += 1
+                final_loss = accum_loss / max(1, accum_count)
+                accum_loss, accum_count = 0.0, 0
+                elapsed = time.monotonic() - start_time
+                eta = max(0.0, (elapsed / global_step) * max(0, total_steps - global_step))
+
+                emit_event(
+                    "progress",
+                    step=global_step,
+                    total_steps=total_steps,
+                    epoch=epoch,
+                    total_epochs=config.epochs,
+                    loss=round(final_loss, 5),
+                    lr=optimizer.param_groups[0]["lr"],
+                    eta_seconds=round(eta, 1),
+                )
+
+        if config.save_every_n_epochs > 0 and epoch % config.save_every_n_epochs == 0 and epoch < config.epochs:
+            ckpt_dir = out_dir / f"checkpoint_epoch_{epoch:02d}"
+            ckpt_dir.mkdir(parents=True, exist_ok=True)
+            save_fn(ckpt_dir)
+            checkpoints.append(str(ckpt_dir))
+            emit_event("checkpoint", path=str(ckpt_dir), epoch=epoch, step=global_step)
+            if sample_fn is not None:
+                try:
+                    sample_fn(out_dir / "samples", epoch)
+                except Exception as exc:
+                    emit_event("log", message=f"Warning: checkpoint sample preview failed: {exc}")
+
+    return ("completed", global_step, final_loss, checkpoints)
+
+
+# =============================================================================
+# PRACTICE / DRY-RUN MODE (ALL MODALITIES)
+# =============================================================================
+
+def _run_dry_run(
+    config: TrainingConfig,
+    cancel_flag: Optional[Path] = None,
+    save_cancel_flag: Optional[Path] = None,
+) -> int:
+    modality = config.get_modality()
+    emit_event("stage", stage=f"Scanning {modality.value} dataset (Practice Dry-Run)...")
+    item_count, desc = _count_dataset_items(config)
+    if item_count == 0:
+        emit_event("error", message=f"No readable {modality.value} training items found in '{config.dataset_dir}'.")
+        return 1
+
+    out_dir = config.create_run_output_path()
+
+    total_steps = max(12, min(40, config.estimate_total_steps(item_count)))
+    epochs = max(1, config.epochs)
+    steps_per_epoch = max(1, math.ceil(total_steps / epochs))
+
+    emit_event("log", message=f"Practice Dry-Run started ({modality.value.upper()}) on {desc}. Output: {out_dir}")
+    emit_event("stage", stage=f"Training {modality.value.title()} LoRA (Practice Dry-Run)")
+
+    if modality == Modality.IMAGE:
+        start_loss, floor_loss, jitter = 0.28, 0.045, 0.012
+    elif modality == Modality.TEXT:
+        start_loss, floor_loss, jitter = 1.95, 0.58, 0.055
+    else:
+        start_loss, floor_loss, jitter = 1.45, 0.34, 0.045
+
+    rng = random.Random(config.seed)
+    start_time = time.monotonic()
+    losses: List[float] = []
+    checkpoints: List[str] = []
+    stopped_and_saved = False
+
+    for step in range(1, total_steps + 1):
+        if _flag_set(save_cancel_flag):
+            stopped_and_saved = True
+            emit_event("stage", stage="Stopping & saving dry-run snapshot...")
+            break
+        if _flag_set(cancel_flag):
+            emit_event("cancelled", message="Training stopped by user during Practice Dry-Run.")
+            return 0
+
+        time.sleep(0.04)
+        progress_ratio = step / total_steps
+        epoch = min(epochs, ((step - 1) // steps_per_epoch) + 1)
+
+        base_loss = (start_loss - floor_loss) * math.exp(-2.1 * progress_ratio) + floor_loss
+        loss = max(0.02, base_loss + rng.uniform(-jitter, jitter))
+        losses.append(loss)
+
+        lr = config.learning_rate * (0.5 * (1.0 + math.cos(math.pi * progress_ratio)))
+        elapsed = time.monotonic() - start_time
+        eta = max(0.0, (elapsed / step) * (total_steps - step))
+
+        emit_event(
+            "progress",
+            step=step,
+            total_steps=total_steps,
+            epoch=epoch,
+            total_epochs=epochs,
+            loss=round(loss, 5),
+            lr=lr,
+            eta_seconds=round(eta, 1),
+        )
+
+        if step % steps_per_epoch == 0 and config.save_every_n_epochs > 0:
+            if epoch % config.save_every_n_epochs == 0 and epoch < epochs:
+                ckpt_file = out_dir / f"{config.safe_project_slug()}_epoch{epoch:02d}_dryrun.txt"
+                ckpt_file.write_text(
+                    f"Dry-run {modality.value} checkpoint at epoch {epoch}, step {step}, loss {loss:.5f}\n",
+                    encoding="utf-8",
+                )
+                checkpoints.append(str(ckpt_file))
+                emit_event("checkpoint", path=str(ckpt_file), epoch=epoch, step=step)
+
+                if modality == Modality.IMAGE and config.sample_prompts:
+                    samples_dir = out_dir / "samples"
+                    samples_dir.mkdir(parents=True, exist_ok=True)
+                    sample_img = samples_dir / f"epoch_{epoch:02d}_sample_01.png"
+                    im = Image.new("RGB", (384, 384), color=(24, 38, 66))
+                    draw = ImageDraw.Draw(im)
+                    draw.text((18, 24), f"Dry-Run Preview (Epoch {epoch})", fill=(241, 245, 249))
+                    draw.text((18, 56), config.sample_prompts[0][:44], fill=(147, 197, 253))
+                    im.save(sample_img)
+                    emit_event("sample", path=str(sample_img), epoch=epoch, prompt=config.sample_prompts[0])
+
+    final_note = out_dir / f"{config.safe_project_slug()}_DRY_RUN_README.txt"
+    final_note.write_text(
+        f"This run folder was created by LoRA Studio's Practice / Dry-Run Mode ({modality.value.upper()}).\n"
+        "Turn off 'Practice / Dry-Run Mode' to train a real GPU LoRA adapter.\n",
+        encoding="utf-8",
+    )
+    _save_run_metadata(
+        out_dir,
+        config,
+        {
+            "dry_run": True,
+            "stopped_early_saved": stopped_and_saved,
+            "items": item_count,
+            "total_steps": len(losses),
+            "final_loss": round(losses[-1], 5) if losses else None,
+            "checkpoints": checkpoints,
+            "output_file": str(final_note),
+        },
+    )
+    emit_event(
+        "completed",
+        output_dir=str(out_dir),
+        output_file=str(final_note),
+        final_loss=round(losses[-1], 5) if losses else 0.0,
+        dry_run=True,
+        stopped_early_saved=stopped_and_saved,
+    )
+    return 0
+
+
+def _check_ml_imports(config: TrainingConfig) -> Tuple[bool, List[str]]:
+    modality = config.get_modality()
+    required = ["torch", "peft", "transformers", "safetensors"]
+    if modality == Modality.IMAGE:
+        required.extend(["torchvision", "diffusers"])
+    if config.use_4bit_qlora:
+        required.append("bitsandbytes")
+    missing: List[str] = []
+    for mod in required:
+        try:
+            __import__(mod)
+        except ImportError:
+            missing.append(mod)
+    return (len(missing) == 0, missing)
+
+
 # =============================================================================
 # 1. IMAGE LORA TRAINER (SD 1.5, SDXL, FLUX)
 # =============================================================================
 
-def _run_image_training(config: TrainingConfig, cancel_flag: Optional[Path] = None) -> int:
+def _pack_flux_latents(latents, batch_size: int, channels: int, height: int, width: int):
+    """Self-contained 2x2 patch packing for Flux latents (avoids private Diffusers APIs)."""
+    latents = latents.view(batch_size, channels, height // 2, 2, width // 2, 2)
+    latents = latents.permute(0, 2, 4, 1, 3, 5)
+    return latents.reshape(batch_size, (height // 2) * (width // 2), channels * 4)
+
+
+def _unpack_flux_latents(latents, height: int, width: int, channels: int):
+    batch_size = latents.shape[0]
+    latents = latents.view(batch_size, height // 2, width // 2, channels, 2, 2)
+    latents = latents.permute(0, 3, 1, 4, 2, 5)
+    return latents.reshape(batch_size, channels, height, width)
+
+
+def _prepare_flux_img_ids(height_patches: int, width_patches: int, device, dtype):
+    import torch
+
+    ids = torch.zeros(height_patches, width_patches, 3, device=device, dtype=dtype)
+    ids[..., 1] = torch.arange(height_patches, device=device, dtype=dtype)[:, None]
+    ids[..., 2] = torch.arange(width_patches, device=device, dtype=dtype)[None, :]
+    return ids.reshape(height_patches * width_patches, 3)
+
+
+def _run_image_training(
+    config: TrainingConfig,
+    cancel_flag: Optional[Path] = None,
+    save_cancel_flag: Optional[Path] = None,
+) -> int:
     import torch
     import torch.nn.functional as F
+    from peft import LoraConfig
     from torch.utils.data import DataLoader, Dataset
     from torchvision import transforms
-    from peft import LoraConfig
 
     ds_summary = scan_dataset(
         config.dataset_dir,
@@ -272,17 +491,17 @@ def _run_image_training(config: TrainingConfig, cancel_flag: Optional[Path] = No
         return 1
 
     device, weight_dtype = _select_device_and_dtype(config)
+    use_grad_scaler = device.type == "cuda" and weight_dtype == torch.float16
     model_family = config.get_model_family()
     model_spec = get_model_spec(model_family)
-    out_dir = config.project_output_path()
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = config.create_run_output_path()
 
     emit_event(
         "log",
         message=(
             f"Starting {model_spec.name} Image LoRA training on {device} "
-            f"(dtype={weight_dtype}, rank={config.lora_rank}, alpha={config.lora_alpha}, "
-            f"res={config.resolution}px, images={ds_summary.image_count})."
+            f"(dtype={weight_dtype}, grad_scaler={use_grad_scaler}, rank={config.lora_rank}, "
+            f"res={config.resolution}px, images={ds_summary.image_count}, out={out_dir})."
         ),
     )
 
@@ -310,8 +529,14 @@ def _run_image_training(config: TrainingConfig, cancel_flag: Optional[Path] = No
         def __getitem__(self, idx: int) -> Dict[str, Any]:
             item = self.items[idx]
             with Image.open(item.image_path) as im:
-                pixel_values = self.transform(im.convert("RGB"))
-            return {"pixel_values": pixel_values, "caption": item.caption.strip() or self.default_caption}
+                # Fix EXIF orientation on phone portrait photos before cropping/training!
+                rgb = ImageOps.exif_transpose(im).convert("RGB")
+                pixel_values = self.transform(rgb)
+            return {
+                "idx": idx,
+                "pixel_values": pixel_values,
+                "caption": item.caption.strip() or self.default_caption,
+            }
 
     dataset = ImageCaptionDataset(
         ds_summary.items,
@@ -321,12 +546,11 @@ def _run_image_training(config: TrainingConfig, cancel_flag: Optional[Path] = No
         random_flip=config.random_flip,
     )
     dataloader = DataLoader(dataset, batch_size=config.batch_size, shuffle=True, drop_last=False)
-    steps_per_epoch = max(1, math.ceil(len(dataloader) / max(1, config.gradient_accumulation_steps)))
-    total_steps = steps_per_epoch * config.epochs
 
     emit_event("stage", stage=f"Loading {model_spec.short_name} base model...")
     base_source = config.base_model.strip()
     is_single_file = Path(base_source).is_file() and base_source.lower().endswith((".safetensors", ".ckpt"))
+    sample_fn: Optional[Callable[[Path, int], None]] = None
 
     if model_family == ModelFamily.SD15:
         from diffusers import DDPMScheduler, StableDiffusionPipeline
@@ -346,6 +570,7 @@ def _run_image_training(config: TrainingConfig, cancel_flag: Optional[Path] = No
         unet.requires_grad_(False)
         if config.gradient_checkpointing:
             unet.enable_gradient_checkpointing()
+
         unet.add_adapter(
             LoraConfig(
                 r=config.lora_rank,
@@ -355,11 +580,44 @@ def _run_image_training(config: TrainingConfig, cancel_flag: Optional[Path] = No
             )
         )
         trainable_model = unet
-        save_fn = lambda path: StableDiffusionPipeline.save_lora_weights(
-            save_directory=str(path),
-            unet_lora_layers={k: v for k, v in unet.state_dict().items() if "lora" in k},
-            safe_serialization=True,
-        )
+
+        def save_fn(path: Path) -> None:
+            StableDiffusionPipeline.save_lora_weights(
+                save_directory=str(path),
+                unet_lora_layers=extract_diffusers_lora_state_dict(unet),
+                safe_serialization=True,
+            )
+
+        def forward_step(batch: Dict[str, Any]):
+            pixel_values = batch["pixel_values"].to(device, dtype=vae.dtype)
+            captions = list(batch["caption"])
+            with torch.no_grad():
+                latents = vae.encode(pixel_values).latent_dist.sample()
+                scaling = getattr(vae.config, "scaling_factor", 0.18215)
+                latents = (latents * scaling).to(dtype=weight_dtype)
+                tokens = tokenizer(
+                    captions, padding="max_length", truncation=True, max_length=tokenizer.model_max_length, return_tensors="pt"
+                ).input_ids.to(device)
+                encoder_hidden_states = text_encoder(tokens)[0].to(dtype=weight_dtype)
+            noise = torch.randn_like(latents)
+            timesteps = torch.randint(0, noise_scheduler.config.num_train_timesteps, (latents.shape[0],), device=device, dtype=torch.long)
+            noisy_latents = noise_scheduler.add_noise(latents, noise, timesteps)
+            model_pred = unet(noisy_latents, timesteps, encoder_hidden_states).sample
+            return F.mse_loss(model_pred.float(), noise.float(), reduction="mean")
+
+        if config.sample_prompts:
+            def _sample_sd15(samples_dir: Path, epoch: int) -> None:
+                samples_dir.mkdir(parents=True, exist_ok=True)
+                unet.eval()
+                pipe.to(device)
+                with torch.no_grad():
+                    for idx, prompt in enumerate(config.sample_prompts[:3], start=1):
+                        img = pipe(prompt, num_inference_steps=20, generator=torch.Generator(device=device).manual_seed(config.seed)).images[0]
+                        p = samples_dir / f"epoch_{epoch:02d}_sample_{idx:02d}.png"
+                        img.save(p)
+                        emit_event("sample", path=str(p), epoch=epoch, prompt=prompt)
+                unet.train()
+            sample_fn = _sample_sd15
 
     elif model_family == ModelFamily.SDXL:
         from diffusers import DDPMScheduler, StableDiffusionXLPipeline
@@ -382,6 +640,7 @@ def _run_image_training(config: TrainingConfig, cancel_flag: Optional[Path] = No
         unet.requires_grad_(False)
         if config.gradient_checkpointing:
             unet.enable_gradient_checkpointing()
+
         unet.add_adapter(
             LoraConfig(
                 r=config.lora_rank,
@@ -391,26 +650,86 @@ def _run_image_training(config: TrainingConfig, cancel_flag: Optional[Path] = No
             )
         )
         trainable_model = unet
-        save_fn = lambda path: StableDiffusionXLPipeline.save_lora_weights(
-            save_directory=str(path),
-            unet_lora_layers={k: v for k, v in unet.state_dict().items() if "lora" in k},
-            safe_serialization=True,
-        )
+
+        def save_fn(path: Path) -> None:
+            StableDiffusionXLPipeline.save_lora_weights(
+                save_directory=str(path),
+                unet_lora_layers=extract_diffusers_lora_state_dict(unet),
+                safe_serialization=True,
+            )
+
+        def forward_step(batch: Dict[str, Any]):
+            pixel_values = batch["pixel_values"].to(device, dtype=vae.dtype)
+            captions = list(batch["caption"])
+            with torch.no_grad():
+                latents = vae.encode(pixel_values).latent_dist.sample()
+                scaling = getattr(vae.config, "scaling_factor", 0.13025)
+                latents = (latents * scaling).to(dtype=weight_dtype)
+                t1 = tokenizer(captions, padding="max_length", truncation=True, max_length=tokenizer.model_max_length, return_tensors="pt").input_ids.to(device)
+                t2 = tokenizer_2(captions, padding="max_length", truncation=True, max_length=tokenizer_2.model_max_length, return_tensors="pt").input_ids.to(device)
+                enc1 = text_encoder(t1, output_hidden_states=True).hidden_states[-2]
+                enc2_out = text_encoder_2(t2, output_hidden_states=True)
+                prompt_embeds = torch.cat([enc1, enc2_out.hidden_states[-2]], dim=-1).to(dtype=weight_dtype)
+                pooled = enc2_out[0]
+            bsz = latents.shape[0]
+            noise = torch.randn_like(latents)
+            timesteps = torch.randint(0, noise_scheduler.config.num_train_timesteps, (bsz,), device=device, dtype=torch.long)
+            noisy_latents = noise_scheduler.add_noise(latents, noise, timesteps)
+            time_ids = torch.tensor(
+                [[config.resolution, config.resolution, 0, 0, config.resolution, config.resolution]] * bsz,
+                device=device,
+                dtype=weight_dtype,
+            )
+            model_pred = unet(
+                noisy_latents,
+                timesteps,
+                prompt_embeds,
+                added_cond_kwargs={"text_embeds": pooled.to(dtype=weight_dtype), "time_ids": time_ids},
+            ).sample
+            return F.mse_loss(model_pred.float(), noise.float(), reduction="mean")
+
+        if config.sample_prompts:
+            def _sample_sdxl(samples_dir: Path, epoch: int) -> None:
+                samples_dir.mkdir(parents=True, exist_ok=True)
+                unet.eval()
+                with torch.no_grad():
+                    for idx, prompt in enumerate(config.sample_prompts[:3], start=1):
+                        img = pipe(prompt, num_inference_steps=20, generator=torch.Generator(device=device).manual_seed(config.seed)).images[0]
+                        p = samples_dir / f"epoch_{epoch:02d}_sample_{idx:02d}.png"
+                        img.save(p)
+                        emit_event("sample", path=str(p), epoch=epoch, prompt=prompt)
+                unet.train()
+            sample_fn = _sample_sdxl
 
     elif model_family == ModelFamily.FLUX:
         from diffusers import FluxPipeline
 
         pipe = FluxPipeline.from_pretrained(base_source, torch_dtype=weight_dtype)
+        # Pre-cache text embeddings and unload T5-XXL + CLIP before placing Flux Transformer on GPU!
+        emit_event("stage", stage="Pre-caching Flux text embeddings & unloading T5-XXL...")
+        pipe.text_encoder.to(device, dtype=weight_dtype)
+        pipe.text_encoder_2.to(device, dtype=weight_dtype)
+        cached_prompts: Dict[int, Tuple[Any, Any, Any]] = {}
+        with torch.no_grad():
+            for idx, item in enumerate(ds_summary.items):
+                cap = item.caption.strip() or config.trigger_word or "photo"
+                p_emb, pool_emb, t_ids = pipe.encode_prompt(prompt=[cap], prompt_2=[cap], device=device)
+                cached_prompts[idx] = (p_emb.cpu(), pool_emb.cpu(), t_ids.cpu())
+
+        pipe.text_encoder.to("cpu")
+        pipe.text_encoder_2.to("cpu")
+        del pipe.text_encoder, pipe.text_encoder_2
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
         vae = pipe.vae.to(device, dtype=weight_dtype)
         transformer = pipe.transformer.to(device, dtype=weight_dtype)
         vae.requires_grad_(False)
         transformer.requires_grad_(False)
-        pipe.text_encoder.requires_grad_(False)
-        pipe.text_encoder_2.requires_grad_(False)
-        pipe.text_encoder.to(device, dtype=weight_dtype)
-        pipe.text_encoder_2.to(device, dtype=weight_dtype)
         if config.gradient_checkpointing:
             transformer.enable_gradient_checkpointing()
+
         transformer.add_adapter(
             LoraConfig(
                 r=config.lora_rank,
@@ -420,11 +739,49 @@ def _run_image_training(config: TrainingConfig, cancel_flag: Optional[Path] = No
             )
         )
         trainable_model = transformer
-        save_fn = lambda path: FluxPipeline.save_lora_weights(
-            save_directory=str(path),
-            transformer_lora_layers={k: v for k, v in transformer.state_dict().items() if "lora" in k},
-            safe_serialization=True,
-        )
+
+        def save_fn(path: Path) -> None:
+            FluxPipeline.save_lora_weights(
+                save_directory=str(path),
+                transformer_lora_layers=extract_diffusers_lora_state_dict(transformer),
+                safe_serialization=True,
+            )
+
+        def forward_step(batch: Dict[str, Any]):
+            pixel_values = batch["pixel_values"].to(device, dtype=vae.dtype)
+            idxs = [int(i) for i in batch["idx"]]
+            with torch.no_grad():
+                latents = vae.encode(pixel_values).latent_dist.sample()
+                scaling = getattr(vae.config, "scaling_factor", 0.3611)
+                shift = getattr(vae.config, "shift_factor", 0.1159) or 0.0
+                latents = ((latents - shift) * scaling).to(dtype=weight_dtype)
+            prompt_embeds = torch.cat([cached_prompts[i][0] for i in idxs], dim=0).to(device, dtype=weight_dtype)
+            pooled_embeds = torch.cat([cached_prompts[i][1] for i in idxs], dim=0).to(device, dtype=weight_dtype)
+            text_ids = cached_prompts[idxs[0]][2].to(device, dtype=weight_dtype)
+
+            bsz, ch, h, w = latents.shape
+            noise = torch.randn_like(latents)
+            sigmas = torch.rand((bsz, 1, 1, 1), device=device, dtype=weight_dtype)
+            noisy_latents = (1.0 - sigmas) * latents + sigmas * noise
+            packed = _pack_flux_latents(noisy_latents, bsz, ch, h, w)
+            img_ids = _prepare_flux_img_ids(h // 2, w // 2, device, weight_dtype)
+            guidance = (
+                torch.full((bsz,), 3.5, device=device, dtype=weight_dtype)
+                if getattr(transformer.config, "guidance_embeds", False)
+                else None
+            )
+            pred = transformer(
+                hidden_states=packed,
+                timestep=sigmas.view(bsz),
+                guidance=guidance,
+                pooled_projections=pooled_embeds,
+                encoder_hidden_states=prompt_embeds,
+                txt_ids=text_ids,
+                img_ids=img_ids,
+            ).sample
+            unpacked = _unpack_flux_latents(pred, h, w, ch)
+            target = noise - latents
+            return F.mse_loss(unpacked.float(), target.float(), reduction="mean")
     else:
         emit_event("error", message=f"Unsupported image model family: {config.model_family}")
         return 1
@@ -433,141 +790,31 @@ def _run_image_training(config: TrainingConfig, cancel_flag: Optional[Path] = No
     for p in lora_params:
         p.data = p.data.to(torch.float32)
 
-    optimizer = torch.optim.AdamW(lora_params, lr=config.learning_rate, weight_decay=1e-2)
-    lr_scheduler = torch.optim.lr_scheduler.LambdaLR(
-        optimizer,
-        lr_lambda=_build_lr_lambda(config.lr_scheduler, config.lr_warmup_steps, total_steps),
-    )
-
     emit_event("stage", stage=f"Training {model_spec.short_name} LoRA...")
     trainable_model.train()
 
-    global_step = 0
-    accum_loss = 0.0
-    accum_count = 0
-    checkpoints: List[str] = []
-    final_loss = 0.0
-    start_time = time.monotonic()
+    status, global_step, final_loss, checkpoints = _run_training_loop(
+        config=config,
+        out_dir=out_dir,
+        dataloader=dataloader,
+        trainable_params=lora_params,
+        forward_step=forward_step,
+        save_fn=save_fn,
+        use_grad_scaler=use_grad_scaler,
+        cancel_flag=cancel_flag,
+        save_cancel_flag=save_cancel_flag,
+        sample_fn=sample_fn,
+    )
+    if status == "cancelled":
+        return 0
 
-    for epoch in range(1, config.epochs + 1):
-        for batch_idx, batch in enumerate(dataloader):
-            if _is_cancelled(cancel_flag):
-                emit_event("cancelled", message=f"Training stopped by user at epoch {epoch}, step {global_step}.")
-                return 0
+    if status == "completed":
+        emit_event("stage", stage="Saving final Image LoRA (.safetensors)...")
+        save_fn(out_dir)
 
-            pixel_values = batch["pixel_values"].to(device, dtype=vae.dtype)
-            captions = list(batch["caption"])
-
-            with torch.no_grad():
-                latents = vae.encode(pixel_values).latent_dist.sample()
-                scaling = getattr(vae.config, "scaling_factor", 0.18215)
-                shift = getattr(vae.config, "shift_factor", 0.0) or 0.0
-                latents = ((latents - shift) * scaling).to(dtype=weight_dtype)
-
-            noise = torch.randn_like(latents)
-            bsz = latents.shape[0]
-
-            if model_family == ModelFamily.SD15:
-                timesteps = torch.randint(0, noise_scheduler.config.num_train_timesteps, (bsz,), device=device, dtype=torch.long)
-                noisy_latents = noise_scheduler.add_noise(latents, noise, timesteps)
-                tokens = tokenizer(
-                    captions, padding="max_length", truncation=True, max_length=tokenizer.model_max_length, return_tensors="pt"
-                ).input_ids.to(device)
-                with torch.no_grad():
-                    encoder_hidden_states = text_encoder(tokens)[0].to(dtype=weight_dtype)
-                model_pred = trainable_model(noisy_latents, timesteps, encoder_hidden_states).sample
-                target = noise
-            elif model_family == ModelFamily.SDXL:
-                timesteps = torch.randint(0, noise_scheduler.config.num_train_timesteps, (bsz,), device=device, dtype=torch.long)
-                noisy_latents = noise_scheduler.add_noise(latents, noise, timesteps)
-                with torch.no_grad():
-                    t1 = tokenizer(captions, padding="max_length", truncation=True, max_length=tokenizer.model_max_length, return_tensors="pt").input_ids.to(device)
-                    t2 = tokenizer_2(captions, padding="max_length", truncation=True, max_length=tokenizer_2.model_max_length, return_tensors="pt").input_ids.to(device)
-                    enc1 = text_encoder(t1, output_hidden_states=True).hidden_states[-2]
-                    enc2_out = text_encoder_2(t2, output_hidden_states=True)
-                    prompt_embeds = torch.cat([enc1, enc2_out.hidden_states[-2]], dim=-1).to(dtype=weight_dtype)
-                    pooled = enc2_out[0]
-                time_ids = torch.tensor(
-                    [[config.resolution, config.resolution, 0, 0, config.resolution, config.resolution]] * bsz,
-                    device=device,
-                    dtype=weight_dtype,
-                )
-                model_pred = trainable_model(
-                    noisy_latents,
-                    timesteps,
-                    prompt_embeds,
-                    added_cond_kwargs={"text_embeds": pooled.to(dtype=weight_dtype), "time_ids": time_ids},
-                ).sample
-                target = noise
-            else:
-                with torch.no_grad():
-                    prompt_embeds, pooled_embeds, text_ids = pipe.encode_prompt(prompt=captions, prompt_2=captions, device=device)
-                sigmas = torch.rand((bsz, 1, 1, 1), device=device, dtype=weight_dtype)
-                noisy_latents = (1.0 - sigmas) * latents + sigmas * noise
-                packed_latents = FluxPipeline._pack_latents(
-                    noisy_latents, bsz, noisy_latents.shape[1], noisy_latents.shape[2], noisy_latents.shape[3]
-                )
-                img_ids = FluxPipeline._prepare_latent_image_ids(
-                    bsz, noisy_latents.shape[2] // 2, noisy_latents.shape[3] // 2, device, weight_dtype
-                )
-                guidance = (
-                    torch.full((bsz,), 3.5, device=device, dtype=weight_dtype)
-                    if getattr(trainable_model.config, "guidance_embeds", False)
-                    else None
-                )
-                model_pred = trainable_model(
-                    hidden_states=packed_latents,
-                    timestep=sigmas.view(bsz),
-                    guidance=guidance,
-                    pooled_projections=pooled_embeds.to(dtype=weight_dtype),
-                    encoder_hidden_states=prompt_embeds.to(dtype=weight_dtype),
-                    txt_ids=text_ids,
-                    img_ids=img_ids,
-                ).sample
-                model_pred = FluxPipeline._unpack_latents(
-                    model_pred, height=config.resolution, width=config.resolution, vae_scale_factor=pipe.vae_scale_factor
-                )
-                target = noise - latents
-
-            loss = F.mse_loss(model_pred.float(), target.float(), reduction="mean")
-            (loss / max(1, config.gradient_accumulation_steps)).backward()
-            accum_loss += float(loss.detach().item())
-            accum_count += 1
-
-            if (batch_idx + 1) % max(1, config.gradient_accumulation_steps) == 0 or (batch_idx + 1) == len(dataloader):
-                torch.nn.utils.clip_grad_norm_(lora_params, config.max_grad_norm)
-                optimizer.step()
-                lr_scheduler.step()
-                optimizer.zero_grad(set_to_none=True)
-
-                global_step += 1
-                final_loss = accum_loss / max(1, accum_count)
-                accum_loss, accum_count = 0.0, 0
-                elapsed = time.monotonic() - start_time
-                eta = max(0.0, (elapsed / global_step) * max(0, total_steps - global_step))
-                emit_event(
-                    "progress",
-                    step=global_step,
-                    total_steps=total_steps,
-                    epoch=epoch,
-                    total_epochs=config.epochs,
-                    loss=round(final_loss, 5),
-                    lr=optimizer.param_groups[0]["lr"],
-                    eta_seconds=round(eta, 1),
-                )
-
-        if config.save_every_n_epochs > 0 and epoch % config.save_every_n_epochs == 0 and epoch < config.epochs:
-            ckpt_dir = out_dir / f"checkpoint_epoch_{epoch:02d}"
-            ckpt_dir.mkdir(parents=True, exist_ok=True)
-            save_fn(ckpt_dir)
-            checkpoints.append(str(ckpt_dir))
-            emit_event("checkpoint", path=str(ckpt_dir), epoch=epoch, step=global_step)
-
-    emit_event("stage", stage="Saving final Image LoRA (.safetensors)...")
-    save_fn(out_dir)
     final_weights = out_dir / "pytorch_lora_weights.safetensors"
-    friendly_weights = out_dir / f"{config.project_name}.safetensors"
-    if final_weights.exists() and not friendly_weights.exists():
+    friendly_weights = out_dir / f"{config.safe_project_slug()}.safetensors"
+    if final_weights.exists():
         final_weights.replace(friendly_weights)
 
     _save_run_metadata(
@@ -575,6 +822,7 @@ def _run_image_training(config: TrainingConfig, cancel_flag: Optional[Path] = No
         config,
         {
             "dry_run": False,
+            "stopped_early_saved": status == "saved_and_stopped",
             "items": ds_summary.image_count,
             "total_steps": global_step,
             "final_loss": round(final_loss, 5),
@@ -588,18 +836,23 @@ def _run_image_training(config: TrainingConfig, cancel_flag: Optional[Path] = No
         output_file=str(friendly_weights if friendly_weights.exists() else out_dir),
         final_loss=round(final_loss, 5),
         dry_run=False,
+        stopped_early_saved=status == "saved_and_stopped",
     )
     return 0
 
 
 # =============================================================================
-# 2. TEXT / LLM LORA & QLORA TRAINER (QWEN 2.5, LLAMA 3.2, MISTRAL, ETC.)
+# 2. TEXT / LLM LORA & HARD-REQUIREMENT 4-BIT QLORA TRAINER
 # =============================================================================
 
-def _run_text_training(config: TrainingConfig, cancel_flag: Optional[Path] = None) -> int:
+def _run_text_training(
+    config: TrainingConfig,
+    cancel_flag: Optional[Path] = None,
+    save_cancel_flag: Optional[Path] = None,
+) -> int:
     import torch
-    from torch.utils.data import DataLoader, Dataset
     from peft import LoraConfig, TaskType, get_peft_model, prepare_model_for_kbit_training
+    from torch.utils.data import DataLoader, Dataset
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     ds_summary = scan_text_dataset(config.dataset_dir, max_seq_length=config.max_seq_length)
@@ -609,17 +862,19 @@ def _run_text_training(config: TrainingConfig, cancel_flag: Optional[Path] = Non
         return 1
 
     device, weight_dtype = _select_device_and_dtype(config)
+    use_grad_scaler = device.type == "cuda" and weight_dtype == torch.float16 and not config.use_4bit_qlora
     model_spec = get_model_spec(config.get_model_family())
-    out_dir = config.project_output_path()
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = config.create_run_output_path()
 
-    emit_event("stage", stage=f"Loading {model_spec.short_name} tokenizer & model...")
-    tokenizer = AutoTokenizer.from_pretrained(config.base_model.strip(), use_fast=True)
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
-
+    # Hard requirement check for 4-bit QLoRA (never silently OOM in bf16!)
     quant_config = None
-    if config.use_4bit_qlora and device.type == "cuda":
+    if config.use_4bit_qlora:
+        if device.type != "cuda":
+            emit_event(
+                "error",
+                message="4-Bit QLoRA requires an NVIDIA CUDA GPU. Disable 4-Bit QLoRA or install CUDA PyTorch.",
+            )
+            return 2
         try:
             from transformers import BitsAndBytesConfig
 
@@ -631,11 +886,20 @@ def _run_text_training(config: TrainingConfig, cancel_flag: Optional[Path] = Non
                 bnb_4bit_compute_dtype=weight_dtype,
             )
             emit_event("log", message="4-bit QLoRA enabled via bitsandbytes (NF4).")
-        except Exception:
+        except Exception as exc:
             emit_event(
-                "log",
-                message="4-bit QLoRA requested, but bitsandbytes is not installed — loading in standard bf16/fp16 instead.",
+                "error",
+                message=(
+                    f"4-Bit QLoRA is enabled, but 'bitsandbytes' could not be loaded ({exc}). "
+                    "Install bitsandbytes via Learn & Setup (or uncheck 4-Bit QLoRA if your GPU has 24+ GB VRAM)."
+                ),
             )
+            return 2
+
+    emit_event("stage", stage=f"Loading {model_spec.short_name} tokenizer & model...")
+    tokenizer = AutoTokenizer.from_pretrained(config.base_model.strip(), use_fast=True)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
 
     load_kwargs: Dict[str, Any] = {"torch_dtype": weight_dtype}
     if quant_config is not None:
@@ -653,54 +917,56 @@ def _run_text_training(config: TrainingConfig, cancel_flag: Optional[Path] = Non
     if hasattr(model.config, "use_cache"):
         model.config.use_cache = False
 
-    lora_cfg = LoraConfig(
-        task_type=TaskType.CAUSAL_LM,
-        r=config.lora_rank,
-        lora_alpha=config.lora_alpha,
-        lora_dropout=0.05,
-        bias="none",
-        target_modules=list(model_spec.lora_target_modules),
+    model = get_peft_model(
+        model,
+        LoraConfig(
+            task_type=TaskType.CAUSAL_LM,
+            r=config.lora_rank,
+            lora_alpha=config.lora_alpha,
+            lora_dropout=0.05,
+            bias="none",
+            target_modules=list(model_spec.lora_target_modules),
+        ),
     )
-    model = get_peft_model(model, lora_cfg)
 
-    def _format_example(ex) -> Tuple[str, str]:
-        sys_txt = ex.system.strip() or config.system_prompt.strip()
-        if hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None):
-            prompt_msgs = []
-            if sys_txt:
-                prompt_msgs.append({"role": "system", "content": sys_txt})
-            prompt_msgs.append({"role": "user", "content": ex.prompt.strip()})
-            full_msgs = prompt_msgs + [{"role": "assistant", "content": ex.response.strip()}]
-            prompt_str = tokenizer.apply_chat_template(prompt_msgs, tokenize=False, add_generation_prompt=True)
-            full_str = tokenizer.apply_chat_template(full_msgs, tokenize=False, add_generation_prompt=False)
-            return prompt_str, full_str
-        prefix = f"System: {sys_txt}\n" if sys_txt else ""
-        prompt_str = f"{prefix}User: {ex.prompt.strip()}\nAssistant: "
-        full_str = f"{prompt_str}{ex.response.strip()}{tokenizer.eos_token or ''}"
-        return prompt_str, full_str
+    encoded_rows: List[Dict[str, List[int]]] = []
+    dropped_overlong = 0
+    for ex in valid_items:
+        msgs = ex.to_messages(default_system=config.system_prompt)
+        enc = encode_multiturn_example(tokenizer, msgs, max_seq_length=config.max_seq_length)
+        if enc is None:
+            dropped_overlong += 1
+        else:
+            encoded_rows.append(enc)
 
-    class CausalTextDataset(Dataset):
-        def __init__(self, examples):
-            self.encoded: List[Dict[str, List[int]]] = []
-            for ex in examples:
-                p_str, f_str = _format_example(ex)
-                p_ids = tokenizer(p_str, add_special_tokens=False).input_ids
-                f_ids = tokenizer(f_str, truncation=True, max_length=config.max_seq_length, add_special_tokens=False).input_ids
-                if len(f_ids) < 2:
-                    continue
-                prompt_len = min(len(p_ids), len(f_ids) - 1)
-                labels = ([-100] * prompt_len) + f_ids[prompt_len:]
-                self.encoded.append({"input_ids": f_ids, "labels": labels})
+    if dropped_overlong > 0:
+        emit_event(
+            "log",
+            message=(
+                f"Skipped {dropped_overlong} overlong example(s) whose prompt exceeded "
+                f"max_seq_length ({config.max_seq_length} tokens)."
+            ),
+        )
+    if not encoded_rows:
+        emit_event(
+            "error",
+            message=(
+                f"All examples exceeded max_seq_length ({config.max_seq_length} tokens) or had empty responses. "
+                "Increase Max Sequence Length on Step 3."
+            ),
+        )
+        return 1
 
+    class EncodedTextDataset(Dataset):
         def __len__(self) -> int:
-            return len(self.encoded)
+            return len(encoded_rows)
 
         def __getitem__(self, idx: int) -> Dict[str, List[int]]:
-            return self.encoded[idx]
+            return encoded_rows[idx]
 
     pad_id = tokenizer.pad_token_id or 0
 
-    def _collate(batch: List[Dict[str, List[int]]]) -> Dict[str, torch.Tensor]:
+    def _collate(batch: List[Dict[str, List[int]]]) -> Dict[str, Any]:
         max_len = max(len(b["input_ids"]) for b in batch)
         input_ids, attn_mask, labels = [], [], []
         for b in batch:
@@ -714,84 +980,44 @@ def _run_text_training(config: TrainingConfig, cancel_flag: Optional[Path] = Non
             "labels": torch.tensor(labels, dtype=torch.long),
         }
 
-    dataset = CausalTextDataset(valid_items)
-    if len(dataset) == 0:
-        emit_event("error", message="No tokenizable text examples after formatting.")
-        return 1
-
-    dataloader = DataLoader(dataset, batch_size=config.batch_size, shuffle=True, collate_fn=_collate)
-    steps_per_epoch = max(1, math.ceil(len(dataloader) / max(1, config.gradient_accumulation_steps)))
-    total_steps = steps_per_epoch * config.epochs
-
+    dataloader = DataLoader(EncodedTextDataset(), batch_size=config.batch_size, shuffle=True, collate_fn=_collate)
     trainable_params = [p for p in model.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(trainable_params, lr=config.learning_rate, weight_decay=1e-2)
-    lr_scheduler = torch.optim.lr_scheduler.LambdaLR(
-        optimizer, lr_lambda=_build_lr_lambda(config.lr_scheduler, config.lr_warmup_steps, total_steps)
-    )
+
+    def save_fn(path: Path) -> None:
+        model.save_pretrained(str(path))
+        tokenizer.save_pretrained(str(path))
+
+    def forward_step(batch: Dict[str, Any]):
+        moved = {k: v.to(device) for k, v in batch.items()}
+        return model(**moved).loss
 
     emit_event(
         "log",
         message=(
             f"Starting {model_spec.name} Text LoRA training on {device} "
-            f"(examples={len(dataset)}, rank={config.lora_rank}, alpha={config.lora_alpha}, "
-            f"max_seq={config.max_seq_length})."
+            f"(examples={len(encoded_rows)}, rank={config.lora_rank}, max_seq={config.max_seq_length}, out={out_dir})."
         ),
     )
     emit_event("stage", stage=f"Training {model_spec.short_name} Text LoRA...")
     model.train()
 
-    global_step = 0
-    accum_loss = 0.0
-    accum_count = 0
-    checkpoints: List[str] = []
-    final_loss = 0.0
-    start_time = time.monotonic()
+    status, global_step, final_loss, checkpoints = _run_training_loop(
+        config=config,
+        out_dir=out_dir,
+        dataloader=dataloader,
+        trainable_params=trainable_params,
+        forward_step=forward_step,
+        save_fn=save_fn,
+        use_grad_scaler=use_grad_scaler,
+        cancel_flag=cancel_flag,
+        save_cancel_flag=save_cancel_flag,
+    )
+    if status == "cancelled":
+        return 0
 
-    for epoch in range(1, config.epochs + 1):
-        for batch_idx, batch in enumerate(dataloader):
-            if _is_cancelled(cancel_flag):
-                emit_event("cancelled", message=f"Training stopped by user at epoch {epoch}, step {global_step}.")
-                return 0
-
-            batch = {k: v.to(device) for k, v in batch.items()}
-            outputs = model(**batch)
-            loss = outputs.loss
-            (loss / max(1, config.gradient_accumulation_steps)).backward()
-            accum_loss += float(loss.detach().item())
-            accum_count += 1
-
-            if (batch_idx + 1) % max(1, config.gradient_accumulation_steps) == 0 or (batch_idx + 1) == len(dataloader):
-                torch.nn.utils.clip_grad_norm_(trainable_params, config.max_grad_norm)
-                optimizer.step()
-                lr_scheduler.step()
-                optimizer.zero_grad(set_to_none=True)
-
-                global_step += 1
-                final_loss = accum_loss / max(1, accum_count)
-                accum_loss, accum_count = 0.0, 0
-                elapsed = time.monotonic() - start_time
-                eta = max(0.0, (elapsed / global_step) * max(0, total_steps - global_step))
-                emit_event(
-                    "progress",
-                    step=global_step,
-                    total_steps=total_steps,
-                    epoch=epoch,
-                    total_epochs=config.epochs,
-                    loss=round(final_loss, 5),
-                    lr=optimizer.param_groups[0]["lr"],
-                    eta_seconds=round(eta, 1),
-                )
-
-        if config.save_every_n_epochs > 0 and epoch % config.save_every_n_epochs == 0 and epoch < config.epochs:
-            ckpt_dir = out_dir / f"checkpoint_epoch_{epoch:02d}"
-            ckpt_dir.mkdir(parents=True, exist_ok=True)
-            model.save_pretrained(str(ckpt_dir))
-            checkpoints.append(str(ckpt_dir))
-            emit_event("checkpoint", path=str(ckpt_dir), epoch=epoch, step=global_step)
-
-    emit_event("stage", stage="Saving final Text LoRA adapter...")
-    model.save_pretrained(str(out_dir))
-    tokenizer.save_pretrained(str(out_dir))
+    if status == "completed":
+        emit_event("stage", stage="Saving final Text LoRA adapter...")
+        save_fn(out_dir)
 
     adapter_file = out_dir / "adapter_model.safetensors"
     _save_run_metadata(
@@ -799,7 +1025,9 @@ def _run_text_training(config: TrainingConfig, cancel_flag: Optional[Path] = Non
         config,
         {
             "dry_run": False,
-            "items": len(dataset),
+            "stopped_early_saved": status == "saved_and_stopped",
+            "items": len(encoded_rows),
+            "dropped_overlong": dropped_overlong,
             "total_steps": global_step,
             "final_loss": round(final_loss, 5),
             "checkpoints": checkpoints,
@@ -812,21 +1040,63 @@ def _run_text_training(config: TrainingConfig, cancel_flag: Optional[Path] = Non
         output_file=str(adapter_file if adapter_file.exists() else out_dir),
         final_loss=round(final_loss, 5),
         dry_run=False,
+        stopped_early_saved=status == "saved_and_stopped",
     )
     return 0
 
 
 # =============================================================================
-# 3. VOICE / AUDIO LORA TRAINER (WHISPER, SPEECHT5 TTS, ORPHEUS)
+# 3. VOICE / AUDIO LORA TRAINER (WHISPER SMALL/MEDIUM, SPEECHT5 TTS)
 # =============================================================================
 
-def _load_audio_mono(audio_path: Path, target_sr: int, max_seconds: int):
-    """Load mono float32 waveform resampled to target_sr without requiring FFmpeg."""
+def _resample_waveform(samples, orig_sr: int, target_sr: int):
+    """Band-limited anti-aliased resampling via torchaudio -> scipy.resample_poly -> windowed sinc."""
+    if orig_sr == target_sr or samples.numel() <= 1:
+        return samples
+
+    try:
+        import torchaudio  # type: ignore
+
+        return torchaudio.functional.resample(samples, orig_freq=orig_sr, new_freq=target_sr)
+    except Exception:
+        pass
+
+    try:
+        import torch
+        from scipy.signal import resample_poly  # type: ignore
+
+        g = math.gcd(orig_sr, target_sr)
+        up, down = target_sr // g, orig_sr // g
+        resampled = resample_poly(samples.cpu().numpy(), up, down).astype("float32")
+        return torch.from_numpy(resampled)
+    except Exception:
+        pass
+
+    # Pure-PyTorch Hann-windowed sinc fallback (anti-aliased, never bare linear interpolation)
     import torch
 
-    samples = None
-    orig_sr = target_sr
+    ratio = target_sr / float(orig_sr)
+    new_len = max(1, int(round(samples.numel() * ratio)))
+    cutoff = min(1.0, ratio)
+    t = torch.arange(new_len, dtype=torch.float32) / ratio
+    n = torch.arange(samples.numel(), dtype=torch.float32)
+    half_width = 12
+    idx_center = torch.floor(t).long()
+    offsets = torch.arange(-half_width, half_width + 1, dtype=torch.long)
+    idx = (idx_center[:, None] + offsets[None, :]).clamp(0, samples.numel() - 1)
+    delta = t[:, None] - idx.float()
+    sinc_val = torch.sinc(delta * cutoff) * cutoff
+    window = 0.5 * (1.0 + torch.cos(math.pi * (delta / float(half_width + 1)).clamp(-1.0, 1.0)))
+    weights = sinc_val * window
+    weights = weights / weights.sum(dim=-1, keepdim=True).clamp(min=1e-8)
+    return (samples[idx] * weights).sum(dim=-1)
 
+
+def _load_audio_mono(audio_path: Path, target_sr: int, max_seconds: int):
+    """Load mono float32 waveform with anti-aliased resampling to target_sr."""
+    import torch
+
+    orig_sr = target_sr
     try:
         import soundfile as sf  # type: ignore
 
@@ -850,22 +1120,75 @@ def _load_audio_mono(audio_path: Path, target_sr: int, max_seconds: int):
             tensor = tensor.view(-1, channels).mean(dim=1)
         samples = tensor
 
-    if orig_sr != target_sr and samples.numel() > 1:
-        new_len = max(1, int(round(samples.numel() * (target_sr / float(orig_sr)))))
-        samples = torch.nn.functional.interpolate(
-            samples.view(1, 1, -1), size=new_len, mode="linear", align_corners=False
-        ).view(-1)
-
+    samples = _resample_waveform(samples, orig_sr, target_sr)
     max_samples = max(1, int(target_sr * max_seconds))
     if samples.numel() > max_samples:
         samples = samples[:max_samples]
     return samples.numpy()
 
 
-def _run_voice_training(config: TrainingConfig, cancel_flag: Optional[Path] = None) -> int:
+def _compute_and_save_speaker_embedding(clips: List[Any], speaker_name: str, sample_rate: int, out_dir: Path, device):
+    """Extract a real SpeechBrain x-vector if available, else a deterministic SHA-256 embedding, and save it."""
     import torch
-    from torch.utils.data import DataLoader, Dataset
+
+    method = "deterministic_sha256_fallback"
+    embed = None
+
+    try:
+        from speechbrain.inference.classifiers import EncoderClassifier  # type: ignore
+
+        classifier = EncoderClassifier.from_hparams(
+            source="speechbrain/spkrec-xvect-voxceleb",
+            run_opts={"device": str(device)},
+        )
+        vecs = []
+        for clip in clips[:8]:
+            wav = _load_audio_mono(clip.audio_path, 16000, 15)
+            wav_t = torch.tensor(wav, dtype=torch.float32).unsqueeze(0).to(device)
+            with torch.no_grad():
+                v = classifier.encode_batch(wav_t).squeeze(0).squeeze(0)
+                vecs.append(torch.nn.functional.normalize(v, dim=-1))
+        if vecs:
+            embed = torch.nn.functional.normalize(torch.stack(vecs).mean(dim=0, keepdim=True), dim=-1)
+            method = "speechbrain_xvector"
+    except Exception:
+        pass
+
+    if embed is None:
+        # Stable across Python runs (SHA-256 of speaker_name, never randomized hash())
+        digest = hashlib.sha256((speaker_name or "default_speaker").encode("utf-8")).digest()
+        seed = int.from_bytes(digest[:4], "little")
+        gen = torch.Generator().manual_seed(seed)
+        embed = torch.nn.functional.normalize(torch.randn(1, 512, generator=gen), dim=-1).to(device)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    embed_cpu = embed.detach().cpu()
+    torch.save(embed_cpu, out_dir / "speaker_embedding.pt")
+    (out_dir / "speaker_embedding.json").write_text(
+        json.dumps(
+            {
+                "speaker_name": speaker_name,
+                "method": method,
+                "shape": list(embed_cpu.shape),
+                "sample_rate": sample_rate,
+                "values": embed_cpu.squeeze(0).tolist(),
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    emit_event("log", message=f"Saved reusable SpeechT5 speaker embedding ({method}) → {out_dir / 'speaker_embedding.pt'}")
+    return embed.to(device)
+
+
+def _run_voice_training(
+    config: TrainingConfig,
+    cancel_flag: Optional[Path] = None,
+    save_cancel_flag: Optional[Path] = None,
+) -> int:
+    import torch
     from peft import LoraConfig, get_peft_model
+    from torch.utils.data import DataLoader, Dataset
 
     ds_summary = scan_voice_dataset(
         config.dataset_dir,
@@ -881,20 +1204,22 @@ def _run_voice_training(config: TrainingConfig, cancel_flag: Optional[Path] = No
         return 1
 
     device, weight_dtype = _select_device_and_dtype(config)
+    use_grad_scaler = device.type == "cuda" and weight_dtype == torch.float16
     model_family = config.get_model_family()
     model_spec = get_model_spec(model_family)
-    out_dir = config.project_output_path()
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = config.create_run_output_path()
 
     emit_event("stage", stage=f"Loading {model_spec.short_name} voice model...")
 
-    if model_family == ModelFamily.WHISPER_SMALL:
+    if model_family in (ModelFamily.WHISPER_SMALL, ModelFamily.WHISPER_MEDIUM):
         from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
         processor = WhisperProcessor.from_pretrained(config.base_model.strip())
         base_model = WhisperForConditionalGeneration.from_pretrained(
             config.base_model.strip(), torch_dtype=weight_dtype
         ).to(device)
+        if config.gradient_checkpointing and hasattr(base_model, "gradient_checkpointing_enable"):
+            base_model.gradient_checkpointing_enable()
         base_model.config.use_cache = False
 
         model = get_peft_model(
@@ -919,8 +1244,6 @@ def _run_voice_training(config: TrainingConfig, cancel_flag: Optional[Path] = No
                 label_ids = processor.tokenizer(clip.transcript, truncation=True, max_length=256).input_ids
                 return {"input_features": feats, "labels": label_ids}
 
-        pad_token_id = processor.tokenizer.pad_token_id or processor.tokenizer.eos_token_id
-
         def _collate_whisper(batch):
             feats = torch.stack([b["input_features"] for b in batch])
             max_l = max(len(b["labels"]) for b in batch)
@@ -928,11 +1251,16 @@ def _run_voice_training(config: TrainingConfig, cancel_flag: Optional[Path] = No
             return {"input_features": feats, "labels": torch.tensor(labels, dtype=torch.long)}
 
         dataloader = DataLoader(WhisperDataset(), batch_size=config.batch_size, shuffle=True, collate_fn=_collate_whisper)
-        forward_step = lambda b: model(
-            input_features=b["input_features"].to(device, dtype=weight_dtype),
-            labels=b["labels"].to(device),
-        ).loss
-        save_extra = lambda path: processor.save_pretrained(str(path))
+
+        def forward_step(b):
+            return model(
+                input_features=b["input_features"].to(device, dtype=weight_dtype),
+                labels=b["labels"].to(device),
+            ).loss
+
+        def save_fn(path: Path) -> None:
+            model.save_pretrained(str(path))
+            processor.save_pretrained(str(path))
 
     elif model_family == ModelFamily.SPEECHT5_TTS:
         from transformers import SpeechT5ForTextToSpeech, SpeechT5Processor
@@ -940,6 +1268,7 @@ def _run_voice_training(config: TrainingConfig, cancel_flag: Optional[Path] = No
         processor = SpeechT5Processor.from_pretrained(config.base_model.strip())
         base_model = SpeechT5ForTextToSpeech.from_pretrained(config.base_model.strip()).to(device)
         base_model.config.use_cache = False
+        use_grad_scaler = False  # SpeechT5 runs fp32 cleanly
 
         model = get_peft_model(
             base_model,
@@ -952,9 +1281,9 @@ def _run_voice_training(config: TrainingConfig, cancel_flag: Optional[Path] = No
             ),
         )
 
-        # Deterministic speaker embedding vector seeded by speaker_name
-        gen = torch.Generator().manual_seed(abs(hash(config.speaker_name)) % (2**31))
-        speaker_embed = torch.nn.functional.normalize(torch.randn(1, 512, generator=gen), dim=-1).to(device)
+        speaker_embed = _compute_and_save_speaker_embedding(
+            transcribed, config.speaker_name, config.sample_rate, out_dir, device
+        )
 
         class SpeechT5Dataset(Dataset):
             def __len__(self) -> int:
@@ -964,16 +1293,12 @@ def _run_voice_training(config: TrainingConfig, cancel_flag: Optional[Path] = No
                 clip = transcribed[idx]
                 wav = _load_audio_mono(clip.audio_path, config.sample_rate, config.max_audio_seconds)
                 enc = processor(text=clip.transcript, audio_target=wav, sampling_rate=config.sample_rate, return_tensors="pt")
-                return {
-                    "input_ids": enc["input_ids"][0],
-                    "labels": enc["labels"][0],
-                }
+                return {"input_ids": enc["input_ids"][0], "labels": enc["labels"][0]}
 
         def _collate_t5(batch):
             pad_id = processor.tokenizer.pad_token_id or 0
             max_txt = max(b["input_ids"].shape[0] for b in batch)
             max_mel = max(b["labels"].shape[0] for b in batch)
-            # SpeechT5 reduction_factor requires target mel frames divisible by reduction_factor
             rf = getattr(base_model.config, "reduction_factor", 2)
             if max_mel % rf != 0:
                 max_mel += rf - (max_mel % rf)
@@ -983,152 +1308,56 @@ def _run_voice_training(config: TrainingConfig, cancel_flag: Optional[Path] = No
                 in_ids.append(torch.nn.functional.pad(b["input_ids"], (0, t_pad), value=pad_id))
                 attn.append(torch.cat([torch.ones(b["input_ids"].shape[0], dtype=torch.long), torch.zeros(t_pad, dtype=torch.long)]))
                 m_pad = max_mel - b["labels"].shape[0]
-                mel = torch.nn.functional.pad(b["labels"], (0, 0, 0, m_pad), value=-100.0)
-                mels.append(mel)
-            return {
-                "input_ids": torch.stack(in_ids),
-                "attention_mask": torch.stack(attn),
-                "labels": torch.stack(mels),
-            }
+                mels.append(torch.nn.functional.pad(b["labels"], (0, 0, 0, m_pad), value=-100.0))
+            return {"input_ids": torch.stack(in_ids), "attention_mask": torch.stack(attn), "labels": torch.stack(mels)}
 
         dataloader = DataLoader(SpeechT5Dataset(), batch_size=config.batch_size, shuffle=True, collate_fn=_collate_t5)
-        forward_step = lambda b: model(
-            input_ids=b["input_ids"].to(device),
-            attention_mask=b["attention_mask"].to(device),
-            speaker_embeddings=speaker_embed.expand(b["input_ids"].shape[0], -1),
-            labels=b["labels"].to(device),
-        ).loss
-        save_extra = lambda path: processor.save_pretrained(str(path))
 
-    elif model_family == ModelFamily.ORPHEUS_3B:
-        from transformers import AutoModelForCausalLM, AutoTokenizer
-        from peft import TaskType
+        def forward_step(b):
+            return model(
+                input_ids=b["input_ids"].to(device),
+                attention_mask=b["attention_mask"].to(device),
+                speaker_embeddings=speaker_embed.expand(b["input_ids"].shape[0], -1),
+                labels=b["labels"].to(device),
+            ).loss
 
-        tokenizer = AutoTokenizer.from_pretrained(config.base_model.strip(), use_fast=True)
-        if tokenizer.pad_token is None:
-            tokenizer.pad_token = tokenizer.eos_token
-        base_model = AutoModelForCausalLM.from_pretrained(config.base_model.strip(), torch_dtype=weight_dtype).to(device)
-        if config.gradient_checkpointing and hasattr(base_model, "gradient_checkpointing_enable"):
-            base_model.gradient_checkpointing_enable()
-        base_model.config.use_cache = False
-        model = get_peft_model(
-            base_model,
-            LoraConfig(
-                task_type=TaskType.CAUSAL_LM,
-                r=config.lora_rank,
-                lora_alpha=config.lora_alpha,
-                lora_dropout=0.05,
-                bias="none",
-                target_modules=list(model_spec.lora_target_modules),
-            ),
-        )
-
-        class OrpheusDataset(Dataset):
-            def __len__(self) -> int:
-                return len(transcribed)
-
-            def __getitem__(self, idx: int):
-                clip = transcribed[idx]
-                prompt = f"{config.speaker_name}: {clip.transcript}{tokenizer.eos_token or ''}"
-                ids = tokenizer(prompt, truncation=True, max_length=config.max_seq_length).input_ids
-                return {"input_ids": ids}
-
-        pad_id = tokenizer.pad_token_id or 0
-
-        def _collate_orpheus(batch):
-            max_l = max(len(b["input_ids"]) for b in batch)
-            ids, mask, lbls = [], [], []
-            for b in batch:
-                pad = max_l - len(b["input_ids"])
-                ids.append(b["input_ids"] + [pad_id] * pad)
-                mask.append([1] * len(b["input_ids"]) + [0] * pad)
-                lbls.append(b["input_ids"] + [-100] * pad)
-            return {
-                "input_ids": torch.tensor(ids, dtype=torch.long),
-                "attention_mask": torch.tensor(mask, dtype=torch.long),
-                "labels": torch.tensor(lbls, dtype=torch.long),
-            }
-
-        dataloader = DataLoader(OrpheusDataset(), batch_size=config.batch_size, shuffle=True, collate_fn=_collate_orpheus)
-        forward_step = lambda b: model(
-            input_ids=b["input_ids"].to(device),
-            attention_mask=b["attention_mask"].to(device),
-            labels=b["labels"].to(device),
-        ).loss
-        save_extra = lambda path: tokenizer.save_pretrained(str(path))
+        def save_fn(path: Path) -> None:
+            model.save_pretrained(str(path))
+            processor.save_pretrained(str(path))
+            if (out_dir / "speaker_embedding.pt").exists() and path != out_dir:
+                (path / "speaker_embedding.pt").write_bytes((out_dir / "speaker_embedding.pt").read_bytes())
     else:
         emit_event("error", message=f"Unsupported voice model family: {config.model_family}")
         return 1
 
-    steps_per_epoch = max(1, math.ceil(len(dataloader) / max(1, config.gradient_accumulation_steps)))
-    total_steps = steps_per_epoch * config.epochs
-
     trainable_params = [p for p in model.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(trainable_params, lr=config.learning_rate, weight_decay=1e-2)
-    lr_scheduler = torch.optim.lr_scheduler.LambdaLR(
-        optimizer, lr_lambda=_build_lr_lambda(config.lr_scheduler, config.lr_warmup_steps, total_steps)
-    )
-
     emit_event(
         "log",
         message=(
             f"Starting {model_spec.name} Voice LoRA training on {device} "
-            f"(clips={len(transcribed)}, rank={config.lora_rank}, sample_rate={config.sample_rate}Hz)."
+            f"(clips={len(transcribed)}, rank={config.lora_rank}, sample_rate={config.sample_rate}Hz, out={out_dir})."
         ),
     )
     emit_event("stage", stage=f"Training {model_spec.short_name} Voice LoRA...")
     model.train()
 
-    global_step = 0
-    accum_loss = 0.0
-    accum_count = 0
-    checkpoints: List[str] = []
-    final_loss = 0.0
-    start_time = time.monotonic()
+    status, global_step, final_loss, checkpoints = _run_training_loop(
+        config=config,
+        out_dir=out_dir,
+        dataloader=dataloader,
+        trainable_params=trainable_params,
+        forward_step=forward_step,
+        save_fn=save_fn,
+        use_grad_scaler=use_grad_scaler,
+        cancel_flag=cancel_flag,
+        save_cancel_flag=save_cancel_flag,
+    )
+    if status == "cancelled":
+        return 0
 
-    for epoch in range(1, config.epochs + 1):
-        for batch_idx, batch in enumerate(dataloader):
-            if _is_cancelled(cancel_flag):
-                emit_event("cancelled", message=f"Training stopped by user at epoch {epoch}, step {global_step}.")
-                return 0
-
-            loss = forward_step(batch)
-            (loss / max(1, config.gradient_accumulation_steps)).backward()
-            accum_loss += float(loss.detach().item())
-            accum_count += 1
-
-            if (batch_idx + 1) % max(1, config.gradient_accumulation_steps) == 0 or (batch_idx + 1) == len(dataloader):
-                torch.nn.utils.clip_grad_norm_(trainable_params, config.max_grad_norm)
-                optimizer.step()
-                lr_scheduler.step()
-                optimizer.zero_grad(set_to_none=True)
-
-                global_step += 1
-                final_loss = accum_loss / max(1, accum_count)
-                accum_loss, accum_count = 0.0, 0
-                elapsed = time.monotonic() - start_time
-                eta = max(0.0, (elapsed / global_step) * max(0, total_steps - global_step))
-                emit_event(
-                    "progress",
-                    step=global_step,
-                    total_steps=total_steps,
-                    epoch=epoch,
-                    total_epochs=config.epochs,
-                    loss=round(final_loss, 5),
-                    lr=optimizer.param_groups[0]["lr"],
-                    eta_seconds=round(eta, 1),
-                )
-
-        if config.save_every_n_epochs > 0 and epoch % config.save_every_n_epochs == 0 and epoch < config.epochs:
-            ckpt_dir = out_dir / f"checkpoint_epoch_{epoch:02d}"
-            ckpt_dir.mkdir(parents=True, exist_ok=True)
-            model.save_pretrained(str(ckpt_dir))
-            checkpoints.append(str(ckpt_dir))
-            emit_event("checkpoint", path=str(ckpt_dir), epoch=epoch, step=global_step)
-
-    emit_event("stage", stage="Saving final Voice LoRA adapter...")
-    model.save_pretrained(str(out_dir))
-    save_extra(out_dir)
+    if status == "completed":
+        emit_event("stage", stage="Saving final Voice LoRA adapter...")
+        save_fn(out_dir)
 
     adapter_file = out_dir / "adapter_model.safetensors"
     _save_run_metadata(
@@ -1136,6 +1365,7 @@ def _run_voice_training(config: TrainingConfig, cancel_flag: Optional[Path] = No
         config,
         {
             "dry_run": False,
+            "stopped_early_saved": status == "saved_and_stopped",
             "items": len(transcribed),
             "total_steps": global_step,
             "final_loss": round(final_loss, 5),
@@ -1149,34 +1379,39 @@ def _run_voice_training(config: TrainingConfig, cancel_flag: Optional[Path] = No
         output_file=str(adapter_file if adapter_file.exists() else out_dir),
         final_loss=round(final_loss, 5),
         dry_run=False,
+        stopped_early_saved=status == "saved_and_stopped",
     )
     return 0
 
 
-def run_training(config: TrainingConfig, cancel_flag: Optional[Path] = None) -> int:
+def run_training(
+    config: TrainingConfig,
+    cancel_flag: Optional[Path] = None,
+    save_cancel_flag: Optional[Path] = None,
+) -> int:
     """Entry point routing to Dry-Run or real Image / Text / Voice LoRA training."""
     try:
         if config.dry_run:
-            return _run_dry_run(config, cancel_flag=cancel_flag)
+            return _run_dry_run(config, cancel_flag=cancel_flag, save_cancel_flag=save_cancel_flag)
 
-        modality = config.get_modality()
-        ok, missing = _check_ml_imports(modality)
+        ok, missing = _check_ml_imports(config)
         if not ok:
             emit_event(
                 "error",
                 message=(
-                    f"Training packages are not installed yet: {', '.join(missing)}. "
+                    f"Required training packages are missing: {', '.join(missing)}. "
                     "Open 'Learn & Setup' and click 'Install / Update GPU Training Engine' (or run Setup_Training_Engine.bat)."
                 ),
             )
             return 2
 
+        modality = config.get_modality()
         if modality == Modality.IMAGE:
-            return _run_image_training(config, cancel_flag=cancel_flag)
+            return _run_image_training(config, cancel_flag=cancel_flag, save_cancel_flag=save_cancel_flag)
         if modality == Modality.TEXT:
-            return _run_text_training(config, cancel_flag=cancel_flag)
+            return _run_text_training(config, cancel_flag=cancel_flag, save_cancel_flag=save_cancel_flag)
         if modality == Modality.VOICE:
-            return _run_voice_training(config, cancel_flag=cancel_flag)
+            return _run_voice_training(config, cancel_flag=cancel_flag, save_cancel_flag=save_cancel_flag)
 
         emit_event("error", message=f"Unsupported modality: {config.modality}")
         return 1
