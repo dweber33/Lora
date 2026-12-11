@@ -1,16 +1,24 @@
-"""Tests for guided model specs, preset matrix, and VRAM fit evaluation."""
+"""Tests for guided multi-modal specs, preset matrix (9 models x 3 tiers), and VRAM evaluation."""
 
 from lora_studio.core.presets import (
+    MODALITY_SPECS,
     MODEL_SPECS,
     PRESET_SPECS,
+    Modality,
     ModelFamily,
     QualityPreset,
     evaluate_vram_fit,
+    get_models_for_modality,
     get_preset_params,
 )
 
 
-def test_every_model_and_preset_combination_is_defined():
+def test_every_modality_has_models_and_every_preset_combination_is_defined():
+    for modality in Modality:
+        assert modality in MODALITY_SPECS
+        models = get_models_for_modality(modality)
+        assert len(models) == 3
+
     for model in ModelFamily:
         assert model in MODEL_SPECS
         for preset in QualityPreset:
@@ -20,7 +28,6 @@ def test_every_model_and_preset_combination_is_defined():
             assert hp.lora_alpha >= 4
             assert 0 < hp.learning_rate < 1e-2
             assert hp.epochs >= 1
-            assert hp.resolution in (512, 768, 1024)
             assert hp.estimated_vram_gb > 0
 
 
