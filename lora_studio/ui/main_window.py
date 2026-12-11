@@ -138,7 +138,7 @@ class MainWindow(QMainWindow):
         self.setup_page = SetupPage(self.config, self.gpu_info)
         self.dataset_page = DatasetPage(self.config)
         self.settings_page = SettingsPage(self.config)
-        self.train_page = TrainPage(self.config)
+        self.train_page = TrainPage(self.config, initial_gpu=self.gpu_info)
         self.guide_page = GuidePage()
 
         self.stack.addWidget(self.setup_page)
@@ -157,10 +157,11 @@ class MainWindow(QMainWindow):
 
         self.settings_page.config_changed.connect(self._on_dataset_or_settings_changed)
         self.settings_page.config_loaded.connect(self._sync_all_pages)
+        self.settings_page.hf_token_changed.connect(self.train_page.set_hf_token)
         self.settings_page.next_requested.connect(lambda: self.select_page(3))
 
         self.train_page.jump_to_page.connect(self.select_page)
-        self.guide_page.environment_updated.connect(self.train_page.refresh_preflight)
+        self.guide_page.environment_updated.connect(self.train_page.invalidate_env_cache)
 
         self._refresh_mode_pill()
         self.select_page(0)
@@ -206,7 +207,8 @@ class MainWindow(QMainWindow):
 
     def _on_dataset_or_settings_changed(self) -> None:
         self.setup_page.refresh_from_config()
-        self.train_page.refresh_preflight()
+        # Debounced so typing in Settings or Dataset never triggers synchronous scans per keystroke
+        self.train_page.schedule_preflight()
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self.train_page.shutdown()

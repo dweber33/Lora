@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSpinBox,
@@ -69,6 +70,7 @@ class SettingsPage(QWidget):
 
     config_changed = Signal()
     config_loaded = Signal()
+    hf_token_changed = Signal(str)
     next_requested = Signal()
 
     def __init__(self, config: TrainingConfig, parent: QWidget | None = None) -> None:
@@ -181,6 +183,23 @@ class SettingsPage(QWidget):
         browse_out.clicked.connect(self._browse_output_dir)
         out_row.addWidget(browse_out)
         basics_layout.addWidget(_explained_block("output_dir", out_wrap), 2, 0, 1, 2)
+
+        # Optional Hugging Face Token (session-only, never written into config.json!)
+        self.hf_token_edit = QLineEdit()
+        self.hf_token_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.hf_token_edit.setPlaceholderText("hf_... (only needed for gated models like Llama 3.2 or FLUX.1-dev)")
+        self.hf_token_edit.textChanged.connect(lambda txt: self.hf_token_changed.emit(txt.strip()))
+        basics_layout.addWidget(_explained_block("hf_token", self.hf_token_edit), 3, 0, 1, 2)
+
+        # Optional Checkpoint Preview Prompts (Image mode)
+        self.sample_prompts_edit = QPlainTextEdit()
+        self.sample_prompts_edit.setMaximumHeight(68)
+        self.sample_prompts_edit.setPlaceholderText(
+            "Optional: one prompt per line to render sample images at every checkpoint (e.g. ohwx_subject studio portrait)"
+        )
+        self.sample_prompts_edit.textChanged.connect(self._write_back)
+        self.sample_prompts_block = _explained_block("sample_prompts", self.sample_prompts_edit)
+        basics_layout.addWidget(self.sample_prompts_block, 4, 0, 1, 2)
 
         layout.addWidget(basics_card)
 
@@ -346,6 +365,7 @@ class SettingsPage(QWidget):
             is_voice = modality == Modality.VOICE
 
             self.trigger_block.setVisible(is_img)
+            self.sample_prompts_block.setVisible(is_img)
             self.system_prompt_block.setVisible(is_txt)
             self.speaker_block.setVisible(is_voice)
 
@@ -362,6 +382,9 @@ class SettingsPage(QWidget):
             self.speaker_name_edit.setText(self.config.speaker_name)
             self.base_model_edit.setText(self.config.base_model)
             self.output_dir_edit.setText(self.config.output_dir)
+            joined_prompts = "\n".join(self.config.sample_prompts)
+            if self.sample_prompts_edit.toPlainText() != joined_prompts:
+                self.sample_prompts_edit.setPlainText(joined_prompts)
 
             self.rank_spin.setValue(self.config.lora_rank)
             self.alpha_spin.setValue(self.config.lora_alpha)
@@ -418,6 +441,9 @@ class SettingsPage(QWidget):
         self.config.speaker_name = self.speaker_name_edit.text().strip()
         self.config.base_model = self.base_model_edit.text().strip()
         self.config.output_dir = self.output_dir_edit.text().strip()
+        self.config.sample_prompts = [
+            ln.strip() for ln in self.sample_prompts_edit.toPlainText().splitlines() if ln.strip()
+        ]
         self.config.lora_rank = self.rank_spin.value()
         self.config.lora_alpha = self.alpha_spin.value()
         self.config.learning_rate = self.lr_spin.value()

@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QIcon, QPixmap
+from PySide6.QtGui import QIcon, QImageReader, QPixmap
 from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
@@ -110,6 +110,8 @@ class DatasetPage(QWidget):
         self._current_image_item: Optional[DatasetItem] = None
         self._current_text_index: int = -1
         self._current_voice_clip: Optional[VoiceClip] = None
+        self._thumb_cache: dict[tuple[str, int], QIcon] = {}
+        self._loaded_image_folder: str = ""
 
         root = QVBoxLayout(self)
         root.setContentsMargins(28, 22, 28, 22)
@@ -380,6 +382,11 @@ class DatasetPage(QWidget):
         self.text_system_edit.setEnabled(False)
         ed_layout.addWidget(self.text_system_edit)
 
+        self.multiturn_note = QLabel("")
+        self.multiturn_note.setStyleSheet("font-size: 11px; color: #6EE7B7; background: transparent;")
+        self.multiturn_note.setVisible(False)
+        ed_layout.addWidget(self.multiturn_note)
+
         lbl_p = QLabel("User Prompt / Question")
         lbl_p.setStyleSheet("font-size: 12px; font-weight: 600; color: #94A3B8; background: transparent;")
         ed_layout.addWidget(lbl_p)
@@ -572,12 +579,44 @@ class DatasetPage(QWidget):
         self.refresh_dataset()
         self.dataset_changed.emit()
 
+    def _load_scaled_icon(self, image_path: Path, size: int = 56) -> QIcon:
+        """Fast EXIF-aware thumbnail decoder using QImageReader.setScaledSize + mtime cache."""
+        try:
+            mtime_ns = image_path.stat().st_mtime_ns
+        except OSError:
+            mtime_ns = 0
+        key = (str(image_path), mtime_ns)
+        cached = self._thumb_cache.get(key)
+        if cached is not None:
+            return cached
+
+        reader = QImageReader(str(image_path))
+        reader.setAutoTransform(True)
+        orig_size = reader.size()
+        if orig_size.isValid() and orig_size.width() > 0 and orig_size.height() > 0:
+            scaled = orig_size.scaled(QSize(size, size), Qt.AspectRatioMode.KeepAspectRatio)
+            reader.setScaledSize(scaled)
+        img = reader.read()
+        icon = QIcon(QPixmap.fromImage(img)) if not img.isNull() else QIcon()
+        self._thumb_cache[key] = icon
+        return icon
+
+    def _load_scaled_pixmap(self, image_path: Path, size: int = 136) -> QPixmap:
+        reader = QImageReader(str(image_path))
+        reader.setAutoTransform(True)
+        orig_size = reader.size()
+        if orig_size.isValid() and orig_size.width() > 0 and orig_size.height() > 0:
+            reader.setScaledSize(orig_size.scaled(QSize(size, size), Qt.AspectRatioMode.KeepAspectRatio))
+        img = reader.read()
+        return QPixmap.fromImage(img) if not img.isNull() else QPixmap()
+
     def refresh_dataset(self) -> None:
         self.summary = scan_dataset(
             self.config.dataset_dir,
             target_resolution=self.config.resolution,
             trigger_word=self.config.trigger_word,
         )
+        self._loaded_image_folder = self.config.dataset_dir
         self.image_list.clear()
         self._current_image_item = None
         self.count_label.setText(f"Images ({self.summary.image_count}) — {self.summary.captioned_count} captioned")
@@ -585,11 +624,9 @@ class DatasetPage(QWidget):
         for item in self.summary.items:
             dot = "✓" if item.has_caption else "○"
             li = QListWidgetItem(f"{dot}  {item.filename}\n     {item.width}×{item.height}px")
-            pix = QPixmap(str(item.image_path))
-            if not pix.isNull():
-                li.setIcon(
-                    QIcon(pix.scaled(56, 56, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
-                )
+            icon = self._load_scaled_icon(item.image_path, size=56)
+            if not icon.isNull():
+                li.setIcon(icon)
             self.image_list.addItem(li)
 
         if self.summary.items:
@@ -621,11 +658,9 @@ class DatasetPage(QWidget):
         self._current_image_item = item
         self.selected_name.setText(item.filename)
         self.selected_meta.setText(f"{item.width} × {item.height} px  •  {item.file_size_bytes / 1024.0:.0f} KB")
-        pix = QPixmap(str(item.image_path))
+        pix = self._load_scaled_pixmap(item.image_path, size=136)
         if not pix.isNull():
-            self.preview_label.setPixmap(
-                pix.scaled(136, 136, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-            )
+            self.preview_label.setPixmap(pix)
         self.caption_edit.setEnabled(True)
         self.save_cap_btn.setEnabled(True)
         self.caption_edit.setPlainText(item.caption)
@@ -633,11 +668,21 @@ class DatasetPage(QWidget):
     def _save_current_caption(self) -> None:
         if not self._current_image_item:
             return
-        write_caption(self._current_image_item.image_path, self.caption_edit.toPlainText().strip())
+        new_text = self.caption_edit.toPlainText().strip()
+        write_caption(self._current_image_item.image_path, new_text)
+        self._current_image_item.caption = new_text
+        # Fast O(1) update of just the edited row — no full thumbnail rescan!
         row = self.image_list.currentRow()
-        self.refresh_dataset()
         if 0 <= row < self.image_list.count():
-            self.image_list.setCurrentRow(row)
+            dot = "✓" if self._current_image_item.has_caption else "○"
+            li = self.image_list.item(row)
+            if li is not None:
+                li.setText(
+                    f"{dot}  {self._current_image_item.filename}\n     "
+                    f"{self._current_image_item.width}×{self._current_image_item.height}px"
+                )
+        self.count_label.setText(f"Images ({self.summary.image_count}) — {self.summary.captioned_count} captioned")
+        self._update_image_health()
         self.dataset_changed.emit()
 
     def _auto_fill_captions(self) -> None:
@@ -720,10 +765,16 @@ class DatasetPage(QWidget):
             return
         self._current_text_index = row
         ex = self.text_summary.items[row]
-        self.text_system_edit.setEnabled(True)
-        self.text_prompt_edit.setEnabled(True)
-        self.text_response_edit.setEnabled(True)
-        self.save_text_btn.setEnabled(True)
+        is_multi = ex.is_multi_turn
+        self.multiturn_note.setVisible(is_multi)
+        if is_multi:
+            self.multiturn_note.setText(
+                f"Multi-turn conversation ({len(ex.messages)} turns) — preserved intact during training & export."
+            )
+        self.text_system_edit.setEnabled(not is_multi)
+        self.text_prompt_edit.setEnabled(not is_multi)
+        self.text_response_edit.setEnabled(not is_multi)
+        self.save_text_btn.setEnabled(not is_multi)
         self.text_system_edit.setText(ex.system)
         self.text_prompt_edit.setPlainText(ex.prompt)
         self.text_response_edit.setPlainText(ex.response)

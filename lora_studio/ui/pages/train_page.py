@@ -1,15 +1,17 @@
-"""Step 4: Multi-modal Live Training Dashboard with preflight checks, loss chart, GPU monitor, and logs."""
+"""Step 4: Multi-modal Live Training Dashboard with non-blocking GPU polling, race-safe Stop & Save, and tqdm streaming."""
 
 from __future__ import annotations
 
 import os
 import sys
 import tempfile
+import threading
+import uuid
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QProcess, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QProcess, QProcessEnvironment, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QTextCursor
 from PySide6.QtWidgets import (
     QCheckBox,
     QFrame,
@@ -26,7 +28,7 @@ from PySide6.QtWidgets import (
 from lora_studio.core.config import FIELD_EXPLANATIONS, TrainingConfig
 from lora_studio.core.dataset import scan_dataset
 from lora_studio.core.presets import Modality, get_modality_spec, get_model_spec, get_preset_spec
-from lora_studio.core.system_info import inspect_environment, query_gpu_info
+from lora_studio.core.system_info import EnvironmentStatus, GpuInfo, inspect_environment, query_gpu_info
 from lora_studio.core.text_dataset import scan_text_dataset
 from lora_studio.core.trainer import parse_event_line
 from lora_studio.core.voice_dataset import scan_voice_dataset
@@ -49,15 +51,22 @@ class TrainPage(QWidget):
     """Step 4: Start/stop training across Image, Text, and Voice LoRAs with live telemetry."""
 
     jump_to_page = Signal(int)
+    _gpu_polled = Signal(object)
 
-    def __init__(self, config: TrainingConfig, parent: QWidget | None = None) -> None:
+    def __init__(self, config: TrainingConfig, initial_gpu: GpuInfo | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.config = config
+        self._hf_token: str = ""
         self._process: Optional[QProcess] = None
         self._cancel_flag_path: Optional[Path] = None
+        self._save_cancel_flag_path: Optional[Path] = None
         self._temp_config_path: Optional[Path] = None
         self._last_output_dir: Optional[Path] = None
         self._stdout_buffer = ""
+        self._last_line_was_cr = False
+        self._gpu_poll_in_flight = False
+        self._cached_gpu: GpuInfo = initial_gpu or GpuInfo()
+        self._cached_env: Optional[EnvironmentStatus] = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(28, 24, 28, 24)
@@ -69,7 +78,7 @@ class TrainPage(QWidget):
 
         subtitle = QLabel(
             "Review your readiness summary, then start training. "
-            "Training runs in an isolated background process so your GPU memory is freed cleanly when done."
+            "Training runs in an isolated worker (`python -m lora_studio.worker`) so GPU memory is freed cleanly when done."
         )
         subtitle.setObjectName("PageSubtitle")
         subtitle.setWordWrap(True)
@@ -98,15 +107,23 @@ class TrainPage(QWidget):
         ctrl_card.setObjectName("Card")
         ctrl_row = QHBoxLayout(ctrl_card)
         ctrl_row.setContentsMargins(16, 12, 16, 12)
-        ctrl_row.setSpacing(12)
+        ctrl_row.setSpacing(10)
 
         self.start_btn = QPushButton("▶  Start LoRA Training")
         self.start_btn.setObjectName("PrimaryButton")
         self.start_btn.clicked.connect(self.start_training)
         ctrl_row.addWidget(self.start_btn)
 
+        self.stop_save_btn = QPushButton("💾  Stop && Save")
+        self.stop_save_btn.setObjectName("SecondaryButton")
+        self.stop_save_btn.setToolTip("Stops after the current step and saves the trained LoRA weights so far.")
+        self.stop_save_btn.setEnabled(False)
+        self.stop_save_btn.clicked.connect(self.stop_and_save_training)
+        ctrl_row.addWidget(self.stop_save_btn)
+
         self.stop_btn = QPushButton("■  Stop")
         self.stop_btn.setObjectName("DangerButton")
+        self.stop_btn.setToolTip("Stops immediately without saving final weights.")
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self.stop_training)
         ctrl_row.addWidget(self.stop_btn)
@@ -129,7 +146,7 @@ class TrainPage(QWidget):
         self.stage_card = MetricCard("Status", "Ready", "Waiting to start")
         self.progress_card = MetricCard("Progress", "0 / 0", "ETA: —")
         self.loss_card = MetricCard("Training Loss", "—", "Lower is better (watch for steady drop)")
-        self.gpu_card = MetricCard("GPU & VRAM", "Checking…", "Live hardware telemetry")
+        self.gpu_card = MetricCard("GPU & VRAM", "Idle", "Polls in background when visible")
 
         kpi_row.addWidget(self.stage_card)
         kpi_row.addWidget(self.progress_card)
@@ -163,13 +180,61 @@ class TrainPage(QWidget):
         self.log_view.setStyleSheet("font-family: Consolas, 'Cascadia Mono', monospace; font-size: 12px;")
         layout.addWidget(self.log_view, 1)
 
+        # Background non-blocking GPU telemetry polling (ONLY runs when this page is visible!)
+        self._gpu_polled.connect(self._apply_gpu_info)
         self._gpu_timer = QTimer(self)
         self._gpu_timer.setInterval(2500)
-        self._gpu_timer.timeout.connect(self._poll_gpu)
+        self._gpu_timer.timeout.connect(self._trigger_async_gpu_poll)
+
+        # Debounced preflight timer (prevents synchronous disk/env scans on rapid edits)
+        self._preflight_debounce = QTimer(self)
+        self._preflight_debounce.setSingleShot(True)
+        self._preflight_debounce.setInterval(200)
+        self._preflight_debounce.timeout.connect(self.refresh_preflight)
+
+        self._apply_gpu_info(self._cached_gpu)
+        self.refresh_preflight()
+
+    def set_hf_token(self, token: str) -> None:
+        self._hf_token = token.strip()
+
+    def invalidate_env_cache(self) -> None:
+        self._cached_env = None
+        self.refresh_preflight()
+
+    def schedule_preflight(self) -> None:
+        self._preflight_debounce.start()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._trigger_async_gpu_poll()
         self._gpu_timer.start()
 
-        self._poll_gpu()
-        self.refresh_preflight()
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._gpu_timer.stop()
+        super().hideEvent(event)
+
+    def _trigger_async_gpu_poll(self) -> None:
+        if self._gpu_poll_in_flight:
+            return
+        self._gpu_poll_in_flight = True
+
+        def _worker():
+            info = query_gpu_info()
+            self._gpu_polled.emit(info)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _apply_gpu_info(self, gpu: GpuInfo) -> None:
+        self._gpu_poll_in_flight = False
+        self._cached_gpu = gpu
+        if gpu.available:
+            self.gpu_card.set_metric(
+                f"{gpu.vram_used_gb:.1f} / {gpu.vram_total_gb:.1f} GB",
+                f"{gpu.name} • {gpu.utilization_pct}% util • {gpu.temperature_c}°C",
+            )
+        else:
+            self.gpu_card.set_metric("No NVIDIA GPU", "CPU / Dry-Run mode only")
 
     def is_running(self) -> bool:
         return self._process is not None and self._process.state() != QProcess.ProcessState.NotRunning
@@ -207,8 +272,11 @@ class TrainPage(QWidget):
         errors = [i for i in issues if i.level == "error"]
         warnings = [i for i in issues if i.level == "warning"]
 
-        env = inspect_environment()
-        ml_missing = (not self.config.dry_run) and (not env.ready_for_modality(modality))
+        if self._cached_env is None:
+            self._cached_env = inspect_environment(gpu_override=self._cached_gpu)
+        missing_pkgs = [] if self.config.dry_run else self._cached_env.missing_packages_for(
+            modality, require_qlora=self.config.use_4bit_qlora
+        )
 
         mod_spec = get_modality_spec(modality)
         mspec = get_model_spec(self.config.get_model_family())
@@ -237,17 +305,28 @@ class TrainPage(QWidget):
                 self.fix_btn.setText("Go to Step 3 (Settings)")
                 self._fix_target_page = 2
             self.start_btn.setEnabled(False)
-        elif ml_missing:
+        elif missing_pkgs:
             self._set_banner_style("WarningBanner")
             self.preflight_text.setText(
                 f"{summary_line}<br/>"
-                "<span style='color:#FDE68A;'><b>Training Engine not installed yet:</b> "
-                "Install PyTorch + PEFT/Transformers/Diffusers in <b>Learn & Setup</b> for real GPU training, "
-                "or enable <b>Practice / Dry-Run Mode</b> to test the workflow right now.</span>"
+                f"<span style='color:#FDE68A;'><b>Missing training packages:</b> {', '.join(missing_pkgs)}. "
+                "Install them in <b>Learn & Setup</b> for GPU training, "
+                "or enable <b>Practice / Dry-Run Mode</b> to test right now.</span>"
             )
             self.fix_btn.setVisible(True)
             self.fix_btn.setText("Open Learn & Setup")
             self._fix_target_page = 4
+            self.start_btn.setEnabled(not self.is_running())
+        elif mspec.requires_hf_token and (not self.config.dry_run) and not (self._hf_token or os.environ.get("HF_TOKEN")):
+            self._set_banner_style("WarningBanner")
+            self.preflight_text.setText(
+                f"{summary_line}<br/>"
+                f"<span style='color:#FDE68A;'><b>Gated model notice:</b> {mspec.short_name} requires a Hugging Face token. "
+                "Enter one on Step 3 (Project Settings) if you haven't logged in via huggingface-cli.</span>"
+            )
+            self.fix_btn.setVisible(True)
+            self.fix_btn.setText("Enter HF Token")
+            self._fix_target_page = 2
             self.start_btn.setEnabled(not self.is_running())
         elif warnings:
             self._set_banner_style("WarningBanner")
@@ -277,18 +356,17 @@ class TrainPage(QWidget):
         self.preflight_banner.style().unpolish(self.preflight_banner)
         self.preflight_banner.style().polish(self.preflight_banner)
 
-    def _poll_gpu(self) -> None:
-        gpu = query_gpu_info()
-        if gpu.available:
-            self.gpu_card.set_metric(
-                f"{gpu.vram_used_gb:.1f} / {gpu.vram_total_gb:.1f} GB",
-                f"{gpu.name} • {gpu.utilization_pct}% util • {gpu.temperature_c}°C",
-            )
+    def _append_log(self, text: str, replace_last: bool = False) -> None:
+        if replace_last and self._last_line_was_cr:
+            cursor = self.log_view.textCursor()
+            cursor.movePosition(QTextCursor.MoveOperation.End)
+            cursor.select(QTextCursor.SelectionType.LineUnderCursor)
+            cursor.removeSelectedText()
+            cursor.insertText(text)
+            self.log_view.setTextCursor(cursor)
         else:
-            self.gpu_card.set_metric("No NVIDIA GPU", "CPU / Dry-Run mode only")
-
-    def _append_log(self, text: str) -> None:
-        self.log_view.appendPlainText(text)
+            self.log_view.appendPlainText(text)
+        self._last_line_was_cr = replace_last
 
     def start_training(self) -> None:
         if self.is_running():
@@ -300,80 +378,124 @@ class TrainPage(QWidget):
             QMessageBox.warning(self, "Cannot Start Yet", errors[0].message)
             return
 
+        run_id = uuid.uuid4().hex[:10]
         tmp_dir = Path(tempfile.gettempdir()) / "lora_studio_runs"
         tmp_dir.mkdir(parents=True, exist_ok=True)
-        self._temp_config_path = tmp_dir / f"run_config_{os.getpid()}.json"
-        self._cancel_flag_path = tmp_dir / f"cancel_{os.getpid()}.flag"
-        if self._cancel_flag_path.exists():
-            self._cancel_flag_path.unlink(missing_ok=True)
+        self._temp_config_path = tmp_dir / f"run_config_{run_id}.json"
+        self._cancel_flag_path = tmp_dir / f"cancel_{run_id}.flag"
+        self._save_cancel_flag_path = tmp_dir / f"save_cancel_{run_id}.flag"
         self.config.save_json(self._temp_config_path)
-
-        worker_script = Path(__file__).resolve().parents[2] / "scripts" / "run_trainer_cli.py"
-        if not worker_script.exists():
-            QMessageBox.critical(self, "Worker Missing", f"Could not find trainer script:\n{worker_script}")
-            return
 
         self.loss_chart.clear()
         self.log_view.clear()
         self._stdout_buffer = ""
+        self._last_line_was_cr = False
         self.progress_bar.setValue(0)
         self.progress_bar.setFormat("Starting…")
-        self.stage_card.set_metric("Starting", "Launching isolated trainer process", PALETTE["accent"])
+        self.stage_card.set_metric("Starting", "Launching isolated trainer worker", PALETTE["accent"])
         self.progress_card.set_metric("0 / ?", "Calculating ETA…")
         self.loss_card.set_metric("—", "Waiting for first step")
         self._last_output_dir = self.config.project_output_path()
 
-        self._process = QProcess(self)
-        self._process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
-        self._process.readyReadStandardOutput.connect(self._on_process_output)
-        self._process.finished.connect(self._on_process_finished)
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert("PYTHONUNBUFFERED", "1")
+        if self._hf_token:
+            env.insert("HF_TOKEN", self._hf_token)
+            env.insert("HUGGING_FACE_HUB_TOKEN", self._hf_token)
+        proc.setProcessEnvironment(env)
+
+        proc.readyReadStandardOutput.connect(lambda p=proc: self._on_process_output(p))
+        proc.finished.connect(lambda code, status, p=proc: self._on_process_finished(p, code, status))
+        self._process = proc
 
         self.start_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
+        self.stop_save_btn.setEnabled(True)
         self.dry_run_check.setEnabled(False)
 
         mode_str = "Practice Dry-Run" if self.config.dry_run else f"{self.config.modality.upper()} GPU Training"
-        self._append_log(f"[LoRA Studio] Launching trainer ({mode_str})...")
-        self._process.start(
+        self._append_log(f"[LoRA Studio] Launching packaged worker (`python -m lora_studio.worker`, {mode_str})...")
+        proc.start(
             sys.executable,
             [
                 "-u",
-                str(worker_script),
+                "-m",
+                "lora_studio.worker",
                 "--config",
                 str(self._temp_config_path),
                 "--cancel-flag",
                 str(self._cancel_flag_path),
+                "--save-cancel-flag",
+                str(self._save_cancel_flag_path),
             ],
         )
 
     def stop_training(self) -> None:
-        if not self.is_running():
+        if not self.is_running() or self._process is None:
             return
+        target_proc = self._process
         self._append_log("[LoRA Studio] Stop requested — waiting for safe step boundary...")
         self.stage_card.set_metric("Stopping…", "Cleaning up GPU memory", PALETTE["warning"])
+        self.stop_btn.setEnabled(False)
+        self.stop_save_btn.setEnabled(False)
         if self._cancel_flag_path:
             self._cancel_flag_path.write_text("stop", encoding="utf-8")
-        QTimer.singleShot(6000, self._force_stop_if_needed)
+        # Bind fallback strictly to THIS process instance so it can never kill a future run!
+        QTimer.singleShot(6000, lambda p=target_proc: self._force_stop_if_needed(p))
 
-    def _force_stop_if_needed(self) -> None:
-        if self.is_running() and self._process is not None:
-            self._append_log("[LoRA Studio] Terminating background worker process...")
-            self._process.terminate()
-
-    def _on_process_output(self) -> None:
-        if self._process is None:
+    def stop_and_save_training(self) -> None:
+        if not self.is_running() or self._process is None:
             return
-        chunk = bytes(self._process.readAllStandardOutput()).decode("utf-8", errors="replace")
-        self._stdout_buffer += chunk
-        while "\n" in self._stdout_buffer:
-            line, self._stdout_buffer = self._stdout_buffer.split("\n", 1)
-            self._handle_line(line)
+        self._append_log("[LoRA Studio] Stop & Save requested — finishing current step and saving weights...")
+        self.stage_card.set_metric("Saving…", "Writing current LoRA weights before exit", PALETTE["warning"])
+        self.stop_btn.setEnabled(False)
+        self.stop_save_btn.setEnabled(False)
+        if self._save_cancel_flag_path:
+            self._save_cancel_flag_path.write_text("save_and_stop", encoding="utf-8")
 
-    def _handle_line(self, line: str) -> None:
+    def _force_stop_if_needed(self, target_proc: QProcess) -> None:
+        if self._process is target_proc and target_proc.state() != QProcess.ProcessState.NotRunning:
+            self._append_log("[LoRA Studio] Force-stopping unresponsive worker process...")
+            # On Windows, console Python ignores QProcess.terminate(); kill() reliably ends the process.
+            if sys.platform == "win32":
+                target_proc.kill()
+            else:
+                target_proc.terminate()
+
+    def _on_process_output(self, proc: QProcess) -> None:
+        if proc is not self._process:
+            return
+        chunk = bytes(proc.readAllStandardOutput()).decode("utf-8", errors="replace")
+        self._stdout_buffer += chunk
+
+        # Stream both newline-terminated lines AND carriage-return (`\r`) tqdm download bars live!
+        while True:
+            nl_idx = self._stdout_buffer.find("\n")
+            cr_idx = self._stdout_buffer.find("\r")
+            if nl_idx == -1 and cr_idx == -1:
+                break
+            if cr_idx != -1 and (nl_idx == -1 or cr_idx < nl_idx):
+                if cr_idx + 1 < len(self._stdout_buffer) and self._stdout_buffer[cr_idx + 1] == "\n":
+                    line = self._stdout_buffer[:cr_idx]
+                    self._stdout_buffer = self._stdout_buffer[cr_idx + 2 :]
+                    self._handle_line(line, is_cr=False)
+                else:
+                    line = self._stdout_buffer[:cr_idx]
+                    self._stdout_buffer = self._stdout_buffer[cr_idx + 1 :]
+                    self._handle_line(line, is_cr=True)
+            else:
+                line = self._stdout_buffer[:nl_idx]
+                self._stdout_buffer = self._stdout_buffer[nl_idx + 1 :]
+                self._handle_line(line, is_cr=False)
+
+    def _handle_line(self, line: str, is_cr: bool = False) -> None:
         evt = parse_event_line(line)
         if evt is None:
             if line.strip():
-                self._append_log(line.rstrip())
+                self._append_log(line.rstrip(), replace_last=is_cr)
             return
 
         etype = evt.get("event")
@@ -401,17 +523,20 @@ class TrainPage(QWidget):
             self._append_log(f"Step {step}/{total} (Epoch {epoch}/{total_epochs}) | loss={loss:.4f} | lr={lr:.2e}")
         elif etype == "checkpoint":
             self._append_log(f"[Checkpoint Saved] Epoch {evt.get('epoch', '?')} → {evt.get('path', '')}")
+        elif etype == "sample":
+            self._append_log(f"[Sample Preview] Epoch {evt.get('epoch', '?')} → {evt.get('path', '')}")
         elif etype == "completed":
             out_dir = evt.get("output_dir", "")
             out_file = evt.get("output_file", "")
             dry = bool(evt.get("dry_run", False))
+            early = bool(evt.get("stopped_early_saved", False))
             if out_dir:
                 self._last_output_dir = Path(out_dir)
-            self.progress_bar.setValue(100)
-            self.progress_bar.setFormat("Completed — 100%")
+            self.progress_bar.setValue(100 if not early else self.progress_bar.value())
+            self.progress_bar.setFormat("Stopped & Saved ✓" if early else "Completed — 100%")
             self.stage_card.set_metric(
-                "Done ✓",
-                "Practice run finished!" if dry else "LoRA adapter saved!",
+                "Saved ✓" if early else "Done ✓",
+                "Stopped early & saved!" if early else ("Practice run finished!" if dry else "LoRA adapter saved!"),
                 PALETTE["success"],
             )
             self._append_log(f"[Completed] Saved to: {out_file or out_dir}")
@@ -424,13 +549,17 @@ class TrainPage(QWidget):
             self.stage_card.set_metric("Error", "Check log below for details", PALETTE["danger"])
             self._append_log(f"[Error] {msg}")
 
-    def _on_process_finished(self, exit_code: int, _exit_status) -> None:
+    def _on_process_finished(self, proc: QProcess, exit_code: int, _exit_status) -> None:
+        if proc is not self._process:
+            return
         if self._stdout_buffer.strip():
             self._handle_line(self._stdout_buffer)
             self._stdout_buffer = ""
 
+        self._process = None
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
+        self.stop_save_btn.setEnabled(False)
         self.dry_run_check.setEnabled(True)
 
         if exit_code != 0 and self.stage_card.value_label.text() not in ("Error", "Stopped"):
@@ -441,14 +570,16 @@ class TrainPage(QWidget):
     def _open_output_folder(self) -> None:
         target = self._last_output_dir or self.config.project_output_path()
         if not target.exists():
-            target = Path(self.config.output_dir or Path.cwd())
+            target = Path(self.config.output_dir or Path.home())
         target.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(target.resolve())))
 
     def shutdown(self) -> None:
         self._gpu_timer.stop()
+        self._preflight_debounce.stop()
         if self.is_running() and self._process is not None:
+            proc = self._process
             self.stop_training()
-            self._process.waitForFinished(3000)
-            if self.is_running():
-                self._process.kill()
+            proc.waitForFinished(3000)
+            if proc.state() != QProcess.ProcessState.NotRunning:
+                proc.kill()

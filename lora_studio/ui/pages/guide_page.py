@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from lora_studio.core.dependencies import CUDA_TORCH_INDEX_URL, ML_CORE_PACKAGES, TORCH_PACKAGES
 from lora_studio.core.system_info import inspect_environment
 from lora_studio.ui.theme import PALETTE
 
@@ -182,7 +183,7 @@ class GuidePage(QWidget):
             if child.widget():
                 child.widget().deleteLater()
 
-        optional_pkgs = {"bitsandbytes", "soundfile"}
+        optional_pkgs = {"soundfile", "torchaudio"}
         for idx, (pkg, ver) in enumerate(env.packages.items()):
             row = idx // 3
             col = idx % 3
@@ -192,6 +193,9 @@ class GuidePage(QWidget):
             elif pkg in optional_pkgs:
                 color = PALETTE["text_muted"]
                 status_txt = "Optional"
+            elif pkg == "bitsandbytes":
+                color = PALETTE["text_muted"]
+                status_txt = "Needed for 4-bit QLoRA"
             else:
                 color = PALETTE["warning"]
                 status_txt = "Not installed"
@@ -208,7 +212,7 @@ class GuidePage(QWidget):
         self.install_log.clear()
         self._install_stage = 1
         self.install_log.appendPlainText(
-            "[Setup] Step 1/2: Installing PyTorch + TorchVision with NVIDIA CUDA (cu130)..."
+            "[Setup] Step 1/2: Installing PyTorch, TorchVision, and TorchAudio with NVIDIA CUDA (cu130)..."
         )
 
         self._install_proc = QProcess(self)
@@ -218,7 +222,7 @@ class GuidePage(QWidget):
 
         self._install_proc.start(
             sys.executable,
-            ["-m", "pip", "install", "torch", "torchvision", "--index-url", "https://download.pytorch.org/whl/cu130"],
+            ["-m", "pip", "install", *TORCH_PACKAGES, "--index-url", CUDA_TORCH_INDEX_URL],
         )
 
     def _on_install_output(self) -> None:
@@ -235,7 +239,7 @@ class GuidePage(QWidget):
                     "[Setup] CUDA cu130 wheel unavailable on this Python; trying standard PyTorch..."
                 )
                 self._install_stage = 15
-                self._install_proc.start(sys.executable, ["-m", "pip", "install", "torch", "torchvision"])
+                self._install_proc.start(sys.executable, ["-m", "pip", "install", *TORCH_PACKAGES])
                 return
             self._start_stage_two()
             return
@@ -254,8 +258,7 @@ class GuidePage(QWidget):
 
     def _start_stage_two(self) -> None:
         self._install_stage = 2
-        req_ml = Path(__file__).resolve().parents[2] / "requirements-ml.txt"
         self.install_log.appendPlainText(
-            "\n[Setup] Step 2/2: Installing Diffusers, PEFT, Transformers, Accelerate, Safetensors, and SoundFile..."
+            "\n[Setup] Step 2/2: Installing Diffusers, PEFT, Transformers, Accelerate, Safetensors, SoundFile, SciPy, and bitsandbytes..."
         )
-        self._install_proc.start(sys.executable, ["-m", "pip", "install", "-r", str(req_ml)])
+        self._install_proc.start(sys.executable, ["-m", "pip", "install", *ML_CORE_PACKAGES])
