@@ -2,6 +2,24 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.9.0] — 2026-12-11
+
+### Added
+- **Resumable Dataset & Voice Recording Sessions (`lora_studio/core/dataset_builder.py`, `lora_studio/ui/dataset_builder_dialog.py`):**
+  - Auto-saves **`voice_session.json`** inside the dataset folder after every recorded clip, line navigation, WAV scan, or dialog close — storing `blueprint_id`, `speaker_name`, `custom_terms`, categorized `script_lines`, `current_index`, and per-clip state (`recorded`, `duration_sec`, `warnings`, `updated_at`).
+  - Added **"Resume Saved Session…"** button and automatic detection of `voice_session.json` when selecting or entering an existing folder, restoring the exact script, checkmarks, total recorded minutes, and saved line position — plus a **"Next Unrecorded Line →"** shortcut (`find_next_unrecorded_index`).
+  - Added lightweight **`builder_session.json`** save/resume for Image Per-Photo Coach (tagged categories, captions, crop alignments) and Text Flashcard Coach (answered flashcards & current card index).
+- **Projects & Runs Stats Dashboard (`lora_studio/core/project_tracker.py`, `lora_studio/ui/pages/projects_page.py`, `lora_studio/ui/main_window.py`):**
+  - Added a new **`Projects & Stats`** page in the sidebar scanning `~/LoRA_Studio_Outputs` (+ active `config.output_dir`), `~/LoRA_Studio_Datasets`, and local Hugging Face cache (`~/.cache/huggingface/hub/`) off the UI thread via `_DashboardScanWorker(QThread)`.
+  - **4 Summary KPI Cards:** Projects & Runs (GPU vs Dry-Run breakdown), Trained LoRAs Ready, In-Progress Dataset Sessions, and Local Disk Storage Breakdown (Outputs vs Datasets vs Cached HF Base Models).
+  - **Modality Filter Pills** (`All` / `Image` / `Text` / `Voice`), **In-Progress Dataset Sessions** list with progress bars (`18 / 60 clips • 1.8 min`) and 1-click **"Resume in Builder →"** launch straight into Stage 3.
+  - **Training Runs & History Table** grouped by project with best-loss (`★`) highlighting, duration, checkpoints, status (`Completed`, `Stopped & Saved`, `Dry-Run`), and size/date.
+  - **Side-by-Side Run Comparison Panel** displaying Rank/Alpha, Learning Rate, Epochs/Steps, Final & Best Loss, `★ Best Loss` badge, and sample image preview thumbnails across runs in the selected project.
+  - **1-Click Run Actions:** **Load Config into Studio** (reloads into Steps 1–4), **Try This LoRA →** (opens Step 5 pre-loaded with that adapter), **Open Folder**, and **Delete Run** (with confirmation and run-folder safety check).
+- **Trainer Duration & Best-Loss Tracking (`lora_studio/core/trainer.py`):**
+  - Recorded `elapsed_seconds` and `best_loss` in `training_summary.json` for every real and dry-run training job.
+- **Expanded Tests:** Added unit & GUI tests in `tests/test_projects_and_sessions.py` covering `voice_session.json` + Image/Text `builder_session.json` save/resume, Next Unrecorded jump, trainer `elapsed_seconds`/`best_loss`, tracker scanning & storage aggregation, and Dashboard GUI filter/comparison/load-config/try-LoRA/delete flows (**55 total tests**: 52 passing locally + 3 real CPU ML tests running in CI).
+
 ## [0.8.0] — 2026-12-11
 
 ### Fixed

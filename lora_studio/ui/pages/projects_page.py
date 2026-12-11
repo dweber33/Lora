@@ -1,0 +1,691 @@
+"""Projects & Runs Stats Dashboard — resumable dataset sessions, run history, comparison & disk storage."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Dict, List, Optional
+
+from PySide6.QtCore import QObject, QSize, Qt, QThread, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QImageReader, QPixmap
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from lora_studio.core.config import TrainingConfig, default_output_dir
+from lora_studio.core.dataset_builder import default_datasets_dir
+from lora_studio.core.presets import Modality, get_modality_spec
+from lora_studio.core.project_tracker import (
+    DashboardSnapshot,
+    DatasetSessionRecord,
+    TrainingRunRecord,
+    delete_training_run,
+    format_bytes,
+    format_duration,
+    format_timestamp_short,
+    scan_dashboard_snapshot,
+)
+from lora_studio.ui.theme import PALETTE
+from lora_studio.ui.widgets import MetricCard
+
+
+class _DashboardScanWorker(QThread):
+    """Scans outputs, dataset sessions, and Hugging Face cache off the UI thread."""
+
+    finished_snapshot = Signal(object)  # DashboardSnapshot
+
+    def __init__(
+        self,
+        output_roots: List[Path],
+        dataset_roots: List[Path],
+        hf_cache_dir: Optional[Path] = None,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._output_roots = output_roots
+        self._dataset_roots = dataset_roots
+        self._hf_cache_dir = hf_cache_dir
+
+    def run(self) -> None:
+        snap = scan_dashboard_snapshot(
+            output_roots=self._output_roots,
+            dataset_roots=self._dataset_roots,
+            hf_cache_dir=self._hf_cache_dir,
+        )
+        self.finished_snapshot.emit(snap)
+
+
+def _clear_layout(layout) -> None:
+    while layout.count():
+        child = layout.takeAt(0)
+        if child.widget():
+            w = child.widget()
+            w.setParent(None)
+            w.deleteLater()
+        elif child.layout():
+            _clear_layout(child.layout())
+
+
+class ProjectsPage(QWidget):
+    """Main sidebar dashboard tracking projects, training runs, resumable builder sessions & disk storage."""
+
+    resume_session_requested = Signal(str, str)  # modality_value, session_path
+    load_config_requested = Signal(str)          # config.json path
+    try_lora_requested = Signal(str)             # adapter / safetensors path
+
+    def __init__(
+        self,
+        config: TrainingConfig,
+        *,
+        extra_output_roots: Optional[List[Path]] = None,
+        extra_dataset_roots: Optional[List[Path]] = None,
+        hf_cache_override: Optional[Path] = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.config = config
+        self._extra_output_roots: List[Path] = list(extra_output_roots or [])
+        self._extra_dataset_roots: List[Path] = list(extra_dataset_roots or [])
+        self._hf_cache_override: Optional[Path] = hf_cache_override
+
+        self._snapshot: DashboardSnapshot = DashboardSnapshot()
+        self._filtered_runs: List[TrainingRunRecord] = []
+        self._active_filter: str = "all"
+        self._scan_worker: Optional[_DashboardScanWorker] = None
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(24, 18, 24, 18)
+        root.setSpacing(12)
+
+        # Top Title + Modality Filter Bar
+        hdr_row = QHBoxLayout()
+        hdr_col = QVBoxLayout()
+        hdr_col.setSpacing(2)
+        title = QLabel("Projects & Runs Stats Dashboard")
+        title.setObjectName("PageTitle")
+        hdr_col.addWidget(title)
+
+        sub = QLabel(
+            "Resume saved dataset sessions, inspect training run history & loss scores, compare runs side-by-side, and monitor disk usage."
+        )
+        sub.setObjectName("PageSubtitle")
+        sub.setWordWrap(True)
+        hdr_col.addWidget(sub)
+        hdr_row.addLayout(hdr_col, 1)
+
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(6)
+        self._filter_buttons: Dict[str, QPushButton] = {}
+        for key, lbl in (("all", "All"), ("image", "Image"), ("text", "Text"), ("voice", "Voice")):
+            btn = QPushButton(lbl)
+            btn.setCheckable(True)
+            btn.setChecked(key == "all")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setStyleSheet(
+                "QPushButton { background-color: #0F172A; color: #CBD5E1; border: 1px solid #334155; "
+                "border-radius: 7px; padding: 6px 12px; font-size: 12px; font-weight: 600; }"
+                "QPushButton:checked { background-color: #1D4ED8; color: #FFFFFF; border-color: #60A5FA; }"
+            )
+            btn.clicked.connect(lambda _c=False, k=key: self.set_modality_filter(k))
+            self._filter_buttons[key] = btn
+            filter_row.addWidget(btn)
+
+        self.refresh_btn = QPushButton("↻ Refresh")
+        self.refresh_btn.setObjectName("SecondaryButton")
+        self.refresh_btn.clicked.connect(self.refresh_async)
+        filter_row.addWidget(self.refresh_btn)
+        hdr_row.addLayout(filter_row)
+        root.addLayout(hdr_row)
+
+        # Row 1: 4 Summary KPI Cards
+        kpi_row = QHBoxLayout()
+        kpi_row.setSpacing(10)
+        self.kpi_projects = MetricCard("PROJECTS & RUNS", "0 projects • 0 runs", "Scanning local folders…")
+        self.kpi_adapters = MetricCard("TRAINED LORAS READY", "0 ready", ".safetensors & PEFT adapters")
+        self.kpi_sessions = MetricCard("IN-PROGRESS SESSIONS", "0 active", "Resumable Voice / Image / Text drafts")
+        self.kpi_storage = MetricCard("DISK STORAGE", "0 B", "Outputs • Datasets • HF Cache")
+        for card in (self.kpi_projects, self.kpi_adapters, self.kpi_sessions, self.kpi_storage):
+            kpi_row.addWidget(card, 1)
+        root.addLayout(kpi_row)
+
+        # Row 2: In-Progress Dataset Sessions Card
+        sess_card = QFrame()
+        sess_card.setObjectName("Card")
+        sess_outer = QVBoxLayout(sess_card)
+        sess_outer.setContentsMargins(14, 10, 14, 10)
+        sess_outer.setSpacing(6)
+
+        sess_hdr_row = QHBoxLayout()
+        self.sessions_hdr_lbl = QLabel("In-Progress Dataset Sessions (0)")
+        self.sessions_hdr_lbl.setObjectName("SectionTitle")
+        sess_hdr_row.addWidget(self.sessions_hdr_lbl, 1)
+        sess_hint = QLabel("Auto-saved from Step 2's Guided Dataset Builder")
+        sess_hint.setStyleSheet("font-size: 11px; color: #94A3B8; background: transparent;")
+        sess_hdr_row.addWidget(sess_hint)
+        sess_outer.addLayout(sess_hdr_row)
+
+        sess_scroll = QScrollArea()
+        sess_scroll.setWidgetResizable(True)
+        sess_scroll.setMinimumHeight(88)
+        sess_scroll.setMaximumHeight(112)
+        sess_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        sess_inner = QWidget()
+        sess_inner.setStyleSheet("background: transparent;")
+        self.sessions_layout = QVBoxLayout(sess_inner)
+        self.sessions_layout.setContentsMargins(0, 0, 0, 0)
+        self.sessions_layout.setSpacing(6)
+        sess_scroll.setWidget(sess_inner)
+        sess_outer.addWidget(sess_scroll)
+        root.addWidget(sess_card)
+
+        # Row 3: Vertical Split — Full-width Runs History Table (Top) + Side-by-Side Comparison Cards (Bottom)
+        splitter = QSplitter(Qt.Orientation.Vertical)
+        splitter.setChildrenCollapsible(False)
+
+        # Top panel: Training Runs & History table + Action buttons
+        runs_card = QFrame()
+        runs_card.setObjectName("Card")
+        runs_col = QVBoxLayout(runs_card)
+        runs_col.setContentsMargins(12, 10, 12, 10)
+        runs_col.setSpacing(8)
+
+        runs_hdr_row = QHBoxLayout()
+        self.runs_hdr_lbl = QLabel("Training Runs & History (0)")
+        self.runs_hdr_lbl.setObjectName("SectionTitle")
+        runs_hdr_row.addWidget(self.runs_hdr_lbl, 1)
+        self.scan_status_lbl = QLabel("")
+        self.scan_status_lbl.setStyleSheet("font-size: 11px; color: #94A3B8; background: transparent;")
+        runs_hdr_row.addWidget(self.scan_status_lbl)
+        runs_col.addLayout(runs_hdr_row)
+
+        self.runs_table = QTableWidget(0, 10)
+        self.runs_table.setHorizontalHeaderLabels(
+            ["Project", "Mode", "Model & Preset", "Items", "Ep / Steps", "Final Loss", "Duration", "Ckpts", "Status", "Size • Date"]
+        )
+        self.runs_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.runs_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.runs_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.runs_table.verticalHeader().setVisible(False)
+        self.runs_table.setAlternatingRowColors(False)
+        self.runs_table.setStyleSheet(
+            "QTableWidget { background-color: #0B1120; border: 1px solid #26344C; border-radius: 8px; "
+            "gridline-color: #1E293B; color: #E2E8F0; font-size: 12px; }"
+            "QTableWidget::item { padding: 5px 8px; }"
+            "QTableWidget::item:selected { background-color: #1D3557; color: #F8FAFC; }"
+            "QHeaderView::section { background-color: #111827; color: #94A3B8; border: none; "
+            "border-bottom: 1px solid #26344C; padding: 6px; font-size: 11px; font-weight: 700; }"
+        )
+        hh = self.runs_table.horizontalHeader()
+        hh.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        hh.setMinimumSectionSize(54)
+        self.runs_table.itemSelectionChanged.connect(self._on_run_selection_changed)
+        runs_col.addWidget(self.runs_table, 1)
+
+        # 1-Click Run Actions Bar
+        act_row = QHBoxLayout()
+        act_row.setSpacing(8)
+        self.load_cfg_btn = QPushButton("Load Config into Studio")
+        self.load_cfg_btn.setObjectName("PrimaryButton")
+        self.load_cfg_btn.setEnabled(False)
+        self.load_cfg_btn.clicked.connect(self._on_load_config_clicked)
+        act_row.addWidget(self.load_cfg_btn)
+
+        self.try_lora_btn = QPushButton("Try This LoRA →")
+        self.try_lora_btn.setObjectName("PrimaryButton")
+        self.try_lora_btn.setEnabled(False)
+        self.try_lora_btn.setStyleSheet(
+            "QPushButton { background-color: #059669; color: #FFFFFF; border: 1px solid #10B981; "
+            "border-radius: 8px; padding: 7px 14px; font-weight: 700; }"
+            "QPushButton:hover { background-color: #047857; }"
+            "QPushButton:disabled { background-color: #334155; color: #94A3B8; border-color: #475569; }"
+        )
+        self.try_lora_btn.clicked.connect(self._on_try_lora_clicked)
+        act_row.addWidget(self.try_lora_btn)
+
+        self.open_dir_btn = QPushButton("Open Folder")
+        self.open_dir_btn.setObjectName("SecondaryButton")
+        self.open_dir_btn.setEnabled(False)
+        self.open_dir_btn.clicked.connect(self._on_open_folder_clicked)
+        act_row.addWidget(self.open_dir_btn)
+
+        act_row.addStretch()
+
+        self.delete_run_btn = QPushButton("Delete Run")
+        self.delete_run_btn.setObjectName("DangerButton")
+        self.delete_run_btn.setEnabled(False)
+        self.delete_run_btn.clicked.connect(self._on_delete_run_clicked)
+        act_row.addWidget(self.delete_run_btn)
+        runs_col.addLayout(act_row)
+
+        splitter.addWidget(runs_card)
+
+        # Bottom panel: Side-by-Side Project Run Comparison
+        cmp_card = QFrame()
+        cmp_card.setObjectName("Card")
+        cmp_outer = QVBoxLayout(cmp_card)
+        cmp_outer.setContentsMargins(12, 10, 12, 10)
+        cmp_outer.setSpacing(6)
+
+        cmp_hdr_row = QHBoxLayout()
+        self.cmp_hdr_lbl = QLabel("Side-by-Side Run Comparison")
+        self.cmp_hdr_lbl.setObjectName("SectionTitle")
+        cmp_hdr_row.addWidget(self.cmp_hdr_lbl)
+        self.cmp_sub_lbl = QLabel("Select any run above to compare all runs in that project side-by-side.")
+        self.cmp_sub_lbl.setStyleSheet("font-size: 11px; color: #94A3B8; background: transparent;")
+        cmp_hdr_row.addWidget(self.cmp_sub_lbl, 1, Qt.AlignmentFlag.AlignRight)
+        cmp_outer.addLayout(cmp_hdr_row)
+
+        cmp_scroll = QScrollArea()
+        cmp_scroll.setWidgetResizable(True)
+        cmp_scroll.setMinimumHeight(140)
+        cmp_inner = QWidget()
+        cmp_inner.setStyleSheet("background: transparent;")
+        self.compare_grid = QGridLayout(cmp_inner)
+        self.compare_grid.setContentsMargins(0, 0, 0, 0)
+        self.compare_grid.setSpacing(10)
+        cmp_scroll.setWidget(cmp_inner)
+        cmp_outer.addWidget(cmp_scroll, 1)
+
+        splitter.addWidget(cmp_card)
+        splitter.setStretchFactor(0, 2)
+        splitter.setStretchFactor(1, 2)
+        root.addWidget(splitter, 1)
+
+    # ------------------------------------------------------------------
+    # SCANNING (ASYNC FOR UI + SYNC FOR TESTS)
+    # ------------------------------------------------------------------
+    def _collect_roots(self) -> tuple[List[Path], List[Path]]:
+        out_roots = [Path(default_output_dir())]
+        if self.config.output_dir:
+            out_roots.append(Path(self.config.output_dir))
+        out_roots.extend(self._extra_output_roots)
+
+        ds_roots = [default_datasets_dir()]
+        if self.config.dataset_dir:
+            p = Path(self.config.dataset_dir)
+            ds_roots.append(p if p.is_dir() else p.parent)
+        ds_roots.extend(self._extra_dataset_roots)
+        return out_roots, ds_roots
+
+    def refresh_async(self) -> None:
+        """Scan outputs, dataset sessions, and HF cache on a background QThread (never blocks UI)."""
+        if self._scan_worker is not None and self._scan_worker.isRunning():
+            return
+        self.refresh_btn.setEnabled(False)
+        self.scan_status_lbl.setText("Scanning folders in background…")
+        out_roots, ds_roots = self._collect_roots()
+        worker = _DashboardScanWorker(
+            out_roots,
+            ds_roots,
+            hf_cache_dir=self._hf_cache_override,
+            parent=self,
+        )
+        worker.finished_snapshot.connect(lambda snap, w=worker: self._on_scan_finished(w, snap))
+        self._scan_worker = worker
+        worker.start()
+
+    def _on_scan_finished(self, worker: _DashboardScanWorker, snap: DashboardSnapshot) -> None:
+        if worker is not self._scan_worker:
+            worker.deleteLater()
+            return
+        self._scan_worker = None
+        worker.deleteLater()
+        self.refresh_btn.setEnabled(True)
+        self.scan_status_lbl.setText("")
+        self.apply_snapshot(snap)
+
+    def refresh_sync(self) -> DashboardSnapshot:
+        """Synchronous scan helper for automated tests (supersedes any older in-flight async scan)."""
+        self._scan_worker = None
+        self.refresh_btn.setEnabled(True)
+        self.scan_status_lbl.setText("")
+        out_roots, ds_roots = self._collect_roots()
+        snap = scan_dashboard_snapshot(
+            output_roots=out_roots,
+            dataset_roots=ds_roots,
+            hf_cache_dir=self._hf_cache_override,
+        )
+        self.apply_snapshot(snap)
+        return snap
+
+    def apply_snapshot(self, snap: DashboardSnapshot) -> None:
+        self._snapshot = snap
+        self._update_kpis()
+        self._render_sessions()
+        self._render_runs_table()
+
+    def set_modality_filter(self, filter_key: str) -> None:
+        self._active_filter = filter_key
+        for k, btn in self._filter_buttons.items():
+            btn.setChecked(k == filter_key)
+        self._render_sessions()
+        self._render_runs_table()
+
+    # ------------------------------------------------------------------
+    # RENDERING
+    # ------------------------------------------------------------------
+    def _update_kpis(self) -> None:
+        s = self._snapshot
+        self.kpi_projects.set_metric(
+            f"{s.total_projects} proj • {s.total_runs} runs",
+            f"{s.real_gpu_runs} GPU  •  {s.dry_runs} Dry-Run",
+            PALETTE["accent"],
+        )
+        self.kpi_adapters.set_metric(
+            f"{s.ready_adapters_count} ready",
+            ".safetensors & PEFT adapters ready to test",
+            PALETTE["success"] if s.ready_adapters_count else "#94A3B8",
+        )
+        if s.sessions:
+            top = s.sessions[0]
+            sub_sess = f"{top.modality.title()}: {top.progress_label}"
+        else:
+            sub_sess = "No saved sessions yet"
+        self.kpi_sessions.set_metric(
+            f"{s.in_progress_sessions_count} saved",
+            sub_sess,
+            "#C4B5FD" if s.sessions else "#94A3B8",
+        )
+        st = s.storage
+        self.kpi_storage.set_metric(
+            format_bytes(st.total_bytes),
+            f"Out: {format_bytes(st.outputs_bytes)} • Data: {format_bytes(st.datasets_bytes)} • HF ({st.hf_cached_models_count}): {format_bytes(st.hf_cache_bytes)}",
+            "#38BDF8",
+        )
+
+    def _render_sessions(self) -> None:
+        _clear_layout(self.sessions_layout)
+        visible = [
+            sess
+            for sess in self._snapshot.sessions
+            if self._active_filter == "all" or sess.modality == self._active_filter
+        ]
+        self.sessions_hdr_lbl.setText(f"In-Progress Dataset Sessions ({len(visible)})")
+
+        if not visible:
+            empty = QLabel(
+                "No saved builder sessions matching this filter. Use Step 2 → Guided Dataset Builder to auto-save Voice, Image, or Text progress."
+            )
+            empty.setWordWrap(True)
+            empty.setStyleSheet("font-size: 12px; color: #64748B; padding: 6px 2px; background: transparent;")
+            self.sessions_layout.addWidget(empty)
+            self.sessions_layout.addStretch()
+            return
+
+        for sess in visible:
+            row_frame = QFrame()
+            row_frame.setStyleSheet(
+                "QFrame { background-color: #0B1120; border: 1px solid #26344C; border-radius: 8px; }"
+            )
+            r_lay = QHBoxLayout(row_frame)
+            r_lay.setContentsMargins(10, 7, 10, 7)
+            r_lay.setSpacing(10)
+
+            try:
+                accent = get_modality_spec(Modality(sess.modality)).accent_hex
+            except Exception:
+                accent = "#3B82F6"
+
+            badge = QLabel(sess.modality.upper())
+            badge.setFixedWidth(54)
+            badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            badge.setStyleSheet(
+                f"background-color: rgba(30, 41, 59, 190); color: {accent}; border: 1px solid {accent}; "
+                "border-radius: 6px; padding: 2px 6px; font-size: 10px; font-weight: 700;"
+            )
+            r_lay.addWidget(badge)
+
+            title_lbl = QLabel(sess.title)
+            title_lbl.setStyleSheet("font-size: 12px; font-weight: 700; color: #F8FAFC; border: none; background: transparent;")
+            title_lbl.setMinimumWidth(140)
+            r_lay.addWidget(title_lbl, 2)
+
+            pbar = QProgressBar()
+            pbar.setRange(0, 100)
+            pbar.setValue(sess.percent)
+            pbar.setFormat(sess.progress_label)
+            pbar.setFixedHeight(20)
+            pbar.setMinimumWidth(180)
+            r_lay.addWidget(pbar, 3)
+
+            upd_lbl = QLabel(format_timestamp_short(sess.updated_at))
+            upd_lbl.setStyleSheet("font-size: 11px; color: #94A3B8; border: none; background: transparent;")
+            upd_lbl.setFixedWidth(108)
+            r_lay.addWidget(upd_lbl)
+
+            resume_btn = QPushButton("Resume in Builder →")
+            resume_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            resume_btn.setStyleSheet(
+                "QPushButton { background-color: #2563EB; color: #FFFFFF; border: 1px solid #3B82F6; "
+                "border-radius: 7px; padding: 5px 12px; font-size: 12px; font-weight: 700; }"
+                "QPushButton:hover { background-color: #1D4ED8; }"
+            )
+            resume_btn.clicked.connect(
+                lambda _c=False, m=sess.modality, p=str(sess.session_path): self.resume_session_requested.emit(m, p)
+            )
+            r_lay.addWidget(resume_btn)
+            self.sessions_layout.addWidget(row_frame)
+
+        self.sessions_layout.addStretch()
+
+    def _render_runs_table(self) -> None:
+        visible = [
+            r
+            for r in self._snapshot.runs
+            if self._active_filter == "all" or r.modality == self._active_filter
+        ]
+        # Group visually by project name (newest project first, runs within project newest first)
+        proj_order: Dict[str, int] = {}
+        for r in visible:
+            if r.project_name not in proj_order:
+                proj_order[r.project_name] = len(proj_order)
+        visible.sort(key=lambda r: (proj_order[r.project_name], r.timestamp), reverse=False)
+        # Keep runs newest-first inside each project group
+        grouped: List[TrainingRunRecord] = []
+        for pname in sorted(proj_order.keys(), key=lambda k: proj_order[k]):
+            p_runs = [r for r in visible if r.project_name == pname]
+            p_runs.sort(key=lambda r: r.timestamp, reverse=True)
+            grouped.extend(p_runs)
+
+        self._filtered_runs = grouped
+        self.runs_hdr_lbl.setText(f"Training Runs & History ({len(grouped)})")
+        best_by_proj = self._snapshot.best_loss_by_project()
+
+        self.runs_table.setRowCount(len(grouped))
+        for row_idx, run in enumerate(grouped):
+            is_best = (
+                run.final_loss is not None
+                and run.project_name in best_by_proj
+                and abs(run.final_loss - best_by_proj[run.project_name]) < 1e-7
+            )
+            loss_str = (
+                f"★ {run.final_loss:.4f}" if (run.final_loss is not None and is_best)
+                else f"{run.final_loss:.4f}" if run.final_loss is not None
+                else "—"
+            )
+            vals = [
+                run.project_name,
+                run.modality.title(),
+                f"{run.model_short_name} ({run.preset_label})",
+                str(run.items) if run.items else "—",
+                f"{run.epochs}ep / {run.total_steps}st",
+                loss_str,
+                format_duration(run.elapsed_seconds),
+                str(run.checkpoint_count),
+                run.status,
+                f"{format_bytes(run.size_bytes)} • {format_timestamp_short(run.timestamp)}",
+            ]
+            for col_idx, txt in enumerate(vals):
+                item = QTableWidgetItem(txt)
+                if col_idx == 5 and is_best:
+                    item.setForeground(QColor("#6EE7B7"))
+                elif col_idx == 8:
+                    if run.status == "Completed":
+                        item.setForeground(QColor("#6EE7B7"))
+                    elif run.status == "Stopped & Saved":
+                        item.setForeground(QColor("#FDE68A"))
+                    else:
+                        item.setForeground(QColor("#94A3B8"))
+                self.runs_table.setItem(row_idx, col_idx, item)
+
+        if grouped:
+            self.runs_table.selectRow(0)
+            self._update_selected_run_panels(grouped[0])
+        else:
+            self._update_selected_run_panels(None)
+
+    def selected_run(self) -> Optional[TrainingRunRecord]:
+        row = self.runs_table.currentRow()
+        if 0 <= row < len(self._filtered_runs):
+            return self._filtered_runs[row]
+        return None
+
+    def _on_run_selection_changed(self) -> None:
+        self._update_selected_run_panels(self.selected_run())
+
+    def _update_selected_run_panels(self, run: Optional[TrainingRunRecord]) -> None:
+        has_run = run is not None
+        self.load_cfg_btn.setEnabled(bool(run and run.config_path and run.config_path.is_file()))
+        self.try_lora_btn.setEnabled(has_run)
+        self.open_dir_btn.setEnabled(has_run)
+        self.delete_run_btn.setEnabled(has_run)
+
+        _clear_layout(self.compare_grid)
+        if run is None:
+            self.cmp_hdr_lbl.setText("Side-by-Side Run Comparison")
+            self.cmp_sub_lbl.setText("Select any training run on the left to compare runs in that project side-by-side.")
+            return
+
+        project_runs = self._snapshot.runs_for_project(run.project_name)
+        best_loss = self._snapshot.best_loss_by_project().get(run.project_name)
+        self.cmp_hdr_lbl.setText(f"Run Comparison — {run.project_name} ({len(project_runs)} run(s))")
+        if len(project_runs) > 1:
+            self.cmp_sub_lbl.setText(
+                "Compare Rank, Learning Rate, Epochs, Final Loss, and sample previews across runs to pick your best LoRA."
+            )
+        else:
+            self.cmp_sub_lbl.setText(
+                "Run another experiment with the same LoRA Name to compare hyperparameters, loss, and sample previews side-by-side."
+            )
+
+        for idx, prun in enumerate(project_runs[:6]):
+            is_best = (
+                prun.final_loss is not None
+                and best_loss is not None
+                and abs(prun.final_loss - best_loss) < 1e-7
+                and len(project_runs) > 1
+            )
+            is_selected = prun.run_dir == run.run_dir
+            border = "#10B981" if is_best else ("#3B82F6" if is_selected else "#26344C")
+
+            card = QFrame()
+            card.setStyleSheet(
+                f"QFrame {{ background-color: #0B1120; border: 1px solid {border}; border-radius: 9px; }}"
+            )
+            c_lay = QVBoxLayout(card)
+            c_lay.setContentsMargins(10, 8, 10, 8)
+            c_lay.setSpacing(5)
+
+            top_r = QHBoxLayout()
+            name_lbl = QLabel(prun.run_name)
+            name_lbl.setStyleSheet("font-size: 11px; font-weight: 700; color: #F8FAFC; border: none; background: transparent;")
+            top_r.addWidget(name_lbl, 1)
+
+            if is_best:
+                best_pill = QLabel("★ Best Loss")
+                best_pill.setStyleSheet(
+                    "background-color: rgba(16, 185, 129, 50); color: #6EE7B7; border: 1px solid #10B981; "
+                    "border-radius: 7px; padding: 1px 6px; font-size: 10px; font-weight: 700;"
+                )
+                top_r.addWidget(best_pill)
+            c_lay.addLayout(top_r)
+
+            loss_txt = f"{prun.final_loss:.4f}" if prun.final_loss is not None else "—"
+            best_txt = f"{prun.best_loss:.4f}" if prun.best_loss is not None else "—"
+            metrics_lbl = QLabel(
+                f"<b>{prun.model_short_name}</b> • {prun.status}<br/>"
+                f"Rank: <b>{prun.lora_rank}</b> (α {prun.lora_alpha}) • LR: <b>{prun.learning_rate:.1e}</b><br/>"
+                f"Epochs: <b>{prun.epochs}</b> ({prun.total_steps} steps) • Dur: <b>{format_duration(prun.elapsed_seconds)}</b><br/>"
+                f"Final Loss: <b style='color:#6EE7B7;'>{loss_txt}</b> • Best: <b>{best_txt}</b>"
+            )
+            metrics_lbl.setWordWrap(True)
+            metrics_lbl.setStyleSheet("font-size: 11px; color: #CBD5E1; border: none; background: transparent;")
+            c_lay.addWidget(metrics_lbl)
+
+            if prun.sample_images:
+                thumb_row = QHBoxLayout()
+                thumb_row.setSpacing(6)
+                for img_path in prun.sample_images[:2]:
+                    reader = QImageReader(str(img_path))
+                    reader.setAutoTransform(True)
+                    sz = reader.size()
+                    if sz.isValid() and sz.width() > 0 and sz.height() > 0:
+                        reader.setScaledSize(sz.scaled(QSize(64, 64), Qt.AspectRatioMode.KeepAspectRatio))
+                    img = reader.read()
+                    if not img.isNull():
+                        tlbl = QLabel()
+                        tlbl.setPixmap(QPixmap.fromImage(img))
+                        tlbl.setToolTip(img_path.name)
+                        tlbl.setStyleSheet("border: 1px solid #334155; border-radius: 4px; background: #020617;")
+                        thumb_row.addWidget(tlbl)
+                thumb_row.addStretch()
+                c_lay.addLayout(thumb_row)
+
+            c_lay.addStretch()
+            self.compare_grid.addWidget(card, idx // 3, idx % 3)
+
+    # ------------------------------------------------------------------
+    # 1-CLICK RUN ACTIONS
+    # ------------------------------------------------------------------
+    def _on_load_config_clicked(self) -> None:
+        run = self.selected_run()
+        if run and run.config_path and run.config_path.is_file():
+            self.load_config_requested.emit(str(run.config_path))
+
+    def _on_try_lora_clicked(self) -> None:
+        run = self.selected_run()
+        if run is None:
+            return
+        target = run.output_file if (run.output_file and run.output_file.exists()) else run.run_dir
+        self.try_lora_requested.emit(str(target))
+
+    def _on_open_folder_clicked(self) -> None:
+        run = self.selected_run()
+        if run and run.run_dir.exists():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(run.run_dir.resolve())))
+
+    def _on_delete_run_clicked(self) -> None:
+        run = self.selected_run()
+        if run is None:
+            return
+        reply = QMessageBox.question(
+            self,
+            "Delete Training Run?",
+            f"Permanently delete run folder:\n{run.run_dir}\n\n"
+            f"Size: {format_bytes(run.size_bytes)} • Project: {run.project_name}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        if delete_training_run(run.run_dir):
+            self.refresh_async()
+
+    def shutdown(self) -> None:
+        if self._scan_worker is not None and self._scan_worker.isRunning():
+            self._scan_worker.wait(1500)

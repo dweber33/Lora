@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
+from pathlib import Path
 from typing import List
 
 from PySide6.QtCore import Qt
@@ -20,8 +22,10 @@ from lora_studio import __app_name__, __version__
 from lora_studio.core.config import TrainingConfig
 from lora_studio.core.presets import Modality, ModelFamily, QualityPreset, get_modality_spec
 from lora_studio.core.system_info import query_gpu_info
+from lora_studio.ui.dataset_builder_dialog import DatasetBuilderDialog
 from lora_studio.ui.pages.dataset_page import DatasetPage
 from lora_studio.ui.pages.guide_page import GuidePage
+from lora_studio.ui.pages.projects_page import ProjectsPage
 from lora_studio.ui.pages.settings_page import SettingsPage
 from lora_studio.ui.pages.setup_page import SetupPage
 from lora_studio.ui.pages.test_page import TestLoRAPage
@@ -85,13 +89,14 @@ class MainWindow(QMainWindow):
             "3.  Project Settings",
             "4.  Train && Monitor",
             "5.  Try Your LoRA",
+            "◫  Projects && Stats",
             "★  Learn && Setup",
         ]
         self._nav_buttons: List[QPushButton] = []
         for idx, text in enumerate(nav_labels):
             if idx == 5:
                 sb_layout.addSpacing(12)
-                help_hdr = QLabel("HELP & ENGINE")
+                help_hdr = QLabel("WORKSPACE & HELP")
                 help_hdr.setStyleSheet(
                     "font-size: 10px; font-weight: 700; color: #64748B; letter-spacing: 0.8px; "
                     "padding-left: 6px; background: transparent;"
@@ -142,6 +147,7 @@ class MainWindow(QMainWindow):
         self.settings_page = SettingsPage(self.config)
         self.train_page = TrainPage(self.config, initial_gpu=self.gpu_info)
         self.test_page = TestLoRAPage(self.config)
+        self.projects_page = ProjectsPage(self.config)
         self.guide_page = GuidePage()
 
         self.stack.addWidget(self.setup_page)
@@ -149,6 +155,7 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self.settings_page)
         self.stack.addWidget(self.train_page)
         self.stack.addWidget(self.test_page)
+        self.stack.addWidget(self.projects_page)
         self.stack.addWidget(self.guide_page)
         root.addWidget(self.stack, 1)
 
@@ -169,6 +176,10 @@ class MainWindow(QMainWindow):
         self.train_page.jump_to_page.connect(self.select_page)
         self.train_page.run_completed.connect(self.test_page.set_lora_path)
         self.guide_page.environment_updated.connect(self.train_page.invalidate_env_cache)
+
+        self.projects_page.resume_session_requested.connect(self.resume_builder_session)
+        self.projects_page.load_config_requested.connect(self.load_run_config_into_studio)
+        self.projects_page.try_lora_requested.connect(self.try_lora_in_playground)
 
         # Prevent Train and Try Your LoRA from launching two simultaneous GPU workers
         self.test_page.set_gpu_busy_checker(
@@ -213,7 +224,52 @@ class MainWindow(QMainWindow):
         elif index == 4:
             self.test_page.refresh_from_config()
         elif index == 5:
+            self.projects_page.refresh_async()
+        elif index == 6:
             self.guide_page.refresh_status()
+
+    def load_run_config_into_studio(self, config_path: str) -> bool:
+        """Reload a past run's config.json into Steps 1–4 and jump to Project Settings."""
+        p = Path(config_path)
+        if not p.is_file():
+            return False
+        loaded = TrainingConfig.load_json(p)
+        for field_name, val in asdict(loaded).items():
+            setattr(self.config, field_name, val)
+        self._sync_all_pages()
+        self.select_page(2)
+        return True
+
+    def try_lora_in_playground(self, lora_path: str) -> None:
+        """Open Step 5 (Try Your LoRA) pre-loaded with the selected trained adapter."""
+        self.test_page.set_lora_path(lora_path)
+        self.select_page(4)
+
+    def resume_builder_session(self, modality_value: str, session_path: str) -> None:
+        """Launch the Guided Dataset Builder straight into Stage 3 with a saved session restored."""
+        try:
+            mod = Modality(modality_value)
+        except Exception:
+            mod = self.config.get_modality()
+        cur_model = self.config.get_model_family() if self.config.get_modality() == mod else None
+        cur_preset = self.config.get_preset() if cur_model is not None else None
+
+        dlg = DatasetBuilderDialog(
+            mod,
+            current_model=cur_model,
+            current_preset=cur_preset,
+            resume_session_path=Path(session_path),
+            parent=self,
+        )
+        accepted = dlg.exec() == DatasetBuilderDialog.DialogCode.Accepted and dlg.result_data is not None
+        if accepted and dlg.result_data is not None:
+            if self.config.get_modality() != mod:
+                self.setup_page._on_modality_clicked(mod.value)
+            self.dataset_page.apply_builder_result(dlg.result_data)
+            self._sync_all_pages()
+            self.select_page(1)
+        elif self.stack.currentIndex() == 5:
+            self.projects_page.refresh_async()
 
     def _sync_all_pages(self) -> None:
         self._refresh_mode_pill()
@@ -231,4 +287,5 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:  # noqa: N802
         self.train_page.shutdown()
         self.test_page.shutdown()
+        self.projects_page.shutdown()
         super().closeEvent(event)

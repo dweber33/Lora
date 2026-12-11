@@ -238,10 +238,10 @@ def _run_training_loop(
     cancel_flag: Optional[Path] = None,
     save_cancel_flag: Optional[Path] = None,
     sample_fn: Optional[Callable[[Path, int], None]] = None,
-) -> Tuple[str, int, float, List[str]]:
+) -> Tuple[str, int, float, Optional[float], float, List[str]]:
     """Shared gradient-accumulation loop for Image, Text, and Voice LoRA training.
 
-    Returns (status: 'completed'|'cancelled'|'saved_and_stopped', global_step, final_loss, checkpoints).
+    Returns (status: 'completed'|'cancelled'|'saved_and_stopped', global_step, final_loss, best_loss, elapsed_seconds, checkpoints).
     """
     import torch
 
@@ -260,6 +260,7 @@ def _run_training_loop(
     accum_count = 0
     checkpoints: List[str] = []
     final_loss = 0.0
+    best_loss: Optional[float] = None
     start_time = time.monotonic()
 
     for epoch in range(1, config.epochs + 1):
@@ -267,10 +268,10 @@ def _run_training_loop(
             if _flag_set(save_cancel_flag):
                 emit_event("stage", stage=f"Stopping & saving LoRA at epoch {epoch}, step {global_step}...")
                 save_fn(out_dir)
-                return ("saved_and_stopped", global_step, final_loss, checkpoints)
+                return ("saved_and_stopped", global_step, final_loss, best_loss, round(time.monotonic() - start_time, 2), checkpoints)
             if _flag_set(cancel_flag):
                 emit_event("cancelled", message=f"Training stopped by user at epoch {epoch}, step {global_step}.")
-                return ("cancelled", global_step, final_loss, checkpoints)
+                return ("cancelled", global_step, final_loss, best_loss, round(time.monotonic() - start_time, 2), checkpoints)
 
             loss = forward_step(batch)
             scaled_loss = loss / max(1, config.gradient_accumulation_steps)
@@ -301,6 +302,8 @@ def _run_training_loop(
 
                 global_step += 1
                 final_loss = accum_loss / max(1, accum_count)
+                if math.isfinite(final_loss):
+                    best_loss = final_loss if best_loss is None else min(best_loss, final_loss)
                 accum_loss, accum_count = 0.0, 0
                 elapsed = time.monotonic() - start_time
                 eta = max(0.0, (elapsed / global_step) * max(0, total_steps - global_step))
@@ -335,7 +338,7 @@ def _run_training_loop(
         except Exception as exc:
             emit_event("log", message=f"Warning: final sample preview failed: {exc}")
 
-    return ("completed", global_step, final_loss, checkpoints)
+    return ("completed", global_step, final_loss, best_loss, round(time.monotonic() - start_time, 2), checkpoints)
 
 
 # =============================================================================
@@ -446,6 +449,8 @@ def _run_dry_run(
         "Turn off 'Practice / Dry-Run Mode' to train a real GPU LoRA adapter.\n",
         encoding="utf-8",
     )
+    elapsed_seconds = round(time.monotonic() - start_time, 2)
+    best_loss = round(min(losses), 5) if losses else None
     _save_run_metadata(
         out_dir,
         config,
@@ -455,6 +460,8 @@ def _run_dry_run(
             "items": item_count,
             "total_steps": len(losses),
             "final_loss": round(losses[-1], 5) if losses else None,
+            "best_loss": best_loss,
+            "elapsed_seconds": elapsed_seconds,
             "checkpoints": checkpoints,
             "output_file": str(final_note),
         },
@@ -931,7 +938,7 @@ def _run_image_training(
     emit_event("stage", stage=f"Training {model_spec.short_name} LoRA...")
     trainable_model.train()
 
-    status, global_step, final_loss, checkpoints = _run_training_loop(
+    status, global_step, final_loss, best_loss, elapsed_seconds, checkpoints = _run_training_loop(
         config=config,
         out_dir=out_dir,
         dataloader=dataloader,
@@ -964,6 +971,8 @@ def _run_image_training(
             "items": ds_summary.image_count,
             "total_steps": global_step,
             "final_loss": round(final_loss, 5),
+            "best_loss": round(best_loss, 5) if best_loss is not None else None,
+            "elapsed_seconds": elapsed_seconds,
             "checkpoints": checkpoints,
             "output_file": str(friendly_weights if friendly_weights.exists() else out_dir),
         },
@@ -1139,7 +1148,7 @@ def _run_text_training(
     emit_event("stage", stage=f"Training {model_spec.short_name} Text LoRA...")
     model.train()
 
-    status, global_step, final_loss, checkpoints = _run_training_loop(
+    status, global_step, final_loss, best_loss, elapsed_seconds, checkpoints = _run_training_loop(
         config=config,
         out_dir=out_dir,
         dataloader=dataloader,
@@ -1168,6 +1177,8 @@ def _run_text_training(
             "dropped_overlong": dropped_overlong,
             "total_steps": global_step,
             "final_loss": round(final_loss, 5),
+            "best_loss": round(best_loss, 5) if best_loss is not None else None,
+            "elapsed_seconds": elapsed_seconds,
             "checkpoints": checkpoints,
             "output_file": str(adapter_file if adapter_file.exists() else out_dir),
         },
@@ -1535,7 +1546,7 @@ def _run_voice_training(
     emit_event("stage", stage=f"Training {model_spec.short_name} Voice LoRA...")
     model.train()
 
-    status, global_step, final_loss, checkpoints = _run_training_loop(
+    status, global_step, final_loss, best_loss, elapsed_seconds, checkpoints = _run_training_loop(
         config=config,
         out_dir=out_dir,
         dataloader=dataloader,
@@ -1563,6 +1574,8 @@ def _run_voice_training(
             "items": len(transcribed),
             "total_steps": global_step,
             "final_loss": round(final_loss, 5),
+            "best_loss": round(best_loss, 5) if best_loss is not None else None,
+            "elapsed_seconds": elapsed_seconds,
             "checkpoints": checkpoints,
             "output_file": str(adapter_file if adapter_file.exists() else out_dir),
         },

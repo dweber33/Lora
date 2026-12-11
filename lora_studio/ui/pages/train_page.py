@@ -317,7 +317,7 @@ class TrainPage(QWidget):
             )
             self.fix_btn.setVisible(True)
             self.fix_btn.setText("Open Learn & Setup")
-            self._fix_target_page = 5
+            self._fix_target_page = 6
             self.start_btn.setEnabled(not self.is_running())
         elif mspec.requires_hf_token and (not self.config.dry_run) and not (self._hf_token or detect_hf_token()):
             self._set_banner_style("WarningBanner")

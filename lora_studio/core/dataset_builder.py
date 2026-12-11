@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import array
 import hashlib
+import json
 import math
 import re
 import statistics
 import sys
 import wave
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from PIL import Image, ImageFilter, ImageOps, ImageStat
 
@@ -184,6 +186,7 @@ class VoiceRecordingMetrics:
     too_quiet: bool = False
     too_long: bool = False
     too_short: bool = False
+    updated_at: str = ""
 
 
 @dataclass
@@ -203,6 +206,7 @@ class VoiceClipDraft:
     too_quiet: bool = False
     too_long: bool = False
     too_short: bool = False
+    updated_at: str = ""
 
     @property
     def warnings(self) -> List[str]:
@@ -1807,7 +1811,12 @@ def build_voice_clip_drafts(
     ]
 
 
-def apply_metrics_to_voice_draft(draft: VoiceClipDraft, metrics: VoiceRecordingMetrics) -> None:
+def apply_metrics_to_voice_draft(
+    draft: VoiceClipDraft,
+    metrics: VoiceRecordingMetrics,
+    *,
+    timestamp: str | None = None,
+) -> None:
     """Update a VoiceClipDraft in-place from recorded or disk-inspected WAV metrics."""
     draft.recorded = True
     draft.duration_sec = metrics.duration_sec
@@ -1820,6 +1829,7 @@ def apply_metrics_to_voice_draft(draft: VoiceClipDraft, metrics: VoiceRecordingM
     draft.too_quiet = metrics.too_quiet
     draft.too_long = metrics.too_long
     draft.too_short = metrics.too_short
+    draft.updated_at = timestamp if timestamp is not None else datetime.now().isoformat(timespec="seconds")
 
 
 def scan_voice_drafts_from_disk(
@@ -1936,3 +1946,379 @@ def create_voice_workspace(
     meta_csv = output_dir / "metadata.csv"
     meta_csv.write_text("\n".join(rows) + "\n", encoding="utf-8")
     return script_file, len(lines_to_write)
+
+
+# ---------------------------------------------------------------------------
+# Resumable Dataset & Voice Recording Session Persistence
+# ---------------------------------------------------------------------------
+
+VOICE_SESSION_FILENAME = "voice_session.json"
+BUILDER_SESSION_FILENAME = "builder_session.json"
+
+
+@dataclass
+class VoiceSessionData:
+    session_path: Path
+    dataset_dir: Path
+    blueprint_id: str
+    speaker_name: str
+    custom_terms: List[str]
+    current_index: int
+    updated_at: str
+    drafts: List[VoiceClipDraft]
+
+
+@dataclass
+class ImageSessionData:
+    session_path: Path
+    dataset_dir: Path
+    blueprint_id: str
+    subject_name: str
+    trigger_word: str
+    class_word: str
+    current_index: int
+    updated_at: str
+    drafts: List[PhotoDraft]
+
+
+@dataclass
+class TextSessionData:
+    session_path: Path
+    output_file: Path
+    blueprint_id: str
+    topic_domain: str
+    persona_or_tone: str
+    current_index: int
+    updated_at: str
+    cards: List[TextExample]
+
+
+def find_next_unrecorded_index(drafts: Sequence[VoiceClipDraft], start_after: int = -1) -> Optional[int]:
+    """Return index of the next unrecorded voice clip after start_after (wrapping around), or None if all recorded."""
+    n = len(drafts)
+    if n == 0:
+        return None
+    for offset in range(1, n + 1):
+        cand = (start_after + offset) % n
+        if not drafts[cand].recorded:
+            return cand
+    return None
+
+
+def save_voice_session(
+    output_dir: Path,
+    *,
+    blueprint_id: str,
+    speaker_name: str,
+    custom_terms: Sequence[str],
+    drafts: Sequence[VoiceClipDraft],
+    current_index: int = 0,
+) -> Path:
+    """Save voice recording progress to `<output_dir>/voice_session.json` so sessions can be resumed anytime."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    progress = compute_voice_progress(drafts)
+
+    serialized_lines: List[Dict[str, Any]] = []
+    for d in drafts:
+        serialized_lines.append(
+            {
+                "index": d.line.index,
+                "clip_filename": d.line.clip_filename,
+                "category_key": d.line.category_key,
+                "category_label": d.line.category_label,
+                "text": d.line.text,
+                "recorded": bool(d.recorded),
+                "duration_sec": round(float(d.duration_sec), 2),
+                "sample_rate": int(d.sample_rate or 16000),
+                "raw_rms_dbfs": round(float(d.raw_rms_dbfs), 1),
+                "raw_peak_dbfs": round(float(d.raw_peak_dbfs), 1),
+                "rms_dbfs": round(float(d.rms_dbfs), 1),
+                "peak_dbfs": round(float(d.peak_dbfs), 1),
+                "clipped": bool(d.clipped),
+                "too_quiet": bool(d.too_quiet),
+                "too_long": bool(d.too_long),
+                "too_short": bool(d.too_short),
+                "warnings": list(d.warnings),
+                "updated_at": d.updated_at,
+            }
+        )
+
+    payload = {
+        "schema_version": 1,
+        "modality": Modality.VOICE.value,
+        "blueprint_id": blueprint_id,
+        "speaker_name": speaker_name,
+        "custom_terms": [t.strip() for t in custom_terms if t.strip()],
+        "current_index": max(0, min(len(drafts) - 1, int(current_index))) if drafts else 0,
+        "updated_at": now_iso,
+        "recorded_count": progress.recorded_count,
+        "total_count": progress.total_count,
+        "total_duration_sec": progress.total_duration_sec,
+        "script_lines": serialized_lines,
+    }
+    session_file = output_dir / VOICE_SESSION_FILENAME
+    session_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return session_file
+
+
+def load_voice_session(path_or_dir: Path, max_duration_sec: float = 15.0) -> Optional[VoiceSessionData]:
+    """Load `<folder>/voice_session.json` and reconcile per-clip recorded state with WAV files on disk."""
+    target = Path(path_or_dir)
+    session_file = target / VOICE_SESSION_FILENAME if target.is_dir() else target
+    if not session_file.is_file():
+        return None
+    try:
+        raw = json.loads(session_file.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or not isinstance(raw.get("script_lines"), list):
+            return None
+    except Exception:
+        return None
+
+    dataset_dir = session_file.parent
+    drafts: List[VoiceClipDraft] = []
+    for pos, entry in enumerate(raw["script_lines"], start=1):
+        if not isinstance(entry, dict):
+            continue
+        clip_fname = str(entry.get("clip_filename") or f"clip_{pos:03d}.wav")
+        line = VoiceScriptLine(
+            index=int(entry.get("index", pos)),
+            clip_filename=clip_fname,
+            category_key=str(entry.get("category_key") or "phonetic_core"),
+            category_label=str(entry.get("category_label") or "Phonetically Balanced Core"),
+            text=str(entry.get("text") or ""),
+        )
+        wav_path = dataset_dir / clip_fname
+        draft = VoiceClipDraft(
+            line=line,
+            wav_path=wav_path,
+            recorded=bool(entry.get("recorded", False)),
+            duration_sec=float(entry.get("duration_sec", 0.0) or 0.0),
+            sample_rate=int(entry.get("sample_rate", 16000) or 16000),
+            raw_rms_dbfs=float(entry.get("raw_rms_dbfs", -96.0)),
+            raw_peak_dbfs=float(entry.get("raw_peak_dbfs", -96.0)),
+            rms_dbfs=float(entry.get("rms_dbfs", -96.0)),
+            peak_dbfs=float(entry.get("peak_dbfs", -96.0)),
+            clipped=bool(entry.get("clipped", False)),
+            too_quiet=bool(entry.get("too_quiet", False)),
+            too_long=bool(entry.get("too_long", False)),
+            too_short=bool(entry.get("too_short", False)),
+            updated_at=str(entry.get("updated_at") or ""),
+        )
+
+        # Reconcile with disk: detect externally dropped WAVs or missing/deleted WAVs
+        if wav_path.is_file():
+            if not draft.recorded or draft.duration_sec <= 0:
+                metrics = inspect_voice_clip_wav(wav_path, max_duration_sec=max_duration_sec)
+                if metrics is not None and metrics.duration_sec > 0:
+                    apply_metrics_to_voice_draft(draft, metrics, timestamp=draft.updated_at or "")
+        else:
+            draft.recorded = False
+            draft.duration_sec = 0.0
+            draft.clipped = False
+            draft.too_quiet = False
+            draft.too_long = False
+            draft.too_short = False
+
+        drafts.append(draft)
+
+    if not drafts:
+        return None
+
+    bp_id = str(raw.get("blueprint_id") or "voice_tts")
+    if bp_id not in GOAL_BLUEPRINTS:
+        bp_id = "voice_tts"
+    cur_idx = max(0, min(len(drafts) - 1, int(raw.get("current_index", 0) or 0)))
+    return VoiceSessionData(
+        session_path=session_file,
+        dataset_dir=dataset_dir,
+        blueprint_id=bp_id,
+        speaker_name=str(raw.get("speaker_name") or "clip"),
+        custom_terms=[str(t) for t in raw.get("custom_terms", []) if str(t).strip()],
+        current_index=cur_idx,
+        updated_at=str(raw.get("updated_at") or ""),
+        drafts=drafts,
+    )
+
+
+def save_image_builder_session(
+    output_dir: Path,
+    *,
+    blueprint_id: str,
+    subject_name: str,
+    trigger_word: str,
+    class_word: str,
+    drafts: Sequence[PhotoDraft],
+    current_index: int = 0,
+) -> Path:
+    """Save Image Per-Photo Coach progress to `<output_dir>/builder_session.json`."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    included = [d for d in drafts if d.include]
+    tagged_count = sum(1 for d in included if d.shot_category or d.caption_edited)
+
+    photos_payload = [
+        {
+            "source_path": str(d.source_path),
+            "include": bool(d.include),
+            "shot_category": d.shot_category,
+            "crop_align": d.crop_align,
+            "selected_tags": list(d.selected_tags),
+            "caption": d.caption,
+            "caption_edited": bool(d.caption_edited),
+        }
+        for d in drafts
+    ]
+
+    payload = {
+        "schema_version": 1,
+        "modality": Modality.IMAGE.value,
+        "blueprint_id": blueprint_id,
+        "subject_name": subject_name,
+        "trigger_word": trigger_word,
+        "class_word": class_word,
+        "current_index": max(0, min(len(drafts) - 1, int(current_index))) if drafts else 0,
+        "updated_at": now_iso,
+        "completed_count": tagged_count,
+        "total_count": len(included) if included else len(drafts),
+        "photos": photos_payload,
+    }
+    session_file = output_dir / BUILDER_SESSION_FILENAME
+    session_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return session_file
+
+
+def load_image_builder_session(path_or_dir: Path) -> Optional[ImageSessionData]:
+    """Load an Image `builder_session.json` and restore per-photo tags, categories, and crop alignment."""
+    target = Path(path_or_dir)
+    session_file = target / BUILDER_SESSION_FILENAME if target.is_dir() else target
+    if not session_file.is_file():
+        return None
+    try:
+        raw = json.loads(session_file.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or raw.get("modality") != Modality.IMAGE.value:
+            return None
+    except Exception:
+        return None
+
+    bp_id = str(raw.get("blueprint_id") or "image_person")
+    if bp_id not in GOAL_BLUEPRINTS:
+        bp_id = "image_person"
+    trigger_word = str(raw.get("trigger_word") or "")
+    class_word = str(raw.get("class_word") or "")
+    entries = raw.get("photos") or []
+
+    src_paths: List[Path] = []
+    saved_by_path: Dict[str, Dict[str, Any]] = {}
+    for entry in entries:
+        if not isinstance(entry, dict) or not entry.get("source_path"):
+            continue
+        p = Path(str(entry["source_path"]))
+        if p.is_file():
+            src_paths.append(p)
+            saved_by_path[str(p)] = entry
+
+    drafts = analyze_photo_drafts(
+        src_paths,
+        trigger_word=trigger_word,
+        class_word=class_word,
+        prefer_top_crop_for_portraits=bp_id in ("image_person", "image_pet"),
+    )
+    for d in drafts:
+        saved = saved_by_path.get(str(d.source_path))
+        if saved:
+            d.include = bool(saved.get("include", d.include))
+            d.shot_category = str(saved.get("shot_category") or "")
+            d.crop_align = str(saved.get("crop_align") or d.crop_align)
+            d.selected_tags = [str(t) for t in saved.get("selected_tags", [])]
+            d.caption = str(saved.get("caption") or d.caption)
+            d.caption_edited = bool(saved.get("caption_edited", False))
+
+    cur_idx = max(0, min(len(drafts) - 1, int(raw.get("current_index", 0) or 0))) if drafts else 0
+    return ImageSessionData(
+        session_path=session_file,
+        dataset_dir=session_file.parent,
+        blueprint_id=bp_id,
+        subject_name=str(raw.get("subject_name") or ""),
+        trigger_word=trigger_word,
+        class_word=class_word,
+        current_index=cur_idx,
+        updated_at=str(raw.get("updated_at") or ""),
+        drafts=drafts,
+    )
+
+
+def save_text_builder_session(
+    output_file: Path,
+    *,
+    blueprint_id: str,
+    topic_domain: str,
+    persona_or_tone: str,
+    cards: Sequence[TextExample],
+    current_index: int = 0,
+) -> Path:
+    """Save Text Flashcard Coach progress to `<folder>/builder_session.json`."""
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    answered = sum(1 for c in cards if c.is_valid)
+
+    payload = {
+        "schema_version": 1,
+        "modality": Modality.TEXT.value,
+        "blueprint_id": blueprint_id,
+        "output_file": str(output_file),
+        "topic_domain": topic_domain,
+        "persona_or_tone": persona_or_tone,
+        "current_index": max(0, min(len(cards) - 1, int(current_index))) if cards else 0,
+        "updated_at": now_iso,
+        "completed_count": answered,
+        "total_count": len(cards),
+        "cards": [
+            {"system": c.system, "prompt": c.prompt, "response": c.response}
+            for c in cards
+        ],
+    }
+    session_file = output_file.parent / BUILDER_SESSION_FILENAME
+    session_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return session_file
+
+
+def load_text_builder_session(path_or_dir: Path) -> Optional[TextSessionData]:
+    """Load a Text `builder_session.json` and restore all flashcards & answered progress."""
+    target = Path(path_or_dir)
+    session_file = target / BUILDER_SESSION_FILENAME if target.is_dir() else target
+    if not session_file.is_file():
+        return None
+    try:
+        raw = json.loads(session_file.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or raw.get("modality") != Modality.TEXT.value:
+            return None
+    except Exception:
+        return None
+
+    bp_id = str(raw.get("blueprint_id") or "text_style")
+    if bp_id not in GOAL_BLUEPRINTS:
+        bp_id = "text_style"
+
+    cards: List[TextExample] = []
+    for c in raw.get("cards") or []:
+        if isinstance(c, dict):
+            cards.append(
+                TextExample(
+                    system=str(c.get("system") or ""),
+                    prompt=str(c.get("prompt") or ""),
+                    response=str(c.get("response") or ""),
+                )
+            )
+    out_file = Path(str(raw.get("output_file") or (session_file.parent / "my_text_dataset.jsonl")))
+    cur_idx = max(0, min(len(cards) - 1, int(raw.get("current_index", 0) or 0))) if cards else 0
+    return TextSessionData(
+        session_path=session_file,
+        output_file=out_file,
+        blueprint_id=bp_id,
+        topic_domain=str(raw.get("topic_domain") or ""),
+        persona_or_tone=str(raw.get("persona_or_tone") or ""),
+        current_index=cur_idx,
+        updated_at=str(raw.get("updated_at") or ""),
+        cards=cards,
+    )

@@ -538,17 +538,20 @@ class DatasetPage(QWidget):
         layout.addWidget(splitter, 1)
         return panel
 
-    def open_dataset_builder(self) -> None:
-        """Open the Guided Dataset Builder add-on for the active modality and apply its output."""
+    def open_dataset_builder(self, resume_session_path: Optional[Path] = None) -> None:
+        """Open the Guided Dataset Builder add-on for the active modality (optionally resuming a session)."""
         dlg = DatasetBuilderDialog(
             self.config.get_modality(),
             current_model=self.config.get_model_family(),
             current_preset=self.config.get_preset(),
+            resume_session_path=resume_session_path,
             parent=self,
         )
         if dlg.exec() != DatasetBuilderDialog.DialogCode.Accepted or dlg.result_data is None:
             return
-        res = dlg.result_data
+        self.apply_builder_result(dlg.result_data)
+
+    def apply_builder_result(self, res) -> None:
         if res.apply_recommended_preset and res.recommended_model and res.recommended_preset:
             self.config.apply_preset(res.recommended_model, res.recommended_preset, update_base_model=True)
         self.config.dataset_dir = res.dataset_path

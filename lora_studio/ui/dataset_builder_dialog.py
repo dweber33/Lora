@@ -44,7 +44,9 @@ except Exception:  # pragma: no cover - defensive fallback if QtMultimedia plugi
     HAS_QT_MULTIMEDIA = False
 
 from lora_studio.core.dataset_builder import (
+    BUILDER_SESSION_FILENAME,
     VOICE_SCRIPT_CATEGORY_MAP,
+    VOICE_SESSION_FILENAME,
     GoalBlueprint,
     PhotoDraft,
     VoiceClipDraft,
@@ -62,14 +64,21 @@ from lora_studio.core.dataset_builder import (
     compute_voice_progress,
     create_voice_workspace,
     default_datasets_dir,
+    find_next_unrecorded_index,
     generate_categorized_voice_script,
     get_blueprint,
     get_blueprints_for_modality,
+    load_image_builder_session,
+    load_text_builder_session,
+    load_voice_session,
     mono_floats_to_pcm16_bytes,
     pcm_bytes_to_mono_floats,
     prepare_image_dataset_from_drafts,
     resample_mono_floats,
+    save_image_builder_session,
     save_recorded_wav,
+    save_text_builder_session,
+    save_voice_session,
     scan_voice_drafts_from_disk,
     suggest_trigger_word,
 )
@@ -616,6 +625,7 @@ class DatasetBuilderDialog(QDialog):
         modality: Modality,
         current_model: Optional[ModelFamily] = None,
         current_preset: Optional[QualityPreset] = None,
+        resume_session_path: Optional[Path] = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -633,6 +643,7 @@ class DatasetBuilderDialog(QDialog):
         self._photo_import_worker: Optional[_PhotoImportWorker] = None
         self._current_photo_idx: int = -1
         self._syncing_photo_ui: bool = False
+        self._image_session_dirty: bool = False
         self._thumb_cache: Dict[str, QIcon] = {}
         self._shot_cat_buttons: Dict[str, QPushButton] = {}
         self._tag_buttons: List[QPushButton] = []
@@ -641,6 +652,7 @@ class DatasetBuilderDialog(QDialog):
         # Text flashcard builder state
         self._text_cards: List[TextExample] = []
         self._text_card_idx: int = 0
+        self._text_session_dirty: bool = False
         self._built_text_file: Optional[Path] = None
 
         # Voice teleprompter & built-in recording studio state
@@ -733,7 +745,10 @@ class DatasetBuilderDialog(QDialog):
         root.addLayout(footer)
 
         self._select_goal(self._selected_bp.id)
-        self.go_to_stage(0)
+        if resume_session_path is not None and self.resume_session(Path(resume_session_path)):
+            self.go_to_stage(2)
+        else:
+            self.go_to_stage(0)
 
     # ------------------------------------------------------------------
     # STAGE 1: PICK YOUR GOAL
@@ -962,12 +977,18 @@ class DatasetBuilderDialog(QDialog):
 
         tg.addWidget(QLabel("Save To:"), 1, 0)
         self.img_out_edit = QLineEdit(str(default_datasets_dir() / "my_image_dataset"))
-        tg.addWidget(self.img_out_edit, 1, 1, 1, 3)
+        tg.addWidget(self.img_out_edit, 1, 1, 1, 2)
 
         out_browse = QPushButton("Browse…")
         out_browse.setObjectName("SecondaryButton")
         out_browse.clicked.connect(self._browse_img_out)
-        tg.addWidget(out_browse, 1, 4)
+        tg.addWidget(out_browse, 1, 3)
+
+        self.img_resume_btn = QPushButton("Resume Session…")
+        self.img_resume_btn.setObjectName("SecondaryButton")
+        self.img_resume_btn.setToolTip("Resume a saved Image builder_session.json (restores tags, categories & crop choices)")
+        self.img_resume_btn.clicked.connect(self._browse_resume_image_session)
+        tg.addWidget(self.img_resume_btn, 1, 4)
 
         self.pick_files_btn = QPushButton("+ Add Photos…")
         self.pick_files_btn.setObjectName("PrimaryButton")
@@ -1204,7 +1225,12 @@ class DatasetBuilderDialog(QDialog):
 
         grid.addWidget(QLabel("Save JSONL File As:"), 1, 0)
         self.txt_out_edit = QLineEdit(str(default_datasets_dir() / "my_text_dataset.jsonl"))
-        grid.addWidget(self.txt_out_edit, 1, 1, 1, 2)
+        grid.addWidget(self.txt_out_edit, 1, 1)
+
+        self.txt_resume_btn = QPushButton("Resume Saved Session…")
+        self.txt_resume_btn.setObjectName("SecondaryButton")
+        self.txt_resume_btn.clicked.connect(self._browse_resume_text_session)
+        grid.addWidget(self.txt_resume_btn, 1, 2)
 
         gen_btn = QPushButton("Generate Guided Flashcards")
         gen_btn.setObjectName("PrimaryButton")
@@ -1302,13 +1328,21 @@ class DatasetBuilderDialog(QDialog):
 
         grid.addWidget(QLabel("Dataset Folder:"), 1, 0)
         self.v_out_edit = QLineEdit(str(default_datasets_dir() / "my_voice_dataset"))
-        grid.addWidget(self.v_out_edit, 1, 1, 1, 3)
+        self.v_out_edit.editingFinished.connect(self._check_and_resume_voice_dir)
+        grid.addWidget(self.v_out_edit, 1, 1, 1, 2)
 
         v_browse_btn = QPushButton("Browse…")
         v_browse_btn.setObjectName("SecondaryButton")
         v_browse_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         v_browse_btn.clicked.connect(self._browse_voice_out)
-        grid.addWidget(v_browse_btn, 1, 4)
+        grid.addWidget(v_browse_btn, 1, 3)
+
+        self.v_resume_btn = QPushButton("Resume Saved Session…")
+        self.v_resume_btn.setObjectName("SecondaryButton")
+        self.v_resume_btn.setToolTip("Load voice_session.json from an existing folder to resume right where you left off")
+        self.v_resume_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.v_resume_btn.clicked.connect(self._browse_resume_voice_session)
+        grid.addWidget(self.v_resume_btn, 1, 4)
 
         self.v_build_btn = QPushButton("Build / Update Script")
         self.v_build_btn.setObjectName("PrimaryButton")
@@ -1421,7 +1455,7 @@ class DatasetBuilderDialog(QDialog):
         self.tp_next_btn.clicked.connect(lambda: self._step_voice_line(1))
         nav_row.addWidget(self.tp_next_btn)
 
-        self.tp_next_unrec_btn = QPushButton("Next Missing →")
+        self.tp_next_unrec_btn = QPushButton("Next Unrecorded Line →")
         self.tp_next_unrec_btn.setObjectName("SecondaryButton")
         self.tp_next_unrec_btn.setEnabled(False)
         self.tp_next_unrec_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -1821,13 +1855,23 @@ class DatasetBuilderDialog(QDialog):
             return
         super().keyPressEvent(event)
 
+    def _persist_active_session_on_exit(self) -> None:
+        if self.modality == Modality.VOICE:
+            self._save_voice_session_if_active()
+        elif self.modality == Modality.IMAGE:
+            self._save_image_session_if_active()
+        elif self.modality == Modality.TEXT:
+            self._save_text_session_if_active()
+
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._persist_active_session_on_exit()
         self._audio_ctrl.stop_all()
         if self._photo_import_worker is not None and self._photo_import_worker.isRunning():
             self._photo_import_worker.wait(1500)
         super().closeEvent(event)
 
     def done(self, result: int) -> None:
+        self._persist_active_session_on_exit()
         self._audio_ctrl.stop_all()
         if self._photo_import_worker is not None and self._photo_import_worker.isRunning():
             self._photo_import_worker.wait(1500)
@@ -1842,6 +1886,17 @@ class DatasetBuilderDialog(QDialog):
         cur = self.stage_stack.currentIndex()
         if cur < 2:
             self.go_to_stage(cur + 1)
+
+    # ------------------------------------------------------------------
+    # UNIFIED RESUME DISPATCH
+    # ------------------------------------------------------------------
+    def resume_session(self, session_or_dir: Path) -> bool:
+        """Resume a saved Voice, Image, or Text dataset builder session from JSON or folder."""
+        if self.modality == Modality.VOICE:
+            return self.resume_voice_session(session_or_dir)
+        if self.modality == Modality.IMAGE:
+            return self.resume_image_session(session_or_dir)
+        return self.resume_text_session(session_or_dir)
 
     # ------------------------------------------------------------------
     # IMAGE PER-PHOTO COACH ACTIONS
@@ -1863,6 +1918,60 @@ class DatasetBuilderDialog(QDialog):
         folder = QFileDialog.getExistingDirectory(self, "Choose Destination Dataset Folder", str(default_datasets_dir()))
         if folder:
             self.img_out_edit.setText(folder)
+            if (Path(folder) / BUILDER_SESSION_FILENAME).is_file():
+                self.resume_image_session(Path(folder))
+
+    def _browse_resume_image_session(self) -> None:
+        folder = QFileDialog.getExistingDirectory(
+            self, "Select Image Dataset Folder with Saved Session", str(default_datasets_dir())
+        )
+        if not folder:
+            return
+        if not self.resume_image_session(Path(folder)):
+            QMessageBox.information(
+                self,
+                "No Saved Image Session Found",
+                f"No Image {BUILDER_SESSION_FILENAME} was found inside:\n{folder}",
+            )
+
+    def resume_image_session(self, session_or_dir: Path) -> bool:
+        data = load_image_builder_session(Path(session_or_dir))
+        if data is None:
+            return False
+        self._select_goal(data.blueprint_id)
+        self.img_subject_edit.blockSignals(True)
+        self.img_subject_edit.setText(data.subject_name)
+        self.img_subject_edit.blockSignals(False)
+        self.img_trigger_edit.setText(data.trigger_word or "ohwx_subject")
+        self.img_class_edit.setText(data.class_word or self._selected_bp.default_class_word)
+        self.img_out_edit.setText(str(data.dataset_dir))
+        self._apply_loaded_photo_drafts(data.drafts)
+        if data.drafts and 0 <= data.current_index < len(data.drafts):
+            self.photo_list.setCurrentRow(data.current_index)
+        self._image_session_dirty = True
+        self.img_report_label.setText(
+            f"✓ Resumed Image session from {data.session_path.parent.name} ({len(data.drafts)} photo(s) restored)."
+        )
+        return True
+
+    def _save_image_session_if_active(self) -> None:
+        if not self._photo_drafts or not self._image_session_dirty:
+            return
+        out_txt = self.img_out_edit.text().strip()
+        if not out_txt:
+            return
+        try:
+            save_image_builder_session(
+                Path(out_txt),
+                blueprint_id=self._selected_bp.id,
+                subject_name=self.img_subject_edit.text().strip(),
+                trigger_word=self.img_trigger_edit.text().strip(),
+                class_word=self.img_class_edit.text().strip(),
+                drafts=self._photo_drafts,
+                current_index=max(0, self._current_photo_idx),
+            )
+        except Exception:
+            pass
 
     def _pick_photo_files(self) -> None:
         files, _ = QFileDialog.getOpenFileNames(
@@ -2045,15 +2154,19 @@ class DatasetBuilderDialog(QDialog):
         if self._syncing_photo_ui or not (0 <= self._current_photo_idx < len(self._photo_drafts)):
             return
         self._photo_drafts[self._current_photo_idx].include = checked
+        self._image_session_dirty = True
         self._refresh_single_photo_row(self._current_photo_idx)
         self._refresh_coverage_bar()
         self._refresh_export_button_label()
+        self._save_image_session_if_active()
 
     def _on_crop_align_changed(self, align: str) -> None:
         if self._syncing_photo_ui or not (0 <= self._current_photo_idx < len(self._photo_drafts)):
             return
         self._photo_drafts[self._current_photo_idx].crop_align = align
+        self._image_session_dirty = True
         self.crop_preview.set_align(align, show_crop=self.apply_crop_check.isChecked())
+        self._save_image_session_if_active()
 
     def _refresh_current_crop_preview(self) -> None:
         if 0 <= self._current_photo_idx < len(self._photo_drafts):
@@ -2067,6 +2180,7 @@ class DatasetBuilderDialog(QDialog):
         # Toggle off if clicked again; otherwise assign single category
         new_val = "" if draft.shot_category == cat_key else cat_key
         draft.shot_category = new_val
+        self._image_session_dirty = True
 
         # Full-body standing shots must NOT have their legs cut off by a top-aligned square crop!
         if new_val == "full_body":
@@ -2092,6 +2206,7 @@ class DatasetBuilderDialog(QDialog):
 
         self._refresh_single_photo_row(self._current_photo_idx)
         self._refresh_coverage_bar()
+        self._save_image_session_if_active()
 
     def _on_photo_tag_toggled(self) -> None:
         if self._syncing_photo_ui or not (0 <= self._current_photo_idx < len(self._photo_drafts)):
@@ -2104,10 +2219,12 @@ class DatasetBuilderDialog(QDialog):
             tags=draft.selected_tags,
         )
         draft.caption_edited = True
+        self._image_session_dirty = True
         self._syncing_photo_ui = True
         self.photo_caption_edit.setPlainText(draft.caption)
         self._syncing_photo_ui = False
         self._refresh_single_photo_row(self._current_photo_idx)
+        self._save_image_session_if_active()
 
     def _on_photo_caption_typed(self) -> None:
         if self._syncing_photo_ui or not (0 <= self._current_photo_idx < len(self._photo_drafts)):
@@ -2115,6 +2232,7 @@ class DatasetBuilderDialog(QDialog):
         draft = self._photo_drafts[self._current_photo_idx]
         draft.caption = self.photo_caption_edit.toPlainText().strip()
         draft.caption_edited = True
+        self._image_session_dirty = True
         self._refresh_single_photo_row(self._current_photo_idx)
 
     def _apply_base_to_unedited(self) -> None:
@@ -2187,6 +2305,8 @@ class DatasetBuilderDialog(QDialog):
             max_long_edge=1536 if self.resize_check.isChecked() else 0,
         )
         self._built_image_dir = report.output_dir
+        self._image_session_dirty = True
+        self._save_image_session_if_active()
         summary = (
             f"Exported {report.copied_count} image(s) + {report.captions_written} unique captions → {report.output_dir}. "
             f"(EXIF rotated: {report.rotated_exif_count}, square-cropped: {report.cropped_count}, "
@@ -2205,6 +2325,7 @@ class DatasetBuilderDialog(QDialog):
             topic_domain=self.txt_topic_edit.text(),
         )
         self._text_card_idx = 0
+        self._text_session_dirty = True
         self.fc_prompt_edit.setEnabled(True)
         self.fc_response_edit.setEnabled(True)
         self.fc_prev_btn.setEnabled(True)
@@ -2212,6 +2333,66 @@ class DatasetBuilderDialog(QDialog):
         self.fc_add_btn.setEnabled(True)
         self.save_jsonl_btn.setEnabled(True)
         self._show_text_card(0)
+        self._save_text_session_if_active()
+
+    def _browse_resume_text_session(self) -> None:
+        folder = QFileDialog.getExistingDirectory(
+            self, "Select Folder Containing Saved Text Builder Session", str(default_datasets_dir())
+        )
+        if not folder:
+            return
+        if not self.resume_text_session(Path(folder)):
+            QMessageBox.information(
+                self,
+                "No Saved Text Session Found",
+                f"No Text {BUILDER_SESSION_FILENAME} was found inside:\n{folder}",
+            )
+
+    def resume_text_session(self, session_or_dir: Path) -> bool:
+        data = load_text_builder_session(Path(session_or_dir))
+        if data is None or not data.cards:
+            return False
+        self._select_goal(data.blueprint_id)
+        self.txt_topic_edit.setText(data.topic_domain)
+        self.txt_tone_edit.setText(data.persona_or_tone or "clear, friendly, concise")
+        self.txt_out_edit.setText(str(data.output_file))
+        self._text_cards = data.cards
+        self._text_card_idx = data.current_index
+        self._text_session_dirty = True
+        self.fc_prompt_edit.setEnabled(True)
+        self.fc_response_edit.setEnabled(True)
+        self.fc_prev_btn.setEnabled(True)
+        self.fc_next_btn.setEnabled(True)
+        self.fc_add_btn.setEnabled(True)
+        self.save_jsonl_btn.setEnabled(True)
+        self._show_text_card(data.current_index)
+        answered = sum(1 for c in self._text_cards if c.is_valid)
+        self.txt_status_lbl.setText(
+            f"✓ Resumed Text session ({answered}/{len(self._text_cards)} flashcards answered) at Card {data.current_index + 1}."
+        )
+        if data.output_file.exists():
+            self._built_text_file = data.output_file
+            self.finish_btn.setEnabled(True)
+        return True
+
+    def _save_text_session_if_active(self) -> None:
+        if not self._text_cards or not self._text_session_dirty:
+            return
+        self._stash_current_text_card()
+        out_txt = self.txt_out_edit.text().strip()
+        if not out_txt:
+            return
+        try:
+            save_text_builder_session(
+                Path(out_txt),
+                blueprint_id=self._selected_bp.id,
+                topic_domain=self.txt_topic_edit.text().strip(),
+                persona_or_tone=self.txt_tone_edit.text().strip(),
+                cards=self._text_cards,
+                current_index=self._text_card_idx,
+            )
+        except Exception:
+            pass
 
     def _stash_current_text_card(self) -> None:
         if 0 <= self._text_card_idx < len(self._text_cards):
@@ -2239,12 +2420,14 @@ class DatasetBuilderDialog(QDialog):
     def _step_text_card(self, delta: int) -> None:
         self._stash_current_text_card()
         self._show_text_card(self._text_card_idx + delta)
+        self._save_text_session_if_active()
 
     def _add_blank_text_card(self) -> None:
         self._stash_current_text_card()
         sys_txt = self._text_cards[0].system if self._text_cards else ""
         self._text_cards.append(TextExample(system=sys_txt, prompt="", response=""))
         self._show_text_card(len(self._text_cards) - 1)
+        self._save_text_session_if_active()
 
     def _save_built_text_dataset(self) -> None:
         self._stash_current_text_card()
@@ -2259,6 +2442,8 @@ class DatasetBuilderDialog(QDialog):
         target = Path(self.txt_out_edit.text().strip() or str(default_datasets_dir() / "my_text_dataset.jsonl"))
         saved = save_text_dataset(target, valid)
         self._built_text_file = saved
+        self._text_session_dirty = True
+        self._save_text_session_if_active()
         skipped = len(self._text_cards) - len(valid)
         skip_note = f" ({skipped} unanswered card(s) skipped)" if skipped else ""
         self.txt_status_lbl.setText(f"Saved {len(valid)} completed training example(s){skip_note} to {saved}")
@@ -2271,6 +2456,86 @@ class DatasetBuilderDialog(QDialog):
         folder = QFileDialog.getExistingDirectory(self, "Choose Voice Dataset Folder", str(default_datasets_dir()))
         if folder:
             self.v_out_edit.setText(folder)
+            if (Path(folder) / VOICE_SESSION_FILENAME).is_file():
+                self.resume_voice_session(Path(folder))
+
+    def _check_and_resume_voice_dir(self) -> None:
+        folder_txt = self.v_out_edit.text().strip()
+        if not folder_txt:
+            return
+        folder = Path(folder_txt)
+        if self._built_voice_dir != folder and (folder / VOICE_SESSION_FILENAME).is_file():
+            self.resume_voice_session(folder)
+
+    def _browse_resume_voice_session(self) -> None:
+        folder = QFileDialog.getExistingDirectory(
+            self, "Select Voice Folder to Resume Recording Session", str(default_datasets_dir())
+        )
+        if not folder:
+            return
+        if not self.resume_voice_session(Path(folder)):
+            QMessageBox.information(
+                self,
+                "No Saved Voice Session Found",
+                f"No {VOICE_SESSION_FILENAME} was found inside:\n{folder}",
+            )
+
+    def resume_voice_session(self, session_or_dir: Path) -> bool:
+        """Restore exact categorized script, recorded checkmarks, total minutes & saved line from voice_session.json."""
+        data = load_voice_session(Path(session_or_dir))
+        if data is None:
+            return False
+        if self._audio_ctrl.is_recording:
+            self._stop_and_save_recording()
+        self._audio_ctrl.stop_playback()
+
+        self._select_goal(data.blueprint_id)
+        self._syncing_voice_ui = True
+        try:
+            self.v_speaker_edit.setText(data.speaker_name)
+            self.v_terms_edit.setText(", ".join(data.custom_terms))
+            self.v_count_spin.setValue(max(5, min(80, len(data.drafts))))
+            self.v_out_edit.setText(str(data.dataset_dir))
+        finally:
+            self._syncing_voice_ui = False
+
+        self._built_voice_dir = data.dataset_dir
+        self._voice_drafts = data.drafts
+        self._voice_categorized_lines = [d.line for d in data.drafts]
+        self._voice_script_lines = [d.line.text for d in data.drafts]
+        self._voice_line_idx = data.current_index
+
+        self._rebuild_voice_clip_list(preserve_row=data.current_index)
+        self.tp_prev_btn.setEnabled(bool(self._voice_drafts))
+        self.tp_next_btn.setEnabled(bool(self._voice_drafts))
+        self.tp_next_unrec_btn.setEnabled(bool(self._voice_drafts))
+        self.tp_open_btn.setEnabled(True)
+        self.finish_btn.setEnabled(True)
+        self._show_voice_line(data.current_index, save_session=False)
+        self._refresh_voice_progress_bar()
+
+        prog = compute_voice_progress(self._voice_drafts)
+        self.v_status_lbl.setText(
+            f"✓ Resumed saved session from {data.dataset_dir.name} "
+            f"({prog.recorded_count}/{prog.total_count} clips • {prog.formatted_duration} recorded) — Line {data.current_index + 1}."
+        )
+        return True
+
+    def _save_voice_session_if_active(self) -> None:
+        if not self._built_voice_dir or not self._voice_drafts:
+            return
+        try:
+            terms = [t.strip() for t in self.v_terms_edit.text().split(",") if t.strip()]
+            save_voice_session(
+                self._built_voice_dir,
+                blueprint_id=self._selected_bp.id,
+                speaker_name=self.v_speaker_edit.text().strip() or "clip",
+                custom_terms=terms,
+                drafts=self._voice_drafts,
+                current_index=self._voice_line_idx,
+            )
+        except Exception:
+            pass
 
     def _refresh_mic_devices(self) -> None:
         if not hasattr(self, "v_mic_combo"):
@@ -2355,7 +2620,7 @@ class DatasetBuilderDialog(QDialog):
         self.tp_next_btn.setEnabled(bool(self._voice_drafts))
         self.tp_next_unrec_btn.setEnabled(bool(self._voice_drafts))
         if self._voice_drafts:
-            self._show_voice_line(0)
+            self._show_voice_line(0, save_session=False)
         self._refresh_voice_progress_bar()
 
     def _run_voice_workspace_build(self) -> None:
@@ -2392,8 +2657,9 @@ class DatasetBuilderDialog(QDialog):
         self.finish_btn.setEnabled(True)
 
         if self._voice_drafts:
-            self._show_voice_line(0)
+            self._show_voice_line(0, save_session=False)
         self._refresh_voice_progress_bar()
+        self._save_voice_session_if_active()
 
         extra = f" Found {found_wavs} existing .wav take(s) in folder." if found_wavs else ""
         self.v_status_lbl.setText(
@@ -2425,6 +2691,7 @@ class DatasetBuilderDialog(QDialog):
                 self._rebuild_voice_clip_list()
             self.tp_open_btn.setEnabled(True)
             self.finish_btn.setEnabled(True)
+            self._save_voice_session_if_active()
             self.v_status_lbl.setText(
                 f"Workspace ready at {out_dir} ({count} transcripts, metadata.csv, {script_file.name})."
             )
@@ -2436,6 +2703,7 @@ class DatasetBuilderDialog(QDialog):
         self._refresh_voice_progress_bar()
         if 0 <= self._voice_line_idx < len(self._voice_drafts):
             self._update_recording_ui_state()
+        self._save_voice_session_if_active()
         self.v_status_lbl.setText(f"Scanned folder — detected {found} recorded .wav clip(s).")
 
     def _format_voice_clip_row(self, draft: VoiceClipDraft) -> str:
@@ -2529,7 +2797,7 @@ class DatasetBuilderDialog(QDialog):
         self._audio_ctrl.stop_playback()
         self._show_voice_line(row)
 
-    def _show_voice_line(self, idx: int) -> None:
+    def _show_voice_line(self, idx: int, *, save_session: bool = True) -> None:
         if not self._voice_drafts:
             return
         self._voice_line_idx = max(0, min(len(self._voice_drafts) - 1, idx))
@@ -2546,6 +2814,8 @@ class DatasetBuilderDialog(QDialog):
         )
         self.tp_sentence_lbl.setText(draft.line.text)
         self._update_recording_ui_state()
+        if save_session:
+            self._save_voice_session_if_active()
 
     def _step_voice_line(self, delta: int) -> None:
         if not self._voice_drafts:
@@ -2561,12 +2831,10 @@ class DatasetBuilderDialog(QDialog):
         if self._audio_ctrl.is_recording:
             self._stop_and_save_recording()
         self._audio_ctrl.stop_playback()
-        n = len(self._voice_drafts)
-        for offset in range(1, n + 1):
-            cand = (self._voice_line_idx + offset) % n
-            if not self._voice_drafts[cand].recorded:
-                self._show_voice_line(cand)
-                return
+        nxt = find_next_unrecorded_index(self._voice_drafts, start_after=self._voice_line_idx)
+        if nxt is not None:
+            self._show_voice_line(nxt)
+            return
         self.v_status_lbl.setText("All script lines are recorded! Review any warnings or click 'Use This Dataset'.")
 
     def _toggle_recording(self) -> None:
@@ -2622,6 +2890,7 @@ class DatasetBuilderDialog(QDialog):
         self._refresh_voice_progress_bar()
         self.finish_btn.setEnabled(True)
         self._update_recording_ui_state()
+        self._save_voice_session_if_active()
 
         if self.v_auto_advance_check.isChecked() and self._voice_line_idx + 1 < len(self._voice_drafts):
             self._show_voice_line(self._voice_line_idx + 1)

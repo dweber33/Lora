@@ -160,7 +160,7 @@ def test_main_window_multimodal_navigation_and_sync(tmp_path: Path):
     win.show()
     app.processEvents()
 
-    for idx in range(6):
+    for idx in range(7):
         win.select_page(idx)
         assert win.stack.currentIndex() == idx
 

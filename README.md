@@ -33,6 +33,7 @@ LoRA Studio replaces cryptic command-line scripts and scattered config files wit
   - **Voice / Audio:** Audio clip inspector (duration, sample rate, channels), inline transcript editor, `metadata.csv` import & export, clip-length checks.
 - **Plain-English Explanations Everywhere** — Every setting includes a clear subtitle and `?` tooltip; Advanced Settings stay collapsed until needed and automatically show only controls relevant to your active modality.
 - **Step 5 — Try Your LoRA Playground** — Test your trained Image (SD 1.5, SDXL, 4-bit NF4 Flux.1), Text (including 4-bit QLoRA 7B), or Voice (multi-language Whisper, SpeechT5) LoRA right inside LoRA Studio with auto-detected run `config.json` settings, deterministic **Base Model vs With Your LoRA** comparison, a **LoRA Strength slider**, **Cancel**, and GPU mutual-exclusion protection against concurrent training runs.
+- **Resumable Builder Sessions & `Projects & Stats` Dashboard** — Auto-saves Voice (`voice_session.json`), Image, and Text (`builder_session.json`) prep progress so long sessions can be paused and resumed right where you left off. Track all projects, real vs. dry-run history, best-loss scores, local disk storage (Outputs / Datasets / Hugging Face cache), compare runs side-by-side with sample previews, and reload configs or launch **Try This LoRA** in 1 click.
 - **Isolated Packaged Worker (`python -m lora_studio.worker`) + Live Loss Curve** — Training runs in an isolated worker so stopping or finishing releases **100% of GPU VRAM**. Supports **Stop & Save**, live `tqdm` download progress streaming, Hugging Face tokens for gated models, and **Practice / Dry-Run Mode** for all three modalities.
 
 ---
@@ -59,9 +60,9 @@ LoRA Studio replaces cryptic command-line scripts and scattered config files wit
 | :---: | :---: |
 | ![Project Settings](docs/screenshots/03_project_settings.png) | ![Try Your LoRA](docs/screenshots/07_try_your_lora.png) |
 
-| Learn & Environment Setup | |
+| Projects & Runs Stats Dashboard | Learn & Environment Setup |
 | :---: | :---: |
-| ![Learn and Setup](docs/screenshots/05_learn_and_setup.png) | |
+| ![Projects and Stats Dashboard](docs/screenshots/08_projects_and_stats.png) | ![Learn and Setup](docs/screenshots/05_learn_and_setup.png) |
 
 ---
 
