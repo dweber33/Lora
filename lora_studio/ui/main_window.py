@@ -153,6 +153,7 @@ class MainWindow(QMainWindow):
         self.setup_page.next_requested.connect(lambda: self.select_page(1))
 
         self.dataset_page.dataset_changed.connect(self._on_dataset_or_settings_changed)
+        self.dataset_page.preset_recommended.connect(self._sync_all_pages)
         self.dataset_page.next_requested.connect(lambda: self.select_page(2))
 
         self.settings_page.config_changed.connect(self._on_dataset_or_settings_changed)

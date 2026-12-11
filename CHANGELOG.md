@@ -2,6 +2,20 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.4.0] — 2026-12-10
+
+### Added
+- **✨ Guided Dataset Builder Add-On (`lora_studio/core/dataset_builder.py`, `lora_studio/ui/dataset_builder_dialog.py`):**
+  - Launched directly from **Step 2 → ✨ Guided Dataset Builder**, walking novices through 3 clear stages: **1. Choose Your Goal** → **2. Blueprint & Golden Rules** → **3. Build & Prepare Dataset**.
+  - **9 Goal Blueprints** with interactive coverage checklists, plain-English Do / Avoid cards, and recommended model/preset suggestions:
+    - *Image:* Person / Face / Character, Pet / Animal, Product / Object / Prop, Art Style / Aesthetic.
+    - *Text / LLM:* Writing Voice & Tone, Domain Expert / Knowledge Q&A, Structured Format / Assistant.
+    - *Voice / Audio:* Voice & Accent Recognition (Whisper), Custom Speaking Voice (SpeechT5 TTS).
+  - **Image Auto-Preparation Pipeline:** Safe non-destructive copy of raw photos, EXIF phone rotation fix, optional smart resize (max 1536px), exact-duplicate and tiny-file filtering, 1-click safe trigger word generator (`ohwx_<name>`), and clickable starter caption tag chips.
+  - **Text Flashcard Coach:** Generates topic/tone-tailored starter prompts and lets novices write ideal answers one card at a time, saving clean `.jsonl` files automatically.
+  - **Voice Recording Workspace & On-Screen Teleprompter:** Generates phonetically diverse scripts woven with optional custom jargon, writes `RECORDING_SCRIPT.txt`, `metadata.csv`, and pre-matched `.txt` transcripts, and displays a crisp on-screen teleprompter.
+  - Expanded automated test suite to **32 tests** (31 passed, 1 optional ML skipped).
+
 ## [0.3.1] — 2026-12-10
 
 ### Added

@@ -51,6 +51,7 @@ from lora_studio.core.voice_dataset import (
     scan_voice_dataset,
     write_transcript,
 )
+from lora_studio.ui.dataset_builder_dialog import DatasetBuilderDialog
 from lora_studio.ui.theme import PALETTE
 from lora_studio.ui.widgets import FolderDropZone
 
@@ -96,6 +97,7 @@ class DatasetPage(QWidget):
     """Step 2: Automatically switches between Image, Text (LLM), and Voice dataset managers."""
 
     dataset_changed = Signal()
+    preset_recommended = Signal()
     next_requested = Signal()
 
     def __init__(self, config: TrainingConfig, parent: QWidget | None = None) -> None:
@@ -117,14 +119,27 @@ class DatasetPage(QWidget):
         root.setContentsMargins(28, 22, 28, 22)
         root.setSpacing(12)
 
+        header_row = QHBoxLayout()
+        header_col = QVBoxLayout()
+        header_col.setSpacing(2)
         self.page_title = QLabel("Step 2 — Prepare Your Training Dataset")
         self.page_title.setObjectName("PageTitle")
-        root.addWidget(self.page_title)
+        header_col.addWidget(self.page_title)
 
         self.page_subtitle = QLabel()
         self.page_subtitle.setObjectName("PageSubtitle")
         self.page_subtitle.setWordWrap(True)
-        root.addWidget(self.page_subtitle)
+        header_col.addWidget(self.page_subtitle)
+        header_row.addLayout(header_col, 1)
+
+        self.builder_btn = QPushButton("✨ Guided Dataset Builder")
+        self.builder_btn.setObjectName("PrimaryButton")
+        self.builder_btn.setToolTip(
+            "Step-by-step novice wizard that walks you through building a great dataset for your exact goal."
+        )
+        self.builder_btn.clicked.connect(self.open_dataset_builder)
+        header_row.addWidget(self.builder_btn, 0, Qt.AlignmentFlag.AlignTop)
+        root.addLayout(header_row)
 
         self.mode_stack = QStackedWidget()
         self.mode_stack.addWidget(self._build_image_panel())  # 0: IMAGE
@@ -521,6 +536,25 @@ class DatasetPage(QWidget):
         splitter.setStretchFactor(1, 3)
         layout.addWidget(splitter, 1)
         return panel
+
+    def open_dataset_builder(self) -> None:
+        """Open the Guided Dataset Builder add-on for the active modality and apply its output."""
+        dlg = DatasetBuilderDialog(self.config.get_modality(), parent=self)
+        if dlg.exec() != DatasetBuilderDialog.DialogCode.Accepted or dlg.result_data is None:
+            return
+        res = dlg.result_data
+        if res.apply_recommended_preset and res.recommended_model and res.recommended_preset:
+            self.config.apply_preset(res.recommended_model, res.recommended_preset, update_base_model=True)
+        self.config.dataset_dir = res.dataset_path
+        if res.trigger_word:
+            self.config.trigger_word = res.trigger_word
+        if res.system_prompt:
+            self.config.system_prompt = res.system_prompt
+        if res.speaker_name:
+            self.config.speaker_name = res.speaker_name
+        self.refresh_from_config()
+        self.preset_recommended.emit()
+        self.dataset_changed.emit()
 
     # ------------------------------------------------------------------
     # CROSS-MODALITY REFRESH

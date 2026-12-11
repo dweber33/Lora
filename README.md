@@ -23,6 +23,10 @@ LoRA Studio replaces cryptic command-line scripts and scattered config files wit
 - **Native Desktop GUI (PySide6 / Qt 6)** — Fast startup, zero browser tabs, native file dialogs, and drag-and-drop folders.
 - **27 Guided Presets (9 Models × 3 Tiers)** — Pick **Beginner (Fast & Safe)**, **Balanced**, or **High Quality** for any Image, Text, or Voice model.
 - **Automatic GPU & VRAM Fit Check** — Reads your NVIDIA GPU telemetry (e.g., RTX 5070 Ti 16 GB) and checks whether your chosen recipe fits comfortably in VRAM.
+- **✨ Guided Dataset Builder (Novice Add-On)** — Click **✨ Guided Dataset Builder** on Step 2 to pick your goal (*Person/Face*, *Pet*, *Product/Object*, *Art Style*, *Writing Voice*, *Domain Q&A*, *Structured Assistant*, *Whisper Dictation*, or *SpeechT5 Voice*), follow an interactive coverage checklist & Do/Don't coach, and auto-prepare your dataset:
+  - **Image Auto-Prep:** Safely copies raw photos, fixes sideways phone EXIF rotation, downscales huge images, skips duplicates/tiny files, generates safe trigger words (`ohwx_<name>`), and builds starter captions using clickable tag chips.
+  - **Text Flashcard Coach:** Walks you one question at a time in plain English and exports a clean `.jsonl` file.
+  - **Voice Script & Teleprompter:** Generates a phonetically rich recording script with your custom jargon, creates pre-named `.txt` transcripts + `metadata.csv`, and displays a large on-screen teleprompter.
 - **Dedicated Dataset Studios for All 3 Modalities**
   - **Images:** Drag-and-drop gallery, inline `.txt` caption editor, one-click starter captions, batch trigger-word prepender, resolution & readiness checks.
   - **Text / LLM:** Built-in Prompt → Ideal Response editor, 1-click starter `.jsonl` template creator, OpenAI/Alpaca/CSV auto-parser, token-length checks.
@@ -42,9 +46,17 @@ LoRA Studio replaces cryptic command-line scripts and scattered config files wit
 | :---: | :---: |
 | ![Voice Dataset](docs/screenshots/02c_voice_dataset.png) | ![Train and Monitor](docs/screenshots/04_train_and_monitor.png) |
 
-| Step 3 — Context-Aware Settings | Learn & Environment Setup |
+| Step 3 — Context-Aware Settings | Guided Dataset Builder — Novice Wizard |
 | :---: | :---: |
-| ![Project Settings](docs/screenshots/03_project_settings.png) | ![Learn and Setup](docs/screenshots/05_learn_and_setup.png) |
+| ![Project Settings](docs/screenshots/03_project_settings.png) | ![Guided Dataset Builder](docs/screenshots/06b_builder_coach.png) |
+
+| Guided Builder — Caption Chips & Auto-Prep | Guided Builder — Voice Teleprompter |
+| :---: | :---: |
+| ![Guided Builder Prepare](docs/screenshots/06c_builder_prepare.png) | ![Voice Teleprompter](docs/screenshots/06d_builder_voice_teleprompter.png) |
+
+| Learn & Environment Setup | |
+| :---: | :---: |
+| ![Learn and Setup](docs/screenshots/05_learn_and_setup.png) | |
 
 ---
 

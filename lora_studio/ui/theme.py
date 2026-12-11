@@ -27,6 +27,10 @@ QMainWindow, QWidget {{
     font-size: 13px;
 }}
 
+QLabel {{
+    background: transparent;
+}}
+
 QFrame#Sidebar {{
     background-color: {PALETTE['bg_sidebar']};
     border-right: 1px solid {PALETTE['border']};
