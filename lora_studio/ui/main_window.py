@@ -1,0 +1,187 @@
+"""Main native desktop window with 4-step guided sidebar navigation."""
+
+from __future__ import annotations
+
+from typing import List
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QPushButton,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from lora_studio import __app_name__, __version__
+from lora_studio.core.config import TrainingConfig
+from lora_studio.core.presets import ModelFamily, QualityPreset
+from lora_studio.core.system_info import query_gpu_info
+from lora_studio.ui.pages.dataset_page import DatasetPage
+from lora_studio.ui.pages.guide_page import GuidePage
+from lora_studio.ui.pages.settings_page import SettingsPage
+from lora_studio.ui.pages.setup_page import SetupPage
+from lora_studio.ui.pages.train_page import TrainPage
+
+
+class MainWindow(QMainWindow):
+    """Top-level native desktop window for LoRA Studio."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle(f"{__app_name__} v{__version__} — Guided Image LoRA Trainer")
+        self.resize(1240, 820)
+        self.setMinimumSize(1020, 680)
+
+        self.gpu_info = query_gpu_info()
+        default_model = ModelFamily.SDXL if (self.gpu_info.available and self.gpu_info.vram_total_gb >= 12.0) else ModelFamily.SD15
+        self.config = TrainingConfig.from_preset(default_model, QualityPreset.BEGINNER)
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QHBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # Sidebar
+        sidebar = QFrame()
+        sidebar.setObjectName("Sidebar")
+        sidebar.setFixedWidth(250)
+        sb_layout = QVBoxLayout(sidebar)
+        sb_layout.setContentsMargins(16, 20, 16, 16)
+        sb_layout.setSpacing(6)
+
+        brand_title = QLabel(__app_name__)
+        brand_title.setObjectName("AppTitle")
+        sb_layout.addWidget(brand_title)
+
+        brand_sub = QLabel(f"Native LoRA Trainer • v{__version__}")
+        brand_sub.setObjectName("AppSubtitle")
+        sb_layout.addWidget(brand_sub)
+        sb_layout.addSpacing(14)
+
+        step_hdr = QLabel("GUIDED WORKFLOW")
+        step_hdr.setStyleSheet(
+            "font-size: 10px; font-weight: 700; color: #64748B; letter-spacing: 0.8px; "
+            "padding-left: 6px; background: transparent;"
+        )
+        sb_layout.addWidget(step_hdr)
+
+        nav_labels = [
+            "1.  Model && Preset",
+            "2.  Dataset && Captions",
+            "3.  Project Settings",
+            "4.  Train && Monitor",
+            "★  Learn && Setup",
+        ]
+        self._nav_buttons: List[QPushButton] = []
+        for idx, text in enumerate(nav_labels):
+            if idx == 4:
+                sb_layout.addSpacing(12)
+                help_hdr = QLabel("HELP & ENGINE")
+                help_hdr.setStyleSheet(
+                    "font-size: 10px; font-weight: 700; color: #64748B; letter-spacing: 0.8px; "
+                    "padding-left: 6px; background: transparent;"
+                )
+                sb_layout.addWidget(help_hdr)
+            btn = QPushButton(text)
+            btn.setObjectName("NavButton")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _checked=False, page_idx=idx: self.select_page(page_idx))
+            self._nav_buttons.append(btn)
+            sb_layout.addWidget(btn)
+
+        sb_layout.addStretch()
+
+        # Bottom Hardware Pill
+        gpu_card = QFrame()
+        gpu_card.setObjectName("Card")
+        gpu_layout = QVBoxLayout(gpu_card)
+        gpu_layout.setContentsMargins(12, 10, 12, 10)
+        gpu_layout.setSpacing(2)
+
+        gpu_title = QLabel("HARDWARE")
+        gpu_title.setStyleSheet("font-size: 10px; font-weight: 700; color: #64748B; background: transparent;")
+        gpu_layout.addWidget(gpu_title)
+
+        gpu_name = self.gpu_info.name if self.gpu_info.available else "CPU Mode"
+        gpu_sub = (
+            f"{self.gpu_info.vram_total_gb:.1f} GB VRAM detected"
+            if self.gpu_info.available
+            else "No NVIDIA GPU detected"
+        )
+        lbl_gpu = QLabel(gpu_name)
+        lbl_gpu.setWordWrap(True)
+        lbl_gpu.setStyleSheet("font-size: 12px; font-weight: 600; color: #E2E8F0; background: transparent;")
+        gpu_layout.addWidget(lbl_gpu)
+
+        lbl_vram = QLabel(gpu_sub)
+        lbl_vram.setStyleSheet("font-size: 11px; color: #10B981; background: transparent;")
+        gpu_layout.addWidget(lbl_vram)
+        sb_layout.addWidget(gpu_card)
+
+        root.addWidget(sidebar)
+
+        # Page stack
+        self.stack = QStackedWidget()
+        self.setup_page = SetupPage(self.config, self.gpu_info)
+        self.dataset_page = DatasetPage(self.config)
+        self.settings_page = SettingsPage(self.config)
+        self.train_page = TrainPage(self.config)
+        self.guide_page = GuidePage()
+
+        self.stack.addWidget(self.setup_page)
+        self.stack.addWidget(self.dataset_page)
+        self.stack.addWidget(self.settings_page)
+        self.stack.addWidget(self.train_page)
+        self.stack.addWidget(self.guide_page)
+        root.addWidget(self.stack, 1)
+
+        # Wire cross-page synchronization
+        self.setup_page.preset_applied.connect(self._sync_all_pages)
+        self.setup_page.next_requested.connect(lambda: self.select_page(1))
+
+        self.dataset_page.dataset_changed.connect(self._on_dataset_or_settings_changed)
+        self.dataset_page.next_requested.connect(lambda: self.select_page(2))
+
+        self.settings_page.config_changed.connect(self._on_dataset_or_settings_changed)
+        self.settings_page.config_loaded.connect(self._sync_all_pages)
+        self.settings_page.next_requested.connect(lambda: self.select_page(3))
+
+        self.train_page.jump_to_page.connect(self.select_page)
+        self.guide_page.environment_updated.connect(self.train_page.refresh_preflight)
+
+        self.select_page(0)
+
+    def select_page(self, index: int) -> None:
+        self.stack.setCurrentIndex(index)
+        for i, btn in enumerate(self._nav_buttons):
+            btn.setProperty("active", "true" if i == index else "false")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+        if index == 1:
+            self.dataset_page.refresh_from_config()
+        elif index == 2:
+            self.settings_page.refresh_from_config()
+        elif index == 3:
+            self.train_page.refresh_preflight()
+        elif index == 4:
+            self.guide_page.refresh_status()
+
+    def _sync_all_pages(self) -> None:
+        self.setup_page.refresh_from_config()
+        self.dataset_page.refresh_from_config()
+        self.settings_page.refresh_from_config()
+        self.train_page.refresh_preflight()
+
+    def _on_dataset_or_settings_changed(self) -> None:
+        self.setup_page.refresh_from_config()
+        self.train_page.refresh_preflight()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self.train_page.shutdown()
+        super().closeEvent(event)
