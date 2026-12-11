@@ -1,4 +1,4 @@
-"""Tests for dataset scanning, caption creation, trigger word prepending, and health checks."""
+"""Tests for dataset scanning, EXIF portrait orientation, captions, and trigger word helpers."""
 
 from pathlib import Path
 
@@ -36,15 +36,26 @@ def test_scan_and_auto_caption(tmp_path: Path):
     assert "ohwx_dog" in read_caption(tmp_path / "golden_dog_00.png")
 
 
+def test_scan_respects_exif_portrait_rotation(tmp_path: Path):
+    # Raw pixels are 400x200 landscape, but EXIF Orientation=6 (90° CW) makes it a 200x400 portrait photo
+    img = Image.new("RGB", (400, 200), color=(100, 140, 200))
+    exif = img.getexif()
+    exif[274] = 6  # Orientation = Rotate 90 CW
+    img.save(tmp_path / "phone_portrait.jpg", exif=exif)
+
+    summary = scan_dataset(tmp_path, target_resolution=256)
+    assert summary.image_count == 1
+    assert summary.items[0].width == 200
+    assert summary.items[0].height == 400
+
+
 def test_prepend_trigger_word_is_idempotent(tmp_path: Path):
     _create_sample_images(tmp_path, count=3)
     write_caption(tmp_path / "golden_dog_00.png", "sitting on grass")
     write_caption(tmp_path / "golden_dog_01.png", "ohwx_dog, running on beach")
 
     updated = prepend_trigger_word(tmp_path, "ohwx_dog")
-    assert updated == 2  # 00 and 02 updated; 01 already had it
+    assert updated == 2
     assert read_caption(tmp_path / "golden_dog_00.png") == "ohwx_dog, sitting on grass"
     assert read_caption(tmp_path / "golden_dog_02.png") == "ohwx_dog"
-
-    # Running a second time changes nothing
     assert prepend_trigger_word(tmp_path, "ohwx_dog") == 0
