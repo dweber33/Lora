@@ -1,0 +1,7 @@
+# Install PyTorch with CUDA first for NVIDIA GPUs, e.g.:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130
+diffusers>=0.32.0
+peft>=0.13.0
+transformers>=4.45.0
+accelerate>=1.0.0
+safetensors>=0.4.5
