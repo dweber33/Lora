@@ -8,7 +8,7 @@ import tempfile
 import threading
 import uuid
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from PySide6.QtCore import QProcess, QProcessEnvironment, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QTextCursor
@@ -68,6 +68,7 @@ class TrainPage(QWidget):
         self._gpu_poll_in_flight = False
         self._cached_gpu: GpuInfo = initial_gpu or GpuInfo()
         self._cached_env: Optional[EnvironmentStatus] = None
+        self._gpu_busy_checker: Optional[Callable[[], str]] = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(28, 24, 28, 24)
@@ -369,9 +370,22 @@ class TrainPage(QWidget):
             self.log_view.appendPlainText(text)
         self._last_line_was_cr = replace_last
 
+    def set_gpu_busy_checker(self, checker: Optional[Callable[[], str]]) -> None:
+        self._gpu_busy_checker = checker
+
     def start_training(self) -> None:
         if self.is_running():
             return
+
+        if self._gpu_busy_checker is not None:
+            busy_reason = self._gpu_busy_checker()
+            if busy_reason:
+                QMessageBox.warning(
+                    self,
+                    "GPU Busy",
+                    f"{busy_reason}\n\nWait for it to finish or cancel it before starting training.",
+                )
+                return
 
         item_count, _ = self._active_item_count_and_label()
         errors = [i for i in self.config.validate(item_count=item_count) if i.level == "error"]

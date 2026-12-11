@@ -200,3 +200,85 @@ def test_main_window_multimodal_navigation_and_sync(tmp_path: Path):
     assert win.dataset_page.voice_summary.clip_count == 1
 
     win.close()
+
+
+def test_try_it_flux_kwargs_run_config_autodetect_4bit_and_gpu_lock(tmp_path: Path, monkeypatch):
+    import inspect
+    from PySide6.QtWidgets import QMessageBox
+    from lora_studio.core.config import TrainingConfig
+    from lora_studio.core.inference import build_image_lora_call_kwargs, resolve_lora_run_metadata
+    from lora_studio.core.presets import ModelFamily, QualityPreset
+    from lora_studio.core.trainer import _resample_waveform
+
+    # 1. Flux uses joint_attention_kwargs (never cross_attention_kwargs); SD/SDXL use cross_attention_kwargs
+    assert build_image_lora_call_kwargs(ModelFamily.FLUX, 0.85) == {"joint_attention_kwargs": {"scale": 0.85}}
+    assert build_image_lora_call_kwargs(ModelFamily.SDXL, 0.85) == {"cross_attention_kwargs": {"scale": 0.85}}
+    assert build_image_lora_call_kwargs(ModelFamily.SD15, 0.70) == {"cross_attention_kwargs": {"scale": 0.70}}
+
+    # 2. _resample_waveform must never log the SpeechBrain speaker warning
+    assert "SpeechBrain" not in inspect.getsource(_resample_waveform)
+
+    # 3. Try It auto-detects Flux + 4-bit from an older run's config.json even when Step 1 is SD15
+    flux_run = tmp_path / "old_flux_run"
+    flux_run.mkdir()
+    flux_cfg = TrainingConfig.from_preset(ModelFamily.FLUX, QualityPreset.BEGINNER, project_name="flux_face")
+    flux_cfg.save_json(flux_run / "config.json")
+    flux_file = flux_run / "flux_face.safetensors"
+    flux_file.write_bytes(b"fake")
+
+    meta = resolve_lora_run_metadata(flux_file)
+    assert meta is not None
+    assert meta["model_family"] == ModelFamily.FLUX.value
+    assert meta["use_4bit_qlora"] is True
+
+    app = _get_app()
+    win = MainWindow()
+    win.show()
+    app.processEvents()
+    win.setup_page._on_model_clicked(ModelFamily.SD15.value)
+    assert win.config.model_family == ModelFamily.SD15.value
+
+    win.select_page(4)
+    win.test_page.set_lora_path(str(flux_file))
+    req_flux = win.test_page.build_inference_request(tmp_path / "out1")
+    assert req_flux.model_family == ModelFamily.FLUX.value
+    assert req_flux.base_model == "black-forest-labs/FLUX.1-dev"
+    assert req_flux.use_4bit is True
+
+    # 4. Also auto-detects Qwen 7B 4-bit QLoRA and non-English Whisper language from run config.json
+    qwen_run = tmp_path / "old_qwen7b"
+    qwen_run.mkdir()
+    q_cfg = TrainingConfig.from_preset(ModelFamily.QWEN25_7B, QualityPreset.BEGINNER)
+    q_cfg.save_json(qwen_run / "config.json")
+    win.test_page.set_lora_path(str(qwen_run))
+    req_q = win.test_page.build_inference_request(tmp_path / "out2")
+    assert req_q.model_family == ModelFamily.QWEN25_7B.value
+    assert req_q.use_4bit is True
+    assert req_q.greedy is True
+
+    whisper_run = tmp_path / "old_whisper_es"
+    whisper_run.mkdir()
+    w_cfg = TrainingConfig.from_preset(ModelFamily.WHISPER_SMALL, QualityPreset.BEGINNER)
+    w_cfg.whisper_language = "es"
+    w_cfg.save_json(whisper_run / "config.json")
+    win.test_page.set_lora_path(str(whisper_run))
+    req_w = win.test_page.build_inference_request(tmp_path / "out3")
+    assert req_w.whisper_language == "es"
+
+    # 5. GPU mutual exclusion: Try It cannot start while Training is running (and vice versa)
+    warnings_shown: list[str] = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda _p, title, msg: warnings_shown.append(f"{title}: {msg}"))
+
+    monkeypatch.setattr(win.train_page, "is_running", lambda: True)
+    win.test_page.dry_run_check.setChecked(True)
+    win.test_page.run_test()
+    assert win.test_page.is_running() is False
+    assert any("GPU Busy" in w and "Training" in w for w in warnings_shown)
+
+    warnings_shown.clear()
+    monkeypatch.setattr(win.train_page, "is_running", lambda: False)
+    monkeypatch.setattr(win.test_page, "is_running", lambda: True)
+    win.train_page.start_training()
+    assert any("GPU Busy" in w and "Try Your LoRA" in w for w in warnings_shown)
+
+    win.close()

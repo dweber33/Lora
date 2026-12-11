@@ -333,6 +333,29 @@ class SettingsPage(QWidget):
         self.max_audio_block = _explained_block("max_audio_seconds", self.max_audio_spin)
         adv_grid.addWidget(self.max_audio_block, 6, 0)
 
+        self.whisper_lang_combo = QComboBox()
+        for code, label in (
+            ("en", "English (en)"),
+            ("", "Auto-detect / Multilingual"),
+            ("es", "Spanish (es)"),
+            ("fr", "French (fr)"),
+            ("de", "German (de)"),
+            ("it", "Italian (it)"),
+            ("pt", "Portuguese (pt)"),
+            ("ja", "Japanese (ja)"),
+            ("ko", "Korean (ko)"),
+            ("zh", "Chinese (zh)"),
+            ("nl", "Dutch (nl)"),
+            ("pl", "Polish (pl)"),
+            ("ru", "Russian (ru)"),
+            ("ar", "Arabic (ar)"),
+            ("hi", "Hindi (hi)"),
+        ):
+            self.whisper_lang_combo.addItem(label, code)
+        self.whisper_lang_combo.currentIndexChanged.connect(self._write_back)
+        self.whisper_lang_block = _explained_block("whisper_language", self.whisper_lang_combo)
+        adv_grid.addWidget(self.whisper_lang_block, 7, 0)
+
         toggles_box = QWidget()
         toggles_box.setStyleSheet("background: transparent;")
         toggles_col = QVBoxLayout(toggles_box)
@@ -395,6 +418,7 @@ class SettingsPage(QWidget):
             self.seq_len_block.setVisible(is_txt)
             self.sample_rate_block.setVisible(is_voice)
             self.max_audio_block.setVisible(is_voice)
+            self.whisper_lang_block.setVisible(is_whisper)
             self.flip_check.setVisible(is_img)
             self.qlora_check.setVisible(is_txt or get_model_spec(self.config.get_model_family()).supports_qlora)
 
@@ -425,6 +449,7 @@ class SettingsPage(QWidget):
                 (self.resolution_combo, self.config.resolution),
                 (self.seq_len_combo, self.config.max_seq_length),
                 (self.sample_rate_combo, self.config.sample_rate),
+                (self.whisper_lang_combo, self.config.whisper_language),
                 (self.precision_combo, self.config.mixed_precision),
                 (self.scheduler_combo, self.config.lr_scheduler),
             ):
@@ -485,6 +510,8 @@ class SettingsPage(QWidget):
             self.config.max_seq_length = int(self.seq_len_combo.currentData())
         if self.sample_rate_combo.currentData() is not None:
             self.config.sample_rate = int(self.sample_rate_combo.currentData())
+        if self.whisper_lang_combo.currentData() is not None:
+            self.config.whisper_language = str(self.whisper_lang_combo.currentData())
         if self.precision_combo.currentData() is not None:
             self.config.mixed_precision = str(self.precision_combo.currentData())
         if self.scheduler_combo.currentData() is not None:

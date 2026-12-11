@@ -6,13 +6,14 @@ import array
 import hashlib
 import math
 import re
+import statistics
 import sys
 import wave
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from PIL import Image, ImageOps, ImageStat
+from PIL import Image, ImageFilter, ImageOps, ImageStat
 
 from lora_studio.core.dataset import SUPPORTED_IMAGE_EXTENSIONS, write_caption
 from lora_studio.core.presets import Modality, ModelFamily, QualityPreset
@@ -82,6 +83,7 @@ class PhotoDraft:
     needs_exif_rotate: bool = False
     is_duplicate: bool = False
     blur_score: float = 100.0
+    set_median_blur: float = 0.0
     is_blurry: bool = False
     brightness: float = 128.0
     is_dark: bool = False
@@ -90,7 +92,7 @@ class PhotoDraft:
     is_tall_portrait: bool = False
     include: bool = True
     shot_category: str = ""
-    crop_align: str = "center"  # "top" | "center" | "bottom"
+    crop_align: str = "center"  # "none" | "top" | "center" | "bottom"
     selected_tags: List[str] = field(default_factory=list)
     caption: str = ""
     caption_edited: bool = False
@@ -109,11 +111,16 @@ class PhotoDraft:
         elif self.is_low_res:
             notes.append(f"Low resolution ({self.width}×{self.height}px < 768px) — may look soft at 1024px")
         if self.is_blurry:
-            notes.append(f"Looks blurry/soft (sharpness {self.blur_score:.0f}) — prefer sharper shots")
+            if self.set_median_blur > 0 and self.blur_score < 0.25 * self.set_median_blur:
+                notes.append(
+                    f"Noticeably softer than your other photos (sharpness {self.blur_score:.0f} vs set median {self.set_median_blur:.0f})"
+                )
+            else:
+                notes.append(f"Looks blurry/soft (sharpness {self.blur_score:.0f}) — prefer sharper shots")
         if self.is_dark:
             notes.append(f"Very dark/underexposed (brightness {self.brightness:.0f}/255)")
-        if self.is_tall_portrait:
-            notes.append("Tall vertical photo — check square crop box (Top-weighted keeps head framed)")
+        if self.is_tall_portrait and self.shot_category != "full_body" and self.crop_align != "none":
+            notes.append("Tall vertical photo — check square crop box (Top-weighted keeps head framed; Full-body skips crop)")
         return notes
 
 
@@ -187,6 +194,7 @@ class VoiceClipDraft:
     wav_path: Path
     recorded: bool = False
     duration_sec: float = 0.0
+    sample_rate: int = 16000
     raw_rms_dbfs: float = -96.0
     raw_peak_dbfs: float = -96.0
     peak_dbfs: float = -96.0
@@ -908,7 +916,7 @@ GOAL_BLUEPRINTS: Dict[str, GoalBlueprint] = {
         golden_rules=(
             "A complete 80-line phonetically balanced script and built-in studio recorder are ready in Stage 3 — press Spacebar to record, play back, or re-record any line.",
             "Audio cleanliness beats everything: watch the live meter before recording and eliminate fans, AC hum, echo, and desk bumps.",
-            "LoRA Studio automatically saves every take as 16 kHz mono 16-bit PCM WAV with optional leading/trailing silence trimming (>0.25s) and -3 dBFS peak normalization.",
+            "LoRA Studio automatically saves every take as mono 16-bit PCM WAV at your mic's native sample rate (zero lossy downsampling) with optional silence trimming (>0.25s) and -18 dBFS RMS average-loudness matching.",
             "Install 'speechbrain' via Learn & Setup so SpeechT5 extracts your real speaker x-vector embedding alongside your trained LoRA.",
         ),
         dos=(
@@ -994,7 +1002,9 @@ def compute_square_crop_box(width: int, height: int, align: str = "center") -> T
 
 
 def crop_image_aligned(im: Image.Image, align: str = "center") -> Image.Image:
-    """Return a square-cropped copy of `im` using top/center/bottom alignment."""
+    """Return a square-cropped copy of `im` using top/center/bottom alignment, or uncropped if align=='none'."""
+    if align == "none":
+        return im
     w, h = im.size
     box = compute_square_crop_box(w, h, align=align)
     if box == (0, 0, w, h):
@@ -1002,39 +1012,27 @@ def crop_image_aligned(im: Image.Image, align: str = "center") -> Image.Image:
     return im.crop(box)
 
 
-def _compute_sharpness_and_brightness(im: Image.Image) -> Tuple[float, float]:
-    """Fast edge-energy sharpness score + mean luma brightness on a 256px grayscale thumbnail."""
-    thumb = im.convert("L")
-    thumb.thumbnail((256, 256), Image.Resampling.BILINEAR)
-    brightness = float(ImageStat.Stat(thumb).mean[0])
+def _compute_sharpness_and_brightness(im: Image.Image, max_eval_dim: int = 1024) -> Tuple[float, float]:
+    """Fast JPEG-drafted sharpness score at ~training resolution (~1024px) + mean luma brightness."""
+    # Use libjpeg DCT downscale when reading JPEGs (4x-8x faster than full decode)
+    if getattr(im, "format", None) == "JPEG":
+        try:
+            im.draft("L", (max_eval_dim, max_eval_dim))
+        except Exception:
+            pass
+    gray = im.convert("L")
+    if max(gray.size) > max_eval_dim:
+        gray.thumbnail((max_eval_dim, max_eval_dim), Image.Resampling.BILINEAR)
 
-    # Lightweight 4-neighbor discrete Laplacian variance without numpy/opencv dependency
-    w, h = thumb.size
+    brightness = float(ImageStat.Stat(gray).mean[0])
+    w, h = gray.size
     if w < 3 or h < 3:
-        return 0.0, brightness
-    px = list(thumb.get_flattened_data() if hasattr(thumb, "get_flattened_data") else thumb.getdata())
-    acc = 0.0
-    acc_sq = 0.0
-    count = 0
-    for y in range(1, h - 1, 2):
-        row = y * w
-        prev_row = (y - 1) * w
-        next_row = (y + 1) * w
-        for x in range(1, w - 1, 2):
-            lap = (
-                4 * px[row + x]
-                - px[row + x - 1]
-                - px[row + x + 1]
-                - px[prev_row + x]
-                - px[next_row + x]
-            )
-            acc += lap
-            acc_sq += lap * lap
-            count += 1
-    if count == 0:
-        return 0.0, brightness
-    mean = acc / count
-    var = max(0.0, (acc_sq / count) - (mean * mean))
+        return 0.0, round(brightness, 1)
+
+    # C-accelerated Pillow 3x3 Laplacian variance measured at ~1024px (crop 1px unfiltered border first!)
+    lap = gray.filter(ImageFilter.Kernel((3, 3), (0, -1, 0, -1, 4, -1, 0, -1, 0), scale=1, offset=128))
+    lap_inner = lap.crop((1, 1, w - 1, h - 1))
+    var = float(ImageStat.Stat(lap_inner).var[0])
     return round(var, 1), round(brightness, 1)
 
 
@@ -1046,10 +1044,11 @@ def analyze_photo_drafts(
     prefer_top_crop_for_portraits: bool = True,
     low_res_threshold: int = 768,
     min_short_edge: int = 256,
-    blur_threshold: float = 35.0,
+    blur_threshold: float = 25.0,
+    relative_blur_ratio: float = 0.25,
     dark_threshold: float = 45.0,
 ) -> List[PhotoDraft]:
-    """Inspect raw photos into per-photo drafts with blur, dark, low-res, duplicate, and portrait checks."""
+    """Inspect raw photos into per-photo drafts with fast JPEG draft, median-relative blur, dark, low-res & portrait checks."""
     candidates: List[Path] = []
     for p in source_paths:
         if p.is_dir():
@@ -1071,6 +1070,7 @@ def analyze_photo_drafts(
             seen_hashes.add(digest)
 
             with Image.open(src) as im:
+                # Read original header dimensions & EXIF BEFORE im.draft() mutates im.size
                 orientation = im.getexif().get(0x0112, 1)
                 needs_rot = orientation != 1
                 w, h = im.size
@@ -1109,6 +1109,15 @@ def analyze_photo_drafts(
             )
         except Exception:
             continue
+
+    # Compare each photo's sharpness against the set's median (catches moderate blur that beats a fixed floor)
+    valid_scores = [d.blur_score for d in drafts if not d.is_duplicate and not d.is_tiny]
+    if len(valid_scores) >= 3:
+        median_sharp = round(float(statistics.median(valid_scores)), 1)
+        for d in drafts:
+            d.set_median_blur = median_sharp
+            if median_sharp >= 30.0 and d.blur_score < (relative_blur_ratio * median_sharp):
+                d.is_blurry = True
 
     return drafts
 
@@ -1179,7 +1188,13 @@ def prepare_image_dataset_from_drafts(
                 if orig_orientation != 1:
                     report.rotated_exif_count += 1
 
-                if apply_square_crop and fixed.size[0] != fixed.size[1]:
+                should_crop = (
+                    apply_square_crop
+                    and fixed.size[0] != fixed.size[1]
+                    and draft.crop_align != "none"
+                    and draft.shot_category != "full_body"
+                )
+                if should_crop:
                     fixed = crop_image_aligned(fixed, align=draft.crop_align)
                     report.cropped_count += 1
 
@@ -1626,28 +1641,97 @@ def normalize_peak_dbfs(
     return [max(-1.0, min(1.0, s * gain)) for s in samples]
 
 
+def normalize_rms_loudness(
+    samples: Sequence[float],
+    target_rms_dbfs: float = -18.0,
+    peak_ceiling_dbfs: float = -1.0,
+    active_gate_dbfs: float = -45.0,
+    min_rms_dbfs: float = -55.0,
+    sample_rate: int = 16000,
+) -> List[float]:
+    """Normalize active-speech RMS average loudness to target_rms_dbfs with a peak ceiling limiter (ideal for TTS)."""
+    n = len(samples)
+    if n == 0:
+        return []
+
+    frame_len = max(1, int(round(max(8000, sample_rate) * 0.02)))
+    gate_amp = 10.0 ** (active_gate_dbfs / 20.0)
+    active_sq = 0.0
+    active_cnt = 0
+    total_sq = 0.0
+    peak = 0.0
+
+    for start in range(0, n, frame_len):
+        end = min(n, start + frame_len)
+        f_sq = 0.0
+        for s in samples[start:end]:
+            a = abs(s)
+            if a > peak:
+                peak = a
+            f_sq += s * s
+        total_sq += f_sq
+        f_len = end - start
+        if f_len > 0 and math.sqrt(f_sq / float(f_len)) >= gate_amp:
+            active_sq += f_sq
+            active_cnt += f_len
+
+    if peak <= 0.0:
+        return list(samples)
+
+    eff_rms = math.sqrt(active_sq / float(active_cnt)) if active_cnt > 0 else math.sqrt(total_sq / float(n))
+    if eff_rms <= 0.0:
+        return list(samples)
+    eff_rms_db = 20.0 * math.log10(eff_rms)
+    if eff_rms_db < min_rms_dbfs:
+        return list(samples)
+
+    gain = 10.0 ** ((target_rms_dbfs - eff_rms_db) / 20.0)
+    # Apply safe peak ceiling so sharp transients never hard-clip
+    ceiling_amp = 10.0 ** (peak_ceiling_dbfs / 20.0)
+    if peak * gain > ceiling_amp:
+        gain = ceiling_amp / peak
+
+    return [max(-1.0, min(1.0, s * gain)) for s in samples]
+
+
 def save_recorded_wav(
     samples: Sequence[float],
     src_sample_rate: int,
     dest_path: Path,
     *,
-    target_sample_rate: int = 16000,
+    target_sample_rate: Optional[int] = None,
     auto_trim_silence: bool = True,
     normalize_audio: bool = True,
+    normalize_mode: str = "rms",
+    target_rms_dbfs: float = -18.0,
+    peak_ceiling_dbfs: float = -1.0,
     target_peak_dbfs: float = -3.0,
     max_duration_sec: float = 15.0,
 ) -> VoiceRecordingMetrics:
-    """Process captured mono samples (resample -> optional silence trim -> optional -3 dBFS norm) and save 16kHz 16-bit PCM WAV."""
+    """Save recorded mono samples as 16-bit PCM WAV at native mic rate (avoiding lossy downsampling) with trim & RMS loudness matching."""
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     raw_rms_db, raw_peak_db = compute_audio_levels_dbfs(samples)
     clipped = raw_peak_db >= -0.3
     too_quiet = len(samples) > 0 and raw_peak_db < -24.0
 
-    processed = resample_mono_floats(samples, src_sample_rate, target_sample_rate)
+    save_sr = int(target_sample_rate) if (target_sample_rate and target_sample_rate > 0) else max(8000, int(src_sample_rate or 16000))
+    if save_sr != src_sample_rate:
+        processed = resample_mono_floats(samples, src_sample_rate, save_sr)
+    else:
+        processed = list(samples)
+
     if auto_trim_silence:
-        processed = trim_silence_mono(processed, sample_rate=target_sample_rate)
+        processed = trim_silence_mono(processed, sample_rate=save_sr)
     if normalize_audio:
-        processed = normalize_peak_dbfs(processed, target_dbfs=target_peak_dbfs)
+        if normalize_mode == "peak":
+            processed = normalize_peak_dbfs(processed, target_dbfs=target_peak_dbfs)
+        else:
+            processed = normalize_rms_loudness(
+                processed,
+                target_rms_dbfs=target_rms_dbfs,
+                peak_ceiling_dbfs=peak_ceiling_dbfs,
+                sample_rate=save_sr,
+            )
 
     final_rms_db, final_peak_db = compute_audio_levels_dbfs(processed)
     pcm16 = mono_floats_to_pcm16_bytes(processed)
@@ -1655,14 +1739,14 @@ def save_recorded_wav(
     with wave.open(str(dest_path), "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
-        wf.setframerate(target_sample_rate)
+        wf.setframerate(save_sr)
         wf.writeframes(pcm16)
 
-    duration_sec = round(len(processed) / float(target_sample_rate), 2) if target_sample_rate > 0 else 0.0
+    duration_sec = round(len(processed) / float(save_sr), 2) if save_sr > 0 else 0.0
     return VoiceRecordingMetrics(
         wav_path=dest_path,
         duration_sec=duration_sec,
-        sample_rate=target_sample_rate,
+        sample_rate=save_sr,
         channels=1,
         raw_rms_dbfs=raw_rms_db,
         raw_peak_dbfs=raw_peak_db,
@@ -1727,6 +1811,7 @@ def apply_metrics_to_voice_draft(draft: VoiceClipDraft, metrics: VoiceRecordingM
     """Update a VoiceClipDraft in-place from recorded or disk-inspected WAV metrics."""
     draft.recorded = True
     draft.duration_sec = metrics.duration_sec
+    draft.sample_rate = metrics.sample_rate
     draft.raw_rms_dbfs = metrics.raw_rms_dbfs
     draft.raw_peak_dbfs = metrics.raw_peak_dbfs
     draft.rms_dbfs = metrics.final_rms_dbfs

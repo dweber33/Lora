@@ -1187,8 +1187,12 @@ def _run_text_training(
 # 3. VOICE / AUDIO LORA TRAINER (WHISPER SMALL/MEDIUM, SPEECHT5 TTS)
 # =============================================================================
 
+_RESAMPLE_FALLBACK_LOGGED = False
+
+
 def _resample_waveform(samples, orig_sr: int, target_sr: int):
     """Band-limited anti-aliased resampling via torchaudio -> scipy.resample_poly -> windowed sinc."""
+    global _RESAMPLE_FALLBACK_LOGGED
     if orig_sr == target_sr or samples.numel() <= 1:
         return samples
 
@@ -1196,15 +1200,8 @@ def _resample_waveform(samples, orig_sr: int, target_sr: int):
         import torchaudio  # type: ignore
 
         return torchaudio.functional.resample(samples, orig_freq=orig_sr, new_freq=target_sr)
-    except Exception as exc:
-        emit_event(
-            "log",
-            message=(
-                f"WARNING: SpeechBrain speaker x-vector extractor unavailable ({type(exc).__name__}: {exc}). "
-                "Using a deterministic SHA-256 placeholder speaker vector instead of extracting your real voice timbre. "
-                "Install 'speechbrain' via Learn & Setup for true speaker-matched SpeechT5 embeddings."
-            ),
-        )
+    except Exception:
+        pass
 
     try:
         import torch
@@ -1214,13 +1211,16 @@ def _resample_waveform(samples, orig_sr: int, target_sr: int):
         up, down = target_sr // g, orig_sr // g
         resampled = resample_poly(samples.cpu().numpy(), up, down).astype("float32")
         return torch.from_numpy(resampled)
-    except Exception as exc:
+    except Exception:
+        pass
+
+    if not _RESAMPLE_FALLBACK_LOGGED:
+        _RESAMPLE_FALLBACK_LOGGED = True
         emit_event(
             "log",
             message=(
-                f"WARNING: SpeechBrain speaker x-vector extractor unavailable ({type(exc).__name__}: {exc}). "
-                "Using a deterministic SHA-256 placeholder speaker vector instead of extracting your real voice timbre. "
-                "Install 'speechbrain' via Learn & Setup for true speaker-matched SpeechT5 embeddings."
+                f"Note: torchaudio/scipy unavailable for {orig_sr} Hz → {target_sr} Hz resampling; "
+                "using built-in PyTorch 25-tap windowed-sinc anti-aliased resampler."
             ),
         )
 
@@ -1231,7 +1231,6 @@ def _resample_waveform(samples, orig_sr: int, target_sr: int):
     new_len = max(1, int(round(samples.numel() * ratio)))
     cutoff = min(1.0, ratio)
     t = torch.arange(new_len, dtype=torch.float32) / ratio
-    n = torch.arange(samples.numel(), dtype=torch.float32)
     half_width = 12
     idx_center = torch.floor(t).long()
     offsets = torch.arange(-half_width, half_width + 1, dtype=torch.long)
@@ -1397,7 +1396,11 @@ def _run_voice_training(
     if is_whisper:
         from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
-        processor = WhisperProcessor.from_pretrained(config.base_model.strip(), language="en", task="transcribe")
+        whisper_lang = (config.whisper_language or "").strip() or None
+        proc_kwargs: Dict[str, Any] = {"task": "transcribe"}
+        if whisper_lang:
+            proc_kwargs["language"] = whisper_lang
+        processor = WhisperProcessor.from_pretrained(config.base_model.strip(), **proc_kwargs)
         base_model = WhisperForConditionalGeneration.from_pretrained(
             config.base_model.strip(), torch_dtype=weight_dtype
         ).to(device)
@@ -1408,7 +1411,7 @@ def _run_voice_training(
                 base_model.enable_input_require_grads()
         base_model.config.use_cache = False
         if hasattr(base_model, "generation_config"):
-            base_model.generation_config.language = "en"
+            base_model.generation_config.language = whisper_lang
             base_model.generation_config.task = "transcribe"
 
         model = get_peft_model(

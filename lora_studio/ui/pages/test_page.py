@@ -7,7 +7,7 @@ import sys
 import tempfile
 import uuid
 from pathlib import Path
-from typing import Optional
+from typing import Any, Callable, Dict, Optional
 
 from PySide6.QtCore import QProcess, QProcessEnvironment, Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QPixmap
@@ -28,8 +28,8 @@ from PySide6.QtWidgets import (
 )
 
 from lora_studio.core.config import TrainingConfig
-from lora_studio.core.inference import InferenceRequest
-from lora_studio.core.presets import Modality, ModelFamily
+from lora_studio.core.inference import InferenceRequest, resolve_lora_run_metadata
+from lora_studio.core.presets import Modality, ModelFamily, get_model_spec
 from lora_studio.core.trainer import parse_event_line
 from lora_studio.ui.theme import PALETTE
 
@@ -45,6 +45,8 @@ class TestLoRAPage(QWidget):
         self._stdout_buffer = ""
         self._last_lora_audio: Optional[Path] = None
         self._last_base_audio: Optional[Path] = None
+        self._detected_run_meta: Optional[Dict[str, Any]] = None
+        self._gpu_busy_checker: Optional[Callable[[], str]] = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(28, 22, 28, 22)
@@ -74,6 +76,7 @@ class TestLoRAPage(QWidget):
         lora_row.addWidget(QLabel("Trained LoRA Path:"))
         self.lora_path_edit = QLineEdit()
         self.lora_path_edit.setPlaceholderText("Auto-fills after training, or browse a .safetensors file / adapter folder...")
+        self.lora_path_edit.textChanged.connect(self._on_lora_path_changed)
         lora_row.addWidget(self.lora_path_edit, 1)
 
         browse_file_btn = QPushButton("Browse File…")
@@ -86,6 +89,11 @@ class TestLoRAPage(QWidget):
         browse_dir_btn.clicked.connect(self._browse_lora_dir)
         lora_row.addWidget(browse_dir_btn)
         cfg_col.addLayout(lora_row)
+
+        self.detected_meta_lbl = QLabel("")
+        self.detected_meta_lbl.setStyleSheet("font-size: 11px; color: #93C5FD; background: transparent;")
+        self.detected_meta_lbl.setWordWrap(True)
+        cfg_col.addWidget(self.detected_meta_lbl)
 
         # Prompt / Audio input row
         self.prompt_row_widget = QWidget()
@@ -116,29 +124,41 @@ class TestLoRAPage(QWidget):
 
         # Strength slider + Compare toggle + Run button
         action_row = QHBoxLayout()
-        action_row.setSpacing(12)
+        action_row.setSpacing(10)
 
-        self.strength_lbl = QLabel("LoRA Strength: 0.85")
-        self.strength_lbl.setFixedWidth(130)
+        self.strength_lbl = QLabel("Strength: 0.85")
+        self.strength_lbl.setFixedWidth(96)
         action_row.addWidget(self.strength_lbl)
 
         self.strength_slider = QSlider(Qt.Orientation.Horizontal)
         self.strength_slider.setRange(0, 150)
         self.strength_slider.setValue(85)
-        self.strength_slider.setFixedWidth(160)
+        self.strength_slider.setFixedWidth(120)
         self.strength_slider.valueChanged.connect(
-            lambda v: self.strength_lbl.setText(f"LoRA Strength: {v / 100.0:.2f}")
+            lambda v: self.strength_lbl.setText(f"Strength: {v / 100.0:.2f}")
         )
         action_row.addWidget(self.strength_slider)
 
-        self.compare_check = QCheckBox("Compare with Base Model")
+        self.compare_check = QCheckBox("Compare Base")
+        self.compare_check.setToolTip("Generate both Base Model and Trained LoRA outputs side-by-side with the same seed.")
         self.compare_check.setChecked(True)
         action_row.addWidget(self.compare_check)
 
-        self.dry_run_check = QCheckBox("Practice / Dry-Run")
+        self.use_4bit_check = QCheckBox("4-Bit NF4")
+        self.use_4bit_check.setToolTip("Load Flux.1 or 7B+ LLM base weights in 4-bit NF4 via bitsandbytes so inference fits on 12–16 GB GPUs.")
+        action_row.addWidget(self.use_4bit_check)
+
+        self.dry_run_check = QCheckBox("Dry-Run")
+        self.dry_run_check.setToolTip("Practice Dry-Run mode (instant workflow test without loading weights).")
         action_row.addWidget(self.dry_run_check)
 
         action_row.addStretch()
+
+        self.cancel_btn = QPushButton("■ Cancel")
+        self.cancel_btn.setObjectName("DangerButton")
+        self.cancel_btn.setEnabled(False)
+        self.cancel_btn.clicked.connect(self.cancel_test)
+        action_row.addWidget(self.cancel_btn)
 
         self.run_btn = QPushButton("▶  Test LoRA")
         self.run_btn.setObjectName("PrimaryButton")
@@ -246,25 +266,71 @@ class TestLoRAPage(QWidget):
     def set_hf_token(self, token: str) -> None:
         self._hf_token = token.strip()
 
+    def set_gpu_busy_checker(self, checker: Optional[Callable[[], str]]) -> None:
+        self._gpu_busy_checker = checker
+
+    def is_running(self) -> bool:
+        return self._process is not None and self._process.state() != QProcess.ProcessState.NotRunning
+
     def set_lora_path(self, path: str) -> None:
         if path:
             self.lora_path_edit.setText(path)
 
+    def _on_lora_path_changed(self, path: str) -> None:
+        self._detected_run_meta = resolve_lora_run_metadata(path.strip())
+        self.refresh_from_config()
+
+    def _effective_target(self) -> Dict[str, Any]:
+        """Return effective modality/model/base/4-bit settings from run config.json if present, else Step 1 config."""
+        if self._detected_run_meta:
+            return dict(self._detected_run_meta)
+        return {
+            "modality": self.config.modality,
+            "model_family": self.config.model_family,
+            "base_model": self.config.base_model,
+            "use_4bit_qlora": self.config.use_4bit_qlora,
+            "system_prompt": self.config.system_prompt,
+            "trigger_word": self.config.trigger_word,
+            "speaker_name": self.config.speaker_name,
+            "whisper_language": self.config.whisper_language,
+            "seed": self.config.seed,
+            "config_path": "",
+        }
+
     def refresh_from_config(self) -> None:
-        mod = self.config.get_modality()
-        fam = self.config.get_model_family()
+        eff = self._effective_target()
+        mod = Modality(eff["modality"])
+        fam = ModelFamily(eff["model_family"])
+        mspec = get_model_spec(fam)
         is_whisper = fam in (ModelFamily.WHISPER_SMALL, ModelFamily.WHISPER_MEDIUM)
 
         self.prompt_row_widget.setVisible(not is_whisper)
         self.audio_row_widget.setVisible(is_whisper)
         self.strength_lbl.setVisible(mod == Modality.IMAGE)
         self.strength_slider.setVisible(mod == Modality.IMAGE)
+        self.use_4bit_check.setVisible(mspec.supports_qlora or mod == Modality.TEXT)
+        self.use_4bit_check.setChecked(bool(eff["use_4bit_qlora"]))
+
+        if eff.get("config_path"):
+            q_note = " • 4-Bit NF4" if eff["use_4bit_qlora"] else ""
+            self.detected_meta_lbl.setStyleSheet("font-size: 11px; color: #6EE7B7; background: transparent;")
+            self.detected_meta_lbl.setText(
+                f"✓ Auto-detected from run config.json: {mspec.short_name} ({eff['base_model']}){q_note}"
+            )
+        else:
+            q_note = " • 4-Bit NF4" if eff["use_4bit_qlora"] else ""
+            self.detected_meta_lbl.setStyleSheet("font-size: 11px; color: #94A3B8; background: transparent;")
+            self.detected_meta_lbl.setText(
+                f"Using active Step 1 model: {mspec.short_name} ({eff['base_model']}){q_note} "
+                "(browse to a run folder with config.json to auto-detect older LoRAs)"
+            )
 
         if mod == Modality.IMAGE:
             self.out_stack.setCurrentIndex(0)
             self.prompt_label.setText("Image Prompt:")
-            if not self.prompt_edit.text().strip() and self.config.trigger_word:
-                self.prompt_edit.setText(f"{self.config.trigger_word}, warm natural lighting, sharp focus")
+            tw = eff.get("trigger_word") or self.config.trigger_word
+            if not self.prompt_edit.text().strip() and tw:
+                self.prompt_edit.setText(f"{tw}, warm natural lighting, sharp focus")
         elif mod == Modality.TEXT or is_whisper:
             self.out_stack.setCurrentIndex(1)
             self.prompt_label.setText("Chat Prompt:")
@@ -295,9 +361,41 @@ class TestLoRAPage(QWidget):
         if path and path.exists():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.resolve())))
 
+    def build_inference_request(self, out_dir: Path) -> InferenceRequest:
+        """Build an InferenceRequest from the LoRA run's config.json (if found) or active Step 1 config."""
+        eff = self._effective_target()
+        return InferenceRequest(
+            modality=str(eff["modality"]),
+            model_family=str(eff["model_family"]),
+            base_model=str(eff["base_model"]),
+            lora_path=self.lora_path_edit.text().strip(),
+            prompt=self.prompt_edit.text().strip(),
+            system_prompt=str(eff.get("system_prompt") or self.config.system_prompt),
+            audio_input_path=self.audio_in_edit.text().strip(),
+            lora_strength=self.strength_slider.value() / 100.0,
+            compare_base=self.compare_check.isChecked(),
+            seed=int(eff.get("seed", self.config.seed)),
+            use_4bit=self.use_4bit_check.isChecked(),
+            whisper_language=str(eff.get("whisper_language", self.config.whisper_language)),
+            greedy=True,
+            output_dir=str(out_dir),
+            dry_run=self.dry_run_check.isChecked(),
+        )
+
     def run_test(self) -> None:
-        if self._process is not None and self._process.state() != QProcess.ProcessState.NotRunning:
+        if self.is_running():
             return
+
+        if self._gpu_busy_checker is not None:
+            busy_reason = self._gpu_busy_checker()
+            if busy_reason:
+                self.status_lbl.setText(f"Blocked — {busy_reason}")
+                QMessageBox.warning(
+                    self,
+                    "GPU Busy",
+                    f"{busy_reason}\n\nWait for the current job to finish or stop it before starting another GPU task.",
+                )
+                return
 
         dry = self.dry_run_check.isChecked()
         lora_path = self.lora_path_edit.text().strip()
@@ -313,24 +411,12 @@ class TestLoRAPage(QWidget):
         tmp_dir = Path(tempfile.gettempdir()) / "lora_studio_infer" / run_id
         tmp_dir.mkdir(parents=True, exist_ok=True)
 
-        req = InferenceRequest(
-            modality=self.config.modality,
-            model_family=self.config.model_family,
-            base_model=self.config.base_model,
-            lora_path=lora_path,
-            prompt=self.prompt_edit.text().strip(),
-            system_prompt=self.config.system_prompt,
-            audio_input_path=self.audio_in_edit.text().strip(),
-            lora_strength=self.strength_slider.value() / 100.0,
-            compare_base=self.compare_check.isChecked(),
-            seed=self.config.seed,
-            output_dir=str(tmp_dir),
-            dry_run=dry,
-        )
+        req = self.build_inference_request(tmp_dir)
         req_file = req.save_json(tmp_dir / "infer_request.json")
 
         self._stdout_buffer = ""
         self.run_btn.setEnabled(False)
+        self.cancel_btn.setEnabled(True)
         self.status_lbl.setText("Running isolated inference worker...")
 
         proc = QProcess(self)
@@ -347,6 +433,12 @@ class TestLoRAPage(QWidget):
         proc.finished.connect(lambda code, status, p=proc: self._on_finished(p, code, status))
         self._process = proc
         proc.start(sys.executable, ["-u", "-m", "lora_studio.worker", "--infer", str(req_file)])
+
+    def cancel_test(self) -> None:
+        if self._process is not None and self._process.state() != QProcess.ProcessState.NotRunning:
+            self._process.kill()
+            self.status_lbl.setText("Cancelled inference worker — GPU VRAM released.")
+            self.cancel_btn.setEnabled(False)
 
     def _on_output(self, proc: QProcess) -> None:
         if proc is not self._process:
@@ -406,6 +498,7 @@ class TestLoRAPage(QWidget):
             return
         self._process = None
         self.run_btn.setEnabled(True)
+        self.cancel_btn.setEnabled(False)
         self.status_lbl.setText(f"Worker launch failed ({err}): {proc.errorString()}")
 
     def _on_finished(self, proc: QProcess, _code: int, _status) -> None:
@@ -416,6 +509,7 @@ class TestLoRAPage(QWidget):
             self._stdout_buffer = ""
         self._process = None
         self.run_btn.setEnabled(True)
+        self.cancel_btn.setEnabled(False)
 
     def shutdown(self) -> None:
         if self._process is not None and self._process.state() != QProcess.ProcessState.NotRunning:

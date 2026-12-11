@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from PySide6.QtCore import QBuffer, QByteArray, QEvent, QIODevice, QObject, QRectF, QSize, Qt, QUrl, Signal
+from PySide6.QtCore import QBuffer, QByteArray, QEvent, QIODevice, QObject, QRectF, QSize, Qt, QThread, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QImageReader, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -155,7 +155,18 @@ class CropPreviewWidget(QFrame):
         y0 = (self.height() - ph) / 2.0
         painter.drawPixmap(int(x0), int(y0), self._pixmap)
 
-        if not self._show_crop or pw <= 0 or ph <= 0:
+        if not self._show_crop or self._align == "none" or pw <= 0 or ph <= 0:
+            if self._align == "none" and pw > 0 and ph > 0:
+                painter.setPen(QPen(QColor("#10B981"), 2.0))
+                painter.drawRect(QRectF(x0, y0, pw, ph))
+                pill = QRectF(x0 + 4, y0 + 4, min(pw - 8, 120), 18)
+                painter.fillRect(pill, QColor(6, 78, 59, 200))
+                painter.setPen(QColor("#A7F3D0"))
+                f = painter.font()
+                f.setPointSize(7)
+                f.setBold(True)
+                painter.setFont(f)
+                painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, "Full Frame (No Crop)")
             return
 
         left, top, right, bottom = compute_square_crop_box(pw, ph, align=self._align)
@@ -568,6 +579,35 @@ class VoiceAudioController(QObject):
         self.stop_monitoring()
 
 
+class _PhotoImportWorker(QThread):
+    """Runs fast JPEG-drafted photo analysis off the UI thread so Stage 3 never freezes on import."""
+
+    finished_drafts = Signal(object)  # List[PhotoDraft]
+
+    def __init__(
+        self,
+        sources: List[Path],
+        trigger_word: str,
+        class_word: str,
+        prefer_top: bool,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._sources = sources
+        self._trigger_word = trigger_word
+        self._class_word = class_word
+        self._prefer_top = prefer_top
+
+    def run(self) -> None:
+        drafts = analyze_photo_drafts(
+            self._sources,
+            trigger_word=self._trigger_word,
+            class_word=self._class_word,
+            prefer_top_crop_for_portraits=self._prefer_top,
+        )
+        self.finished_drafts.emit(drafts)
+
+
 class DatasetBuilderDialog(QDialog):
     """3-stage Guided Dataset Builder helping novices go from an idea to a training-ready dataset."""
 
@@ -590,6 +630,7 @@ class DatasetBuilderDialog(QDialog):
 
         # Per-photo interactive coach state (Image mode)
         self._photo_drafts: List[PhotoDraft] = []
+        self._photo_import_worker: Optional[_PhotoImportWorker] = None
         self._current_photo_idx: int = -1
         self._syncing_photo_ui: bool = False
         self._thumb_cache: Dict[str, QIcon] = {}
@@ -928,15 +969,15 @@ class DatasetBuilderDialog(QDialog):
         out_browse.clicked.connect(self._browse_img_out)
         tg.addWidget(out_browse, 1, 4)
 
-        pick_files_btn = QPushButton("+ Add Photos…")
-        pick_files_btn.setObjectName("PrimaryButton")
-        pick_files_btn.clicked.connect(self._pick_photo_files)
-        tg.addWidget(pick_files_btn, 1, 5)
+        self.pick_files_btn = QPushButton("+ Add Photos…")
+        self.pick_files_btn.setObjectName("PrimaryButton")
+        self.pick_files_btn.clicked.connect(self._pick_photo_files)
+        tg.addWidget(self.pick_files_btn, 1, 5)
 
-        pick_folder_btn = QPushButton("+ Add Folder…")
-        pick_folder_btn.setObjectName("SecondaryButton")
-        pick_folder_btn.clicked.connect(self._pick_photo_folder)
-        tg.addWidget(pick_folder_btn, 1, 6)
+        self.pick_folder_btn = QPushButton("+ Add Folder…")
+        self.pick_folder_btn.setObjectName("SecondaryButton")
+        self.pick_folder_btn.clicked.connect(self._pick_photo_folder)
+        tg.addWidget(self.pick_folder_btn, 1, 6)
         layout.addWidget(top_card)
 
         # Row 2: Live Coverage Progress Bar
@@ -1048,7 +1089,12 @@ class DatasetBuilderDialog(QDialog):
 
         self._crop_btn_group = QButtonGroup(self)
         self._crop_buttons: Dict[str, QPushButton] = {}
-        for key, lbl in (("top", "Top-Weighted (Portraits)"), ("center", "Center"), ("bottom", "Bottom")):
+        for key, lbl in (
+            ("top", "Top-Weighted"),
+            ("center", "Center"),
+            ("bottom", "Bottom"),
+            ("none", "Full Frame (No Crop)"),
+        ):
             btn = QPushButton(lbl)
             btn.setCheckable(True)
             btn.setEnabled(False)
@@ -1302,7 +1348,10 @@ class DatasetBuilderDialog(QDialog):
         self.v_trim_check.setChecked(True)
         audio_opts.addWidget(self.v_trim_check)
 
-        self.v_norm_check = QCheckBox("Normalize -3 dBFS")
+        self.v_norm_check = QCheckBox("Match loudness (-18 dBFS RMS)")
+        self.v_norm_check.setToolTip(
+            "Normalizes average speech loudness across clips to -18 dBFS RMS with a -1 dBFS ceiling (more consistent for TTS than peak-only normalization)."
+        )
         self.v_norm_check.setChecked(True)
         audio_opts.addWidget(self.v_norm_check)
         audio_opts.addStretch()
@@ -1552,7 +1601,7 @@ class DatasetBuilderDialog(QDialog):
 
             ready_note = QLabel(
                 "✓  You don't need to write a script or install Audacity — Stage 3 includes all 80 phonetically balanced lines, "
-                "a live dBFS volume & clipping meter, 1-click recording + playback, automatic silence trim, and -3 dBFS WAV normalization."
+                "a live dBFS volume & clipping meter, 1-click recording + playback, native mic-rate WAV capture, automatic silence trim, and -18 dBFS RMS loudness matching."
             )
             ready_note.setWordWrap(True)
             ready_note.setStyleSheet(
@@ -1774,10 +1823,14 @@ class DatasetBuilderDialog(QDialog):
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._audio_ctrl.stop_all()
+        if self._photo_import_worker is not None and self._photo_import_worker.isRunning():
+            self._photo_import_worker.wait(1500)
         super().closeEvent(event)
 
     def done(self, result: int) -> None:
         self._audio_ctrl.stop_all()
+        if self._photo_import_worker is not None and self._photo_import_worker.isRunning():
+            self._photo_import_worker.wait(1500)
         super().done(result)
 
     def _on_back(self) -> None:
@@ -1816,22 +1869,54 @@ class DatasetBuilderDialog(QDialog):
             self, "Select Training Photos", str(Path.home()), "Images (*.png *.jpg *.jpeg *.webp *.bmp)"
         )
         if files:
-            self.load_photo_sources([Path(f) for f in files])
+            self.load_photo_sources_async([Path(f) for f in files])
 
     def _pick_photo_folder(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Select Raw Photos Folder", str(Path.home()))
         if folder:
-            self.load_photo_sources([Path(folder)])
+            self.load_photo_sources_async([Path(folder)])
+
+    def load_photo_sources_async(self, sources: List[Path]) -> None:
+        """Analyze raw photos on a background QThread so importing 30+ phone photos never freezes the UI."""
+        if self._photo_import_worker is not None and self._photo_import_worker.isRunning():
+            return
+        prefer_top = self._selected_bp.id in ("image_person", "image_pet")
+        self.pick_files_btn.setEnabled(False)
+        self.pick_folder_btn.setEnabled(False)
+        self.cur_photo_name.setText("Analyzing photos in background…")
+        self.cur_photo_stats.setText("Checking resolution, EXIF rotation, sharpness (relative to set), and duplicates…")
+        worker = _PhotoImportWorker(
+            sources,
+            trigger_word=self.img_trigger_edit.text().strip(),
+            class_word=self.img_class_edit.text().strip(),
+            prefer_top=prefer_top,
+            parent=self,
+        )
+        worker.finished_drafts.connect(lambda drafts, w=worker: self._on_async_photo_import_done(w, drafts))
+        self._photo_import_worker = worker
+        worker.start()
+
+    def _on_async_photo_import_done(self, worker: _PhotoImportWorker, drafts: List[PhotoDraft]) -> None:
+        if worker is self._photo_import_worker:
+            self._photo_import_worker = None
+        worker.deleteLater()
+        self.pick_files_btn.setEnabled(True)
+        self.pick_folder_btn.setEnabled(True)
+        self._apply_loaded_photo_drafts(drafts)
 
     def load_photo_sources(self, sources: List[Path]) -> None:
-        """Analyze raw photo sources into interactive per-photo drafts with quality alerts."""
+        """Synchronously analyze raw photo sources into interactive per-photo drafts (used by tests & direct calls)."""
         prefer_top = self._selected_bp.id in ("image_person", "image_pet")
-        self._photo_drafts = analyze_photo_drafts(
+        drafts = analyze_photo_drafts(
             sources,
             trigger_word=self.img_trigger_edit.text().strip(),
             class_word=self.img_class_edit.text().strip(),
             prefer_top_crop_for_portraits=prefer_top,
         )
+        self._apply_loaded_photo_drafts(drafts)
+
+    def _apply_loaded_photo_drafts(self, drafts: List[PhotoDraft]) -> None:
+        self._photo_drafts = drafts
         self._current_photo_idx = -1
         self._rebuild_photo_list()
 
@@ -1982,10 +2067,29 @@ class DatasetBuilderDialog(QDialog):
         # Toggle off if clicked again; otherwise assign single category
         new_val = "" if draft.shot_category == cat_key else cat_key
         draft.shot_category = new_val
+
+        # Full-body standing shots must NOT have their legs cut off by a top-aligned square crop!
+        if new_val == "full_body":
+            draft.crop_align = "none"
+        elif draft.crop_align == "none":
+            prefer_top = self._selected_bp.id in ("image_person", "image_pet")
+            draft.crop_align = "top" if (prefer_top and draft.is_tall_portrait) else "center"
+
         self._syncing_photo_ui = True
         for k, btn in self._shot_cat_buttons.items():
             btn.setChecked(k == new_val)
+        for k, btn in self._crop_buttons.items():
+            btn.setChecked(k == draft.crop_align)
         self._syncing_photo_ui = False
+
+        self.crop_preview.set_align(draft.crop_align, show_crop=self.apply_crop_check.isChecked())
+        if draft.warnings:
+            self.cur_photo_warnings.setStyleSheet("font-size: 11px; color: #FDE68A; background: transparent;")
+            self.cur_photo_warnings.setText("\n".join(f"⚠ {w}" for w in draft.warnings))
+        else:
+            self.cur_photo_warnings.setStyleSheet("font-size: 11px; color: #6EE7B7; background: transparent;")
+            self.cur_photo_warnings.setText("● Quality checks passed — sharp, well-lit, and clean resolution.")
+
         self._refresh_single_photo_row(self._current_photo_idx)
         self._refresh_coverage_bar()
 
@@ -2438,7 +2542,7 @@ class DatasetBuilderDialog(QDialog):
         self.tp_counter_lbl.setText(f"Line {self._voice_line_idx + 1} of {len(self._voice_drafts)}")
         self.tp_category_badge.setText(draft.line.category_label)
         self.tp_filename_lbl.setText(
-            f"Clip: {draft.line.clip_filename}   •   16 kHz mono 16-bit PCM WAV (auto-saved with .txt & metadata.csv)"
+            f"Clip: {draft.line.clip_filename}   •   Mono 16-bit PCM WAV at mic's native rate (auto-saved with .txt & metadata.csv)"
         )
         self.tp_sentence_lbl.setText(draft.line.text)
         self._update_recording_ui_state()
@@ -2500,14 +2604,17 @@ class DatasetBuilderDialog(QDialog):
             self._update_recording_ui_state()
             return
 
+        # Save at the mic's native sample rate (avoiding lossy Python downsampling — trainer resamples properly!)
         metrics = save_recorded_wav(
             samples,
             src_rate,
             draft.wav_path,
-            target_sample_rate=16000,
+            target_sample_rate=None,
             auto_trim_silence=self.v_trim_check.isChecked(),
             normalize_audio=self.v_norm_check.isChecked(),
-            target_peak_dbfs=-3.0,
+            normalize_mode="rms",
+            target_rms_dbfs=-18.0,
+            peak_ceiling_dbfs=-1.0,
             max_duration_sec=15.0,
         )
         apply_metrics_to_voice_draft(draft, metrics)
@@ -2643,8 +2750,8 @@ class DatasetBuilderDialog(QDialog):
                 else:
                     self.v_clip_diag_lbl.setStyleSheet("font-size: 11px; color: #6EE7B7; background: transparent;")
                     self.v_clip_diag_lbl.setText(
-                        f"✓ Saved {draft.line.clip_filename} (16 kHz mono 16-bit WAV • {draft.duration_sec:.2f}s • "
-                        f"final peak {draft.peak_dbfs:.1f} dBFS)"
+                        f"✓ Saved {draft.line.clip_filename} ({draft.sample_rate / 1000.0:.1f} kHz mono 16-bit WAV • "
+                        f"{draft.duration_sec:.2f}s • RMS {draft.rms_dbfs:.1f} dBFS, peak {draft.peak_dbfs:.1f} dBFS)"
                     )
             else:
                 self.v_clip_diag_lbl.setStyleSheet("font-size: 11px; color: #94A3B8; background: transparent;")

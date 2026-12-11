@@ -2,6 +2,37 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.8.0] — 2026-12-11
+
+### Fixed
+- **Try It — Flux LoRA Support & 4-Bit NF4 VRAM Fit (`lora_studio/core/inference.py`):**
+  - Switched Flux pipeline LoRA strength kwarg from `cross_attention_kwargs` to **`joint_attention_kwargs`** (`build_image_lora_call_kwargs`), fixing crashes on Diffusers 0.35 Flux pipelines while keeping `cross_attention_kwargs` for SD 1.5 / SDXL.
+  - Added `use_4bit` to `InferenceRequest`: Flux Try It now loads `FluxTransformer2DModel` and `T5EncoderModel` in **4-bit NF4** via `bitsandbytes` with model CPU offload so testing Flux LoRAs fits on 12–16 GB GPUs instead of loading a 24 GB bf16 transformer.
+- **Try It — Qwen 7B 4-Bit QLoRA & Deterministic Comparison:**
+  - Text Try It now honors `use_4bit` via `BitsAndBytesConfig` (`device_map="auto"`) so Qwen 7B QLoRA fits comfortably inside 16 GB VRAM.
+  - Re-seeds PyTorch before BOTH Base and LoRA replies and defaults to deterministic greedy decoding (`greedy=True`) so side-by-side differences reflect LoRA learning rather than sampling noise.
+- **Try It — Auto-Detect Base Model & Settings from Run `config.json` (`lora_studio/ui/pages/test_page.py`):**
+  - Added `resolve_lora_run_metadata()` to read the run folder's `config.json` (including checkpoint subfolders) whenever you browse to an older LoRA, automatically loading its exact `modality`, `model_family`, `base_model`, `use_4bit_qlora`, `system_prompt`, and `whisper_language` instead of assuming Step 1's active model.
+- **GPU Mutual Exclusion & Try It Cancel (`main_window.py`, `train_page.py`, `test_page.py`):**
+  - Prevented Train (Step 4) and Try Your LoRA (Step 5) from running two GPU jobs simultaneously, and added a **■ Cancel** button to Try Your LoRA.
+- **Full-Body Shots No Longer Lose Their Legs (`dataset_builder.py`, `dataset_builder_dialog.py`):**
+  - Added `Full Frame (No Crop)` alignment (`crop_align="none"`), automatically selected when tagging a photo as **Full-body**, and skipped square cropping for `full_body` shots during export so standing feet and legs remain intact.
+- **Voice Recording Fidelity & Even Loudness (`dataset_builder.py`, `dataset_builder_dialog.py`):**
+  - Saved recorded clips directly at the microphone's **native sample rate** (`target_sample_rate=None`) rather than running lossy Python downsampling — eliminating high-frequency rolloff and aliasing distortion on 48 kHz and 44.1 kHz Windows mics (the trainer resamples with `torchaudio`/`scipy`/25-tap PyTorch windowed-sinc at training time).
+  - Replaced peak-only `-3 dBFS` normalization with active-speech **RMS average-loudness matching (`-18.0 dBFS` RMS, `-1.0 dBFS` ceiling)** via `normalize_rms_loudness()` for consistent loudness across TTS clips.
+- **Fast Non-Blocking Photo Import & Accurate Moderate-Blur Detection (`dataset_builder.py`, `dataset_builder_dialog.py`):**
+  - Moved photo analysis onto a background `QThread` (`_PhotoImportWorker`) so importing 30+ phone photos never freezes the UI.
+  - Switched sharpness evaluation to JPEG `im.draft("L", (1024, 1024))` + C-accelerated 3×3 Laplacian variance (border-cropped) at ~1024px training resolution (**~12× faster**: ~0.4 s for 30 × 12 MP JPEGs) combined with **set-median relative blur comparison**, reliably flagging moderate 6 px blur.
+- **Trainer Resampling Log Paste Bug (`lora_studio/core/trainer.py`):**
+  - Removed the mistaken `"SpeechBrain speaker x-vector extractor unavailable"` warnings pasted inside `_resample_waveform` fallbacks and replaced them with a clean once-per-run resampling note.
+- **Configurable Whisper Language (`config.py`, `settings_page.py`, `trainer.py`, `inference.py`):**
+  - Replaced hardcoded `"en"` with configurable `whisper_language` (supporting 15 languages + Auto-detect) across Settings, Whisper training, and Try It transcription.
+
+### Added
+- **Real End-to-End CPU Training + Try It CI Test (`tests/test_lora_weights.py`, `.github/workflows/ci.yml`):**
+  - Added `test_real_tiny_llm_training_and_try_it_inference_on_cpu` running a real non-mocked `run_training()` epoch and a real `run_inference()` Base vs LoRA comparison on a local tiny Qwen2 model in GitHub Actions CI.
+  - Expanded test suite to **50 total tests** (47 passing locally + 3 real CPU ML tests running in CI).
+
 ## [0.7.0] — 2026-12-10
 
 ### Added

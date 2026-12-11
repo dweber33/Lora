@@ -9,7 +9,7 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import QApplication
@@ -37,6 +37,7 @@ from lora_studio.core.dataset_builder import (
     inspect_voice_clip_wav,
     mono_floats_to_pcm16_bytes,
     normalize_peak_dbfs,
+    normalize_rms_loudness,
     pcm_bytes_to_mono_floats,
     prepare_image_dataset,
     prepare_image_dataset_from_drafts,
@@ -424,31 +425,50 @@ def test_wav_silence_trimming_peak_normalization_resampling_and_warnings(tmp_pat
     decoded = pcm_bytes_to_mono_floats(stereo_pcm16, sample_format="int16", channels=2)
     assert len(decoded) == len(mono_48k)
 
-    # Save with 16 kHz resample + auto-trim silence (>0.25s) + peak normalization to -3.0 dBFS
-    dest_wav = tmp_path / "clip_001.wav"
-    metrics = save_recorded_wav(
+    # Default save preserves mic's NATIVE 48 kHz sample rate (zero lossy downsampling) + trims silence + RMS loudness matching (-18 dBFS)
+    dest_native = tmp_path / "clip_native_48k.wav"
+    metrics_native = save_recorded_wav(
         decoded,
         sr_in,
-        dest_wav,
-        target_sample_rate=16000,
+        dest_native,
         auto_trim_silence=True,
         normalize_audio=True,
-        target_peak_dbfs=-3.0,
         max_duration_sec=15.0,
     )
-    assert dest_wav.exists()
-    with wave.open(str(dest_wav), "rb") as wf:
+    assert dest_native.exists()
+    with wave.open(str(dest_native), "rb") as wf:
         assert wf.getnchannels() == 1
         assert wf.getsampwidth() == 2
-        assert wf.getframerate() == 16000
+        assert wf.getframerate() == 48000  # Preserved mic native rate!
 
     # Raw 3.2s audio should be trimmed to ~1.84s (1.6s speech + 2 * 0.12s natural padding)
-    assert 1.65 <= metrics.duration_sec <= 2.05
-    # Final peak normalized accurately to -3.0 dBFS
-    assert -3.2 <= metrics.final_peak_dbfs <= -2.8
-    assert metrics.clipped is False
-    assert metrics.too_quiet is False
-    assert metrics.too_long is False
+    assert 1.65 <= metrics_native.duration_sec <= 2.05
+    assert metrics_native.clipped is False
+    assert metrics_native.too_quiet is False
+    assert metrics_native.too_long is False
+
+    # RMS average-loudness matching normalizes two differently loud clips to consistent RMS (~ -18 dBFS) without clipping
+    soft_clip = normalize_rms_loudness(_make_sine(440.0, 1.0, 16000, amplitude=0.05), target_rms_dbfs=-18.0)
+    loud_clip = normalize_rms_loudness(_make_sine(440.0, 1.0, 16000, amplitude=0.60), target_rms_dbfs=-18.0)
+    soft_rms, soft_peak = compute_audio_levels_dbfs(soft_clip)
+    loud_rms, loud_peak = compute_audio_levels_dbfs(loud_clip)
+    assert abs(soft_rms - (-18.0)) < 0.5
+    assert abs(loud_rms - (-18.0)) < 0.5
+    assert soft_peak <= -1.0 and loud_peak <= -1.0
+
+    # Explicit peak mode still normalizes cleanly to -3.0 dBFS when requested
+    dest_peak = tmp_path / "clip_peak_16k.wav"
+    metrics_peak = save_recorded_wav(
+        _make_sine(440.0, 1.5, 16000, amplitude=0.25),
+        16000,
+        dest_peak,
+        target_sample_rate=16000,
+        auto_trim_silence=False,
+        normalize_audio=True,
+        normalize_mode="peak",
+        target_peak_dbfs=-3.0,
+    )
+    assert -3.2 <= metrics_peak.final_peak_dbfs <= -2.8
 
     # Short silence (<0.25s) must NOT be trimmed aggressively
     short_edge = [0.0] * int(0.15 * 16000) + _make_sine(330.0, 1.0, sample_rate=16000, amplitude=0.25) + [0.0] * int(0.15 * 16000)
@@ -474,12 +494,66 @@ def test_wav_silence_trimming_peak_normalization_resampling_and_warnings(tmp_pat
     assert classify_mic_meter_zone(-34.0, -24.0, is_recording=False)[0] == "noisy"
     assert classify_mic_meter_zone(-56.0, -48.0, is_recording=False)[0] == "quiet"
 
-    # Disk WAV inspector matches written WAV cleanly
-    inspected = inspect_voice_clip_wav(dest_wav)
+    # Disk WAV inspector matches written native 48 kHz WAV cleanly
+    inspected = inspect_voice_clip_wav(dest_native)
     assert inspected is not None
-    assert inspected.sample_rate == 16000
+    assert inspected.sample_rate == 48000
     assert inspected.channels == 1
     assert 1.65 <= inspected.duration_sec <= 2.05
+
+
+def test_full_body_shot_skips_square_crop_preserving_legs(tmp_path: Path):
+    # Tall 600x1000 full-body standing photo with green feet/legs band at y=850..999
+    src = tmp_path / "raw"
+    src.mkdir()
+    im = Image.new("RGB", (600, 1000), color=(40, 70, 120))
+    draw = ImageDraw.Draw(im)
+    draw.rectangle([0, 0, 599, 199], fill=(220, 50, 50))      # Head
+    draw.rectangle([0, 820, 599, 999], fill=(30, 200, 60))    # Legs / feet
+    im.save(src / "standing.png")
+
+    app = _get_app()
+    dlg = DatasetBuilderDialog(Modality.IMAGE, current_model=ModelFamily.FLUX)
+    dlg.go_to_stage(2)
+    dlg.load_photo_sources([src])
+
+    # Initially tall portrait defaults to top-weighted crop
+    assert dlg._photo_drafts[0].crop_align == "top"
+    # Clicking Full-body shot category automatically switches to Full Frame (no crop) so legs aren't cut off!
+    dlg._shot_cat_buttons["full_body"].click()
+    assert dlg._photo_drafts[0].shot_category == "full_body"
+    assert dlg._photo_drafts[0].crop_align == "none"
+
+    out_dir = tmp_path / "out_fullbody"
+    dlg.img_out_edit.setText(str(out_dir))
+    dlg._run_image_prep()
+
+    exported = list(out_dir.glob("*.png"))
+    assert len(exported) == 1
+    with Image.open(exported[0]) as out_im:
+        assert out_im.size == (600, 1000)  # Uncropped full frame!
+        assert out_im.getpixel((300, 900)) == (30, 200, 60)  # Legs/feet preserved!
+    dlg.close()
+
+
+def test_moderate_6px_blur_flagged_via_1024px_and_median_comparison(tmp_path: Path):
+    src = tmp_path / "jpegs"
+    src.mkdir()
+    for i, rgb in enumerate(((40, 60, 90), (50, 85, 65), (95, 50, 75)), start=1):
+        sharp = _make_sharp_image((1400, 1400), dark_rgb=rgb)
+        sharp.save(src / f"0{i}_sharp.jpg", format="JPEG", quality=92)
+
+    blurred = _make_sharp_image((1400, 1400), dark_rgb=(45, 70, 95)).filter(ImageFilter.GaussianBlur(6))
+    blurred.save(src / "04_blur6.jpg", format="JPEG", quality=92)
+
+    drafts = analyze_photo_drafts([src], trigger_word="ohwx_test", class_word="person")
+    by_name = {d.filename: d for d in drafts}
+    assert by_name["01_sharp.jpg"].is_blurry is False
+    assert by_name["02_sharp.jpg"].is_blurry is False
+    assert by_name["03_sharp.jpg"].is_blurry is False
+    assert by_name["04_blur6.jpg"].is_blurry is True
+    assert by_name["04_blur6.jpg"].set_median_blur > 100.0
+    assert by_name["04_blur6.jpg"].blur_score < 0.25 * by_name["04_blur6.jpg"].set_median_blur
 
 
 def test_voice_teleprompter_recording_ui_states_and_progress(tmp_path: Path):

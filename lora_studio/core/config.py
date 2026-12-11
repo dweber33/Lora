@@ -169,9 +169,15 @@ FIELD_EXPLANATIONS: Dict[str, FieldExplanation] = {
     ),
     "max_audio_seconds": FieldExplanation(
         label="Max Clip Length (Seconds)",
-        short_help="Clips longer than this are trimmed during training to keep VRAM predictable.",
+        short_help="Clips longer than this are skipped during training to prevent truncated audio / hallucination.",
         plain_english="Short 3–15 second speech segments train fastest and cleanest for both Whisper and TTS.",
         tip="15 seconds is ideal for TTS; up to 30 seconds works well for Whisper.",
+    ),
+    "whisper_language": FieldExplanation(
+        label="Whisper Language",
+        short_help="Spoken language for Whisper training and Try It transcription (leave Auto for multilingual).",
+        plain_english="Sets Whisper's language token during fine-tuning and inference so non-English datasets train properly.",
+        tip="Pick the primary language spoken in your recordings, or Auto-detect for mixed-language clips.",
     ),
     "batch_size": FieldExplanation(
         label="Batch Size",
@@ -254,6 +260,7 @@ class TrainingConfig:
     use_4bit_qlora: bool = False
     sample_rate: int = 16000
     max_audio_seconds: int = 15
+    whisper_language: str = "en"
     lora_rank: int = 8
     lora_alpha: int = 8
     learning_rate: float = 8e-5

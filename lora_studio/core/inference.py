@@ -28,6 +28,9 @@ class InferenceRequest:
     compare_base: bool = True
     seed: int = 42
     steps: int = 24
+    use_4bit: bool = False
+    whisper_language: str = "en"
+    greedy: bool = True
     output_dir: str = ""
     dry_run: bool = False
 
@@ -42,6 +45,71 @@ class InferenceRequest:
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
         valid = {f.name for f in cls.__dataclass_fields__.values()}
         return cls(**{k: v for k, v in raw.items() if k in valid})
+
+
+def build_image_lora_call_kwargs(model_family: ModelFamily, lora_strength: float) -> Dict[str, Any]:
+    """Return the exact diffusers pipeline kwarg for LoRA strength (Flux requires joint_attention_kwargs)."""
+    if model_family == ModelFamily.FLUX:
+        return {"joint_attention_kwargs": {"scale": float(lora_strength)}}
+    return {"cross_attention_kwargs": {"scale": float(lora_strength)}}
+
+
+def resolve_lora_run_metadata(lora_path: str | Path) -> Dict[str, Any] | None:
+    """Locate a LoRA Studio run's config.json alongside a LoRA file or checkpoint folder."""
+    if not lora_path:
+        return None
+    target = Path(lora_path)
+    if not target.exists():
+        return None
+
+    start_dir = target if target.is_dir() else target.parent
+    candidates = [start_dir]
+    # Walk up up to 2 ancestor folders (e.g. checkpoints/epoch_04/ -> run_YYYYMMDD_HHMMSS/)
+    cur = start_dir
+    for _ in range(2):
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+        candidates.append(cur)
+
+    for folder in candidates:
+        cfg_file = folder / "config.json"
+        if not cfg_file.is_file():
+            continue
+        try:
+            raw = json.loads(cfg_file.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        # Distinguish LoRA Studio's run config.json from Hugging Face model config.json
+        if (
+            isinstance(raw, dict)
+            and raw.get("modality") in {m.value for m in Modality}
+            and raw.get("model_family") in {f.value for f in ModelFamily}
+            and isinstance(raw.get("base_model"), str)
+            and raw.get("base_model").strip()
+        ):
+            return {
+                "config_path": str(cfg_file),
+                "project_name": str(raw.get("project_name", "")),
+                "modality": str(raw["modality"]),
+                "model_family": str(raw["model_family"]),
+                "base_model": str(raw["base_model"]).strip(),
+                "use_4bit_qlora": bool(raw.get("use_4bit_qlora", False)),
+                "system_prompt": str(raw.get("system_prompt", "")),
+                "trigger_word": str(raw.get("trigger_word", "")),
+                "speaker_name": str(raw.get("speaker_name", "")),
+                "whisper_language": str(raw.get("whisper_language", "en")),
+                "seed": int(raw.get("seed", 42)),
+            }
+    return None
+
+
+def _reseed_torch(seed: int) -> None:
+    import torch
+
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
 
 
 def _write_dry_run_wav(path: Path, freq_hz: float = 440.0, seconds: float = 1.0, sr: int = 16000) -> None:
@@ -133,21 +201,63 @@ def run_inference(req: InferenceRequest) -> int:
                 ModelFamily.FLUX: FluxPipeline,
             }
             pipe_cls = cls_map[model_family]
-            if Path(req.base_model).is_file() and hasattr(pipe_cls, "from_single_file"):
+
+            if model_family == ModelFamily.FLUX and req.use_4bit and device.type == "cuda":
+                from diffusers import BitsAndBytesConfig as DiffusersBnBConfig
+                from diffusers import FluxTransformer2DModel
+                from transformers import BitsAndBytesConfig as TransformersBnBConfig
+                from transformers import T5EncoderModel
+
+                __import__("bitsandbytes")
+                emit_event("stage", stage="Loading 4-bit NF4 Flux transformer & T5 encoder (12–16 GB VRAM mode)...")
+                flux_qcfg = DiffusersBnBConfig(
+                    load_in_4bit=True,
+                    bnb_4bit_quant_type="nf4",
+                    bnb_4bit_use_double_quant=True,
+                    bnb_4bit_compute_dtype=weight_dtype,
+                )
+                transformer = FluxTransformer2DModel.from_pretrained(
+                    req.base_model,
+                    subfolder="transformer",
+                    quantization_config=flux_qcfg,
+                    torch_dtype=weight_dtype,
+                )
+                t5_qcfg = TransformersBnBConfig(
+                    load_in_4bit=True,
+                    bnb_4bit_quant_type="nf4",
+                    bnb_4bit_compute_dtype=weight_dtype,
+                )
+                t5_enc = T5EncoderModel.from_pretrained(
+                    req.base_model,
+                    subfolder="text_encoder_2",
+                    quantization_config=t5_qcfg,
+                    torch_dtype=weight_dtype,
+                )
+                pipe = FluxPipeline.from_pretrained(
+                    req.base_model,
+                    transformer=transformer,
+                    text_encoder_2=t5_enc,
+                    torch_dtype=weight_dtype,
+                )
+            elif Path(req.base_model).is_file() and hasattr(pipe_cls, "from_single_file"):
                 pipe = pipe_cls.from_single_file(req.base_model, torch_dtype=weight_dtype)
             else:
                 pipe = pipe_cls.from_pretrained(req.base_model, torch_dtype=weight_dtype)
+
             if hasattr(pipe, "safety_checker"):
                 pipe.safety_checker = None
+            using_offload = False
             if model_family == ModelFamily.FLUX and hasattr(pipe, "enable_model_cpu_offload"):
                 pipe.enable_model_cpu_offload()
+                using_offload = True
             else:
                 pipe.to(device)
 
+            gen_dev = "cpu" if (using_offload or device.type != "cuda") else device
             base_img_str = ""
             if req.compare_base:
                 emit_event("stage", stage="Generating Base Model image (without LoRA)...")
-                gen = torch.Generator(device=device if device.type == "cuda" else "cpu").manual_seed(req.seed)
+                gen = torch.Generator(device=gen_dev).manual_seed(req.seed)
                 base_img = pipe(req.prompt, num_inference_steps=req.steps, generator=gen).images[0]
                 base_path = out_dir / "base_model.png"
                 base_img.save(base_path)
@@ -159,12 +269,13 @@ def run_inference(req: InferenceRequest) -> int:
                 pipe.load_lora_weights(str(lora_file.parent), weight_name=lora_file.name)
             else:
                 pipe.load_lora_weights(str(lora_file))
-            gen = torch.Generator(device=device if device.type == "cuda" else "cpu").manual_seed(req.seed)
+            gen = torch.Generator(device=gen_dev).manual_seed(req.seed)
+            lora_kwargs = build_image_lora_call_kwargs(model_family, req.lora_strength)
             lora_img = pipe(
                 req.prompt,
                 num_inference_steps=req.steps,
                 generator=gen,
-                cross_attention_kwargs={"scale": req.lora_strength},
+                **lora_kwargs,
             ).images[0]
             lora_out = out_dir / "with_lora.png"
             lora_img.save(lora_out)
@@ -177,9 +288,31 @@ def run_inference(req: InferenceRequest) -> int:
 
             emit_event("stage", stage="Loading base LLM & LoRA adapter...")
             tokenizer = AutoTokenizer.from_pretrained(req.base_model, use_fast=True)
-            base_model = AutoModelForCausalLM.from_pretrained(req.base_model, torch_dtype=weight_dtype).to(device)
+            if tokenizer.pad_token is None and tokenizer.eos_token is not None:
+                tokenizer.pad_token = tokenizer.eos_token
+
+            load_4bit = bool(req.use_4bit and device.type == "cuda")
+            if load_4bit:
+                from transformers import BitsAndBytesConfig
+
+                __import__("bitsandbytes")
+                emit_event("stage", stage="Loading base LLM in 4-bit NF4 QLoRA mode...")
+                qcfg = BitsAndBytesConfig(
+                    load_in_4bit=True,
+                    bnb_4bit_quant_type="nf4",
+                    bnb_4bit_use_double_quant=True,
+                    bnb_4bit_compute_dtype=weight_dtype,
+                )
+                base_model = AutoModelForCausalLM.from_pretrained(
+                    req.base_model,
+                    quantization_config=qcfg,
+                    device_map="auto",
+                )
+            else:
+                base_model = AutoModelForCausalLM.from_pretrained(req.base_model, torch_dtype=weight_dtype).to(device)
 
             def _gen_reply(model_obj) -> str:
+                _reseed_torch(req.seed)
                 msgs = []
                 if req.system_prompt.strip():
                     msgs.append({"role": "system", "content": req.system_prompt.strip()})
@@ -188,9 +321,19 @@ def run_inference(req: InferenceRequest) -> int:
                     text_in = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
                 else:
                     text_in = f"User: {req.prompt.strip()}\nAssistant: "
-                inputs = tokenizer(text_in, return_tensors="pt").to(device)
+                target_dev = next(model_obj.parameters()).device
+                inputs = tokenizer(text_in, return_tensors="pt").to(target_dev)
+                gen_kwargs: Dict[str, Any] = {
+                    "max_new_tokens": 256,
+                    "pad_token_id": tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id,
+                }
+                if req.greedy:
+                    gen_kwargs["do_sample"] = False
+                else:
+                    gen_kwargs["do_sample"] = True
+                    gen_kwargs["temperature"] = 0.7
                 with torch.no_grad():
-                    out_ids = model_obj.generate(**inputs, max_new_tokens=256, do_sample=True, temperature=0.7)
+                    out_ids = model_obj.generate(**inputs, **gen_kwargs)
                 return tokenizer.decode(out_ids[0][inputs["input_ids"].shape[1] :], skip_special_tokens=True).strip()
 
             base_text = ""
@@ -199,7 +342,9 @@ def run_inference(req: InferenceRequest) -> int:
                 base_text = _gen_reply(base_model)
 
             emit_event("stage", stage="Applying LoRA & generating reply...")
-            peft_model = PeftModel.from_pretrained(base_model, req.lora_path).to(device)
+            peft_model = PeftModel.from_pretrained(base_model, req.lora_path)
+            if not load_4bit:
+                peft_model = peft_model.to(device)
             lora_text = _gen_reply(peft_model)
             emit_event("infer_result", modality="text", lora_text=lora_text, base_text=base_text)
             return 0
@@ -214,20 +359,28 @@ def run_inference(req: InferenceRequest) -> int:
                 emit_event("error", message="Please select a .wav audio clip to transcribe.")
                 return 1
             emit_event("stage", stage="Loading Whisper & transcribing audio clip...")
-            processor = WhisperProcessor.from_pretrained(req.base_model, language="en", task="transcribe")
+            whisper_lang = (req.whisper_language or "").strip() or None
+            proc_kwargs: Dict[str, Any] = {"task": "transcribe"}
+            if whisper_lang:
+                proc_kwargs["language"] = whisper_lang
+            processor = WhisperProcessor.from_pretrained(req.base_model, **proc_kwargs)
             base_model = WhisperForConditionalGeneration.from_pretrained(req.base_model, torch_dtype=weight_dtype).to(device)
             wav = _load_audio_mono(Path(req.audio_input_path), 16000, 30)
             feats = processor.feature_extractor(wav, sampling_rate=16000, return_tensors="pt").input_features.to(device, dtype=weight_dtype)
 
+            gen_kwargs_w: Dict[str, Any] = {"task": "transcribe"}
+            if whisper_lang:
+                gen_kwargs_w["language"] = whisper_lang
+
             base_tx = ""
             if req.compare_base:
                 with torch.no_grad():
-                    ids = base_model.generate(feats)
+                    ids = base_model.generate(feats, **gen_kwargs_w)
                 base_tx = processor.batch_decode(ids, skip_special_tokens=True)[0].strip()
 
             peft_model = PeftModel.from_pretrained(base_model, req.lora_path).to(device)
             with torch.no_grad():
-                ids = peft_model.generate(feats)
+                ids = peft_model.generate(feats, **gen_kwargs_w)
             lora_tx = processor.batch_decode(ids, skip_special_tokens=True)[0].strip()
             emit_event("infer_result", modality="voice_asr", lora_text=lora_tx, base_text=base_tx)
             return 0

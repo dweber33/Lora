@@ -170,6 +170,14 @@ class MainWindow(QMainWindow):
         self.train_page.run_completed.connect(self.test_page.set_lora_path)
         self.guide_page.environment_updated.connect(self.train_page.invalidate_env_cache)
 
+        # Prevent Train and Try Your LoRA from launching two simultaneous GPU workers
+        self.test_page.set_gpu_busy_checker(
+            lambda: "Training is currently running on Step 4." if self.train_page.is_running() else ""
+        )
+        self.train_page.set_gpu_busy_checker(
+            lambda: "Try Your LoRA inference is currently running on Step 5." if self.test_page.is_running() else ""
+        )
+
         self._refresh_mode_pill()
         self.select_page(0)
 
