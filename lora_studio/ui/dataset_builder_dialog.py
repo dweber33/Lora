@@ -755,7 +755,7 @@ class DatasetBuilderDialog(QDialog):
 
         self._select_goal(self._selected_bp.id)
         self._apply_project_name_defaults()
-        if resume_session_path is not None and self.resume_session(Path(resume_session_path)):
+        if isinstance(resume_session_path, (str, Path)) and str(resume_session_path).strip() and self.resume_session(Path(resume_session_path)):
             self.go_to_stage(2)
         else:
             self.go_to_stage(0)

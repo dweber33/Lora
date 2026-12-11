@@ -139,7 +139,7 @@ class DatasetPage(QWidget):
         self.builder_btn.setToolTip(
             "Step-by-step novice wizard that walks you through building a great dataset for your exact goal."
         )
-        self.builder_btn.clicked.connect(self.open_dataset_builder)
+        self.builder_btn.clicked.connect(lambda _checked=False: self.open_dataset_builder())
         header_row.addWidget(self.builder_btn, 0, Qt.AlignmentFlag.AlignTop)
         root.addLayout(header_row)
 
@@ -542,6 +542,8 @@ class DatasetPage(QWidget):
 
     def open_dataset_builder(self, resume_session_path: Optional[Path] = None) -> None:
         """Open the Guided Dataset Builder add-on for the active modality (optionally resuming a session)."""
+        if isinstance(resume_session_path, bool):
+            resume_session_path = None
         dlg = DatasetBuilderDialog(
             self.config.get_modality(),
             current_model=self.config.get_model_family(),

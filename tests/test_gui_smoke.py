@@ -286,3 +286,28 @@ def test_try_it_flux_kwargs_run_config_autodetect_4bit_and_gpu_lock(tmp_path: Pa
     assert any("GPU Busy" in w and "Try Your LoRA" in w for w in warnings_shown)
 
     win.close()
+
+
+def test_clicking_guided_dataset_builder_button_opens_dialog(monkeypatch):
+    """Regression test: QPushButton.clicked(bool) must not pass False as resume_session_path."""
+    from lora_studio.ui.dataset_builder_dialog import DatasetBuilderDialog
+
+    app = _get_app()
+    win = MainWindow()
+    win.show()
+    app.processEvents()
+
+    opened_modalities: list[Modality] = []
+
+    def _fake_exec(self_dlg: DatasetBuilderDialog) -> int:
+        opened_modalities.append(self_dlg.modality)
+        return int(DatasetBuilderDialog.DialogCode.Rejected)
+
+    monkeypatch.setattr(DatasetBuilderDialog, "exec", _fake_exec)
+
+    win.select_page(2)
+    win.dataset_page.builder_btn.click()
+    app.processEvents()
+
+    assert opened_modalities == [Modality.IMAGE]
+    win.close()
