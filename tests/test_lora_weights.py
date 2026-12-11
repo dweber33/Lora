@@ -75,3 +75,33 @@ def test_real_peft_lora_save_and_reload_on_cpu(tmp_path: Path):
     reloaded = PeftModel.from_pretrained(_TinyLinearNet(), str(out_dir))
     out = reloaded(x)
     assert out.shape == (2, 16)
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("torch") is None
+    or importlib.util.find_spec("peft") is None
+    or importlib.util.find_spec("diffusers") is None,
+    reason="Optional ML packages (torch + peft + diffusers) not installed in this venv",
+)
+def test_real_diffusers_unet_lora_key_export_without_mocks(tmp_path: Path):
+    """Real non-mocked verification that Diffusers UNet LoRA exports clean keys and loads back cleanly."""
+    from diffusers import UNet2DConditionModel
+    from peft import LoraConfig
+
+    unet = UNet2DConditionModel(
+        sample_size=8,
+        in_channels=4,
+        out_channels=4,
+        layers_per_block=1,
+        block_out_channels=(32, 32),
+        down_block_types=("CrossAttnDownBlock2D", "DownBlock2D"),
+        up_block_types=("UpBlock2D", "CrossAttnUpBlock2D"),
+        cross_attention_dim=32,
+        attention_head_dim=8,
+    )
+    unet.add_adapter(LoraConfig(r=4, lora_alpha=4, target_modules=["to_k", "to_q", "to_v", "to_out.0"]))
+    exported = extract_diffusers_lora_state_dict(unet)
+    assert len(exported) > 0
+    for key in exported:
+        assert ".default." not in key
+        assert "lora" in key

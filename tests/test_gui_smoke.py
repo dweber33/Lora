@@ -115,13 +115,52 @@ def test_stop_fallback_timer_never_kills_a_newer_process():
     app.processEvents()
 
 
+def test_process_error_resets_train_page_buttons():
+    """Regression test: QProcess.errorOccurred must unlock UI buttons cleanly."""
+    app = _get_app()
+    win = MainWindow()
+    fake = QProcess()
+    win.train_page._process = fake
+    win.train_page.start_btn.setEnabled(False)
+    win.train_page.stop_btn.setEnabled(True)
+
+    win.train_page._on_process_error(fake, QProcess.ProcessError.FailedToStart)
+    assert win.train_page._process is None
+    assert win.train_page.stop_btn.isEnabled() is False
+    assert "Launch Error" in win.train_page.stage_card.value_label.text()
+    win.close()
+    app.processEvents()
+
+
+def test_try_your_lora_tab_dry_run_comparison():
+    """End-to-end GUI test for the new Step 5 'Try Your LoRA' playground."""
+    app = _get_app()
+    win = MainWindow()
+    win.show()
+    win.select_page(4)
+    win.test_page.dry_run_check.setChecked(True)
+    win.test_page.prompt_edit.setText("ohwx_test sunny portrait")
+    win.test_page.run_btn.click()
+
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        app.processEvents()
+        if win.test_page.run_btn.isEnabled() and "Done" in win.test_page.status_lbl.text():
+            break
+        time.sleep(0.05)
+
+    assert win.test_page.run_btn.isEnabled()
+    assert "Done" in win.test_page.status_lbl.text()
+    win.close()
+
+
 def test_main_window_multimodal_navigation_and_sync(tmp_path: Path):
     app = _get_app()
     win = MainWindow()
     win.show()
     app.processEvents()
 
-    for idx in range(5):
+    for idx in range(6):
         win.select_page(idx)
         assert win.stack.currentIndex() == idx
 

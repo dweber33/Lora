@@ -9,7 +9,9 @@ from pathlib import Path
 from PIL import Image
 
 from lora_studio.core.config import TrainingConfig
+from lora_studio.core.inference import InferenceRequest
 from lora_studio.core.presets import (
+    Modality,
     ModelFamily,
     QualityPreset,
     estimate_effective_vram_gb,
@@ -17,7 +19,12 @@ from lora_studio.core.presets import (
     get_preset_params,
 )
 from lora_studio.core.text_dataset import create_starter_text_dataset
-from lora_studio.core.trainer import _check_ml_imports, parse_event_line
+from lora_studio.core.trainer import (
+    _check_ml_imports,
+    parse_event_line,
+    prepare_whisper_labels,
+    resolve_cuda_precision_name,
+)
 from lora_studio.core.voice_dataset import write_transcript
 
 
@@ -154,3 +161,48 @@ def test_flux_vram_estimate_quantized_vs_unquantized_on_16gb_gpu():
     ok, missing = _check_ml_imports(cfg)
     if not ok:
         assert "bitsandbytes" in missing or "torch" in missing
+
+
+def test_whisper_label_stripping_and_30s_limit(tmp_path: Path):
+    # Strips duplicate leading <|startoftranscript|> BOS token
+    assert prepare_whisper_labels([50258, 50259, 50359, 100, 200], 50258) == [50259, 50359, 100, 200]
+    assert prepare_whisper_labels([50259, 100], 50258) == [50259, 100]
+
+    # Whisper rejects >30s clip ceiling
+    cfg = TrainingConfig.from_preset(ModelFamily.WHISPER_SMALL, QualityPreset.BEGINNER, dataset_dir=str(tmp_path))
+    cfg.max_audio_seconds = 45
+    err_fields = {i.field for i in cfg.validate(item_count=5) if i.level == "error"}
+    assert "max_audio_seconds" in err_fields
+
+
+def test_older_gpu_bf16_falls_back_to_fp16_instead_of_fp32():
+    assert resolve_cuda_precision_name("bf16", cuda_available=True, bf16_supported=True) == "bf16"
+    assert resolve_cuda_precision_name("bf16", cuda_available=True, bf16_supported=False) == "fp16"
+    assert resolve_cuda_precision_name("bf16", cuda_available=False, bf16_supported=False) == "fp32"
+
+
+def test_worker_inference_dry_run_mode(tmp_path: Path):
+    req = InferenceRequest(
+        modality=Modality.IMAGE.value,
+        model_family=ModelFamily.SDXL.value,
+        base_model="stabilityai/stable-diffusion-xl-base-1.0",
+        lora_path="",
+        prompt="ohwx_subject portrait",
+        lora_strength=0.85,
+        compare_base=True,
+        output_dir=str(tmp_path / "infer_out"),
+        dry_run=True,
+    )
+    req_path = req.save_json(tmp_path / "req.json")
+    proc = subprocess.run(
+        [sys.executable, "-u", "-m", "lora_studio.worker", "--infer", str(req_path)],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    events = [parse_event_line(ln) for ln in proc.stdout.splitlines()]
+    res = next(e for e in events if e and e["event"] == "infer_result")
+    assert Path(res["lora_image"]).exists()
+    assert Path(res["base_image"]).exists()

@@ -1,5 +1,6 @@
 """Tests for dataset scanning, EXIF portrait orientation, captions, and trigger word helpers."""
 
+import time
 from pathlib import Path
 
 from PIL import Image
@@ -47,6 +48,19 @@ def test_scan_respects_exif_portrait_rotation(tmp_path: Path):
     assert summary.image_count == 1
     assert summary.items[0].width == 200
     assert summary.items[0].height == 400
+
+
+def test_scan_30_large_photos_does_not_decode_pixels(tmp_path: Path):
+    """Regression test: header-only EXIF scan of 30 large JPEGs must stay well under 0.5s."""
+    base = Image.new("RGB", (2000, 1500), color=(90, 120, 160))
+    for i in range(30):
+        base.save(tmp_path / f"photo_{i:02d}.jpg", quality=85)
+
+    t0 = time.perf_counter()
+    summary = scan_dataset(tmp_path, target_resolution=1024)
+    elapsed = time.perf_counter() - t0
+    assert summary.image_count == 30
+    assert elapsed < 0.5, f"scan_dataset took {elapsed:.2f}s (expected <0.5s header-only read)"
 
 
 def test_prepend_trigger_word_is_idempotent(tmp_path: Path):

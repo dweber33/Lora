@@ -7,7 +7,8 @@ on:
     branches: [main]
 
 jobs:
-  test-windows:
+  test-windows-wheel:
+    name: Build Wheel & Test GUI/Core (Windows)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -19,12 +20,36 @@ jobs:
           python-version: "3.12"
           cache: pip
 
-      - name: Install package and dev dependencies (verifies wheel build!)
+      - name: Build wheel and install from wheel (not editable)
         run: |
-          python -m pip install --upgrade pip
-          pip install -e .[dev]
+          python -m pip install --upgrade pip build pytest
+          python -m build --wheel --outdir dist
+          pip install dist/*.whl
 
-      - name: Run pytest suite
+      - name: Run pytest against installed wheel
         env:
           QT_QPA_PLATFORM: offscreen
         run: pytest -v
+
+  test-real-ml-cpu:
+    name: Real PyTorch/PEFT/Diffusers LoRA Roundtrip (CPU)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install package + CPU PyTorch & PEFT/Diffusers
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install "diffusers>=0.32.0,<0.36.0" "peft>=0.13.0,<0.18.0" "safetensors>=0.4.5,<1.0.0" pytest
+          pip install --no-deps .
+
+      - name: Run real PEFT/Diffusers LoRA save & reload test
+        run: pytest -v tests/test_lora_weights.py

@@ -103,18 +103,34 @@ def test_text_scaffold_and_voice_workspace_generation(tmp_path: Path):
     cards = build_text_scaffold("text_style", persona_or_tone="warm coach", topic_domain="espresso")
     assert len(cards) >= 6
     assert "espresso" in cards[0].system.lower()
+    # Fresh scaffold cards must have EMPTY response so placeholder text is never trained on!
+    assert all(c.response == "" for c in cards)
+    assert all(not c.is_valid for c in cards)
 
-    lines = generate_voice_recording_script(num_lines=12, custom_terms=["RTX 5070 Ti", "PyTorch"])
-    assert len(lines) == 12
+    lines = generate_voice_recording_script(num_lines=80, custom_terms=["RTX 5070 Ti", "PyTorch"])
+    assert len(lines) == 80
     assert any("RTX 5070 Ti" in ln for ln in lines)
     assert any("PyTorch" in ln for ln in lines)
 
     voice_dir = tmp_path / "voice_ws"
-    script_file, count = create_voice_workspace(voice_dir, lines, speaker_name="daniel")
+    script_file, count = create_voice_workspace(voice_dir, lines[:12], speaker_name="daniel")
     assert count == 12
     assert script_file.exists()
     assert (voice_dir / "metadata.csv").exists()
     assert (voice_dir / "daniel_001.txt").exists()
+
+
+def test_placeholder_responses_are_rejected_by_scanner(tmp_path: Path):
+    ds = tmp_path / "bad.jsonl"
+    ds.write_text(
+        '{"prompt": "Q1", "response": "[Write your ideal friendly answer about coffee here]"}\n'
+        '{"prompt": "Q2", "response": "Grind fresh beans just before brewing."}\n',
+        encoding="utf-8",
+    )
+    summary = scan_text_dataset(ds)
+    assert summary.example_count == 2
+    assert summary.items[0].is_valid is False
+    assert summary.items[1].is_valid is True
 
 
 def test_dataset_builder_dialog_gui_all_three_modalities(tmp_path: Path):
@@ -141,7 +157,7 @@ def test_dataset_builder_dialog_gui_all_three_modalities(tmp_path: Path):
     assert dlg_img.result_data.trigger_word == "ohwx_baxter"
     dlg_img.close()
 
-    # 2. Text flashcard flow
+    # 2. Text flashcard flow — filling 1 of 8 cards must save ONLY that 1 answered card!
     dlg_txt = DatasetBuilderDialog(Modality.TEXT)
     dlg_txt.go_to_stage(2)
     dlg_txt.txt_topic_edit.setText("woodworking")
@@ -149,7 +165,9 @@ def test_dataset_builder_dialog_gui_all_three_modalities(tmp_path: Path):
     dlg_txt._generate_text_cards()
     dlg_txt.fc_response_edit.setPlainText("Start with sharp chisels and measure twice.")
     dlg_txt._save_built_text_dataset()
-    assert scan_text_dataset(tmp_path / "wood.jsonl").example_count >= 1
+    loaded_txt = scan_text_dataset(tmp_path / "wood.jsonl")
+    assert loaded_txt.example_count == 1
+    assert loaded_txt.items[0].response == "Start with sharp chisels and measure twice."
     dlg_txt.close()
 
     # 3. Voice teleprompter flow
