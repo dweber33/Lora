@@ -1,4 +1,4 @@
-"""Learn & Setup page: Hardware/ML readiness checker, 1-click engine installer, and LoRA Field Guide."""
+"""Learn & Setup page: Multi-modal hardware/ML checker, 1-click installer, and LoRA Field Guide."""
 
 from __future__ import annotations
 
@@ -25,39 +25,40 @@ from lora_studio.ui.theme import PALETTE
 
 GLOSSARY_CARDS = [
     (
-        "What is a LoRA?",
-        "A LoRA (Low-Rank Adaptation) is a lightweight add-on file (typically 15–150 MB) that teaches a "
-        "large image model a new face, object, character, or art style — without retraining the entire multi-gigabyte model.",
+        "Image vs Text (LLM) vs Voice LoRAs — What's Different?",
+        "All three use the same core LoRA math (freezing a huge pretrained model and training tiny adapter layers), "
+        "but each uses its own dataset format and training objective:\n"
+        "• Images (SD 1.5, SDXL, Flux): 10–30 photos + .txt captions → .safetensors for ComfyUI / A1111 / Forge.\n"
+        "• Text / LLMs (Qwen 2.5, Llama 3.2): JSONL/CSV Prompt → Response examples → PEFT adapter for Transformers / vLLM / Ollama.\n"
+        "• Voice / Audio (Whisper, SpeechT5, Orpheus): 3–15s clean .wav clips + exact transcripts → PEFT audio adapter.",
     ),
     (
-        "How many photos do I need?",
-        "Start with 10 to 30 sharp, varied photos. Show your subject from different angles, lighting, and backgrounds. "
-        "Avoid blurry screenshots, watermarks, or repeating the exact same pose over and over.",
+        "Tips for Image LoRAs (Trigger Words & Captions)",
+        "Use 10–30 sharp, varied photos showing different angles, lighting, and backgrounds. Pick a unique Trigger Word "
+        "(like 'ohwx_dog') and describe the background/lighting in each .txt caption so the AI learns your subject without "
+        "gluing the background into your trigger word.",
     ),
     (
-        "What is a Trigger Word & why write Captions?",
-        "A Trigger Word (like 'ohwx_cat' or 'sks_style') is the secret keyword you type in prompts to activate your LoRA. "
-        "Captions (.txt files matching each photo) describe everything else in the image — lighting, clothes, background — "
-        "so the AI learns ONLY your subject instead of gluing the background into your trigger word.",
+        "Tips for Text / LLM LoRAs (JSONL & 4-Bit QLoRA)",
+        "Quality and consistency beat huge noisy files. Start with 50–500 clean Prompt → Ideal Response examples using "
+        "Step 2's built-in editor. On 12–16 GB GPUs, 3B models train smoothly in bf16 while 7B models shine with 4-bit QLoRA.",
     ),
     (
-        "Understanding Loss, Overfitting & Underfitting",
-        "During training, the Loss curve should gradually trend downward. If your finished LoRA barely looks like your subject, "
-        "it's underfit (try more epochs or Balanced preset). If generated images copy your training photos or look overly contrasty, "
-        "it's overfit — try an earlier saved checkpoint or lower the Learning Rate.",
+        "Tips for Voice / Audio LoRAs (Clean Clips & Transcripts)",
+        "Audio cleanliness is everything: record in a quiet room without echo or background music, slice recordings into "
+        "short 3–12 second sentences (.wav), and make sure every .txt transcript (or metadata.csv row) matches every spoken word.",
     ),
     (
-        "How do I use my finished .safetensors LoRA?",
-        "Copy the .safetensors file from your Output Folder into:\n"
-        "• ComfyUI → ComfyUI/models/loras/ (add a 'Load LoRA' node)\n"
-        "• Automatic1111 / Forge → models/Lora/ (type <lora:your_name:0.8> + your trigger word)\n"
-        "Start with LoRA strength 0.7–0.9 and adjust to taste!",
+        "Reading Loss & Avoiding Overfitting",
+        "Watch the live Loss curve trend downward steadily. If results barely reflect your dataset, try the Balanced preset "
+        "or a few more epochs. If outputs look over-cooked, repetitive, or copy training examples verbatim, test an earlier "
+        "saved checkpoint from your Output Folder or lower the Learning Rate.",
     ),
 ]
 
 
 class GuidePage(QWidget):
-    """Hardware & ML Dependency checker, 1-click installer, and Plain-English LoRA Guide."""
+    """Hardware & ML Dependency checker, 1-click installer, and Plain-English Multi-Modal LoRA Guide."""
 
     environment_updated = Signal()
 
@@ -85,14 +86,13 @@ class GuidePage(QWidget):
         layout.addWidget(title)
 
         subtitle = QLabel(
-            "Check your GPU and training packages, install the CUDA PyTorch engine in one click, "
-            "or read the plain-English LoRA quick guide."
+            "Check your GPU and multi-modal training packages (Image, Text, Voice), install the CUDA PyTorch engine "
+            "in one click, or read the plain-English LoRA guide."
         )
         subtitle.setObjectName("PageSubtitle")
         subtitle.setWordWrap(True)
         layout.addWidget(subtitle)
 
-        # System & ML engine card
         env_card = QFrame()
         env_card.setObjectName("Card")
         env_layout = QVBoxLayout(env_card)
@@ -129,15 +129,12 @@ class GuidePage(QWidget):
         self.install_log.setReadOnly(True)
         self.install_log.setMaximumHeight(150)
         self.install_log.setVisible(False)
-        self.install_log.setStyleSheet(
-            "font-family: Consolas, 'Cascadia Mono', monospace; font-size: 11px;"
-        )
+        self.install_log.setStyleSheet("font-family: Consolas, 'Cascadia Mono', monospace; font-size: 11px;")
         env_layout.addWidget(self.install_log)
 
         layout.addWidget(env_card)
 
-        # Beginner's Plain-English Guide
-        guide_heading = QLabel("Plain-English LoRA Field Guide")
+        guide_heading = QLabel("Plain-English Multi-Modal LoRA Field Guide")
         guide_heading.setObjectName("SectionTitle")
         layout.addWidget(guide_heading)
 
@@ -169,7 +166,7 @@ class GuidePage(QWidget):
             else "<b>No NVIDIA GPU detected</b>"
         )
         engine_badge = (
-            "<span style='color:#10B981; font-weight:700;'>● Training Engine Ready</span>"
+            "<span style='color:#10B981; font-weight:700;'>● Training Engine Ready (Image, Text & Voice)</span>"
             if env.ml_packages_installed
             else "<span style='color:#F59E0B; font-weight:700;'>▲ Training Engine Not Installed Yet (click Install above)</span>"
         )
@@ -180,18 +177,24 @@ class GuidePage(QWidget):
             f"Status: {engine_badge}"
         )
 
-        # Rebuild package status grid
         while self.pkg_grid.count():
             child = self.pkg_grid.takeAt(0)
             if child.widget():
                 child.widget().deleteLater()
 
-        items = list(env.packages.items())
-        for idx, (pkg, ver) in enumerate(items):
+        optional_pkgs = {"bitsandbytes", "soundfile"}
+        for idx, (pkg, ver) in enumerate(env.packages.items()):
             row = idx // 3
             col = idx % 3
-            color = PALETTE["success"] if ver else PALETTE["warning"]
-            status_txt = f"v{ver}" if ver else "Not installed"
+            if ver:
+                color = PALETTE["success"]
+                status_txt = f"v{ver}"
+            elif pkg in optional_pkgs:
+                color = PALETTE["text_muted"]
+                status_txt = "Optional"
+            else:
+                color = PALETTE["warning"]
+                status_txt = "Not installed"
             lbl = QLabel(f"<span style='color:{color};'>●</span> <b>{pkg}</b>: {status_txt}")
             lbl.setStyleSheet("font-size: 12px; background: transparent;")
             self.pkg_grid.addWidget(lbl, row, col)
@@ -215,15 +218,7 @@ class GuidePage(QWidget):
 
         self._install_proc.start(
             sys.executable,
-            [
-                "-m",
-                "pip",
-                "install",
-                "torch",
-                "torchvision",
-                "--index-url",
-                "https://download.pytorch.org/whl/cu130",
-            ],
+            ["-m", "pip", "install", "torch", "torchvision", "--index-url", "https://download.pytorch.org/whl/cu130"],
         )
 
     def _on_install_output(self) -> None:
@@ -251,7 +246,7 @@ class GuidePage(QWidget):
 
         self.install_btn.setEnabled(True)
         if exit_code == 0:
-            self.install_log.appendPlainText("\n[Setup] All training packages installed successfully!")
+            self.install_log.appendPlainText("\n[Setup] All multi-modal training packages installed successfully!")
         else:
             self.install_log.appendPlainText(f"\n[Setup] Installer exited with code {exit_code}.")
         self.refresh_status()
@@ -261,6 +256,6 @@ class GuidePage(QWidget):
         self._install_stage = 2
         req_ml = Path(__file__).resolve().parents[2] / "requirements-ml.txt"
         self.install_log.appendPlainText(
-            "\n[Setup] Step 2/2: Installing Diffusers, PEFT, Transformers, Accelerate, and Safetensors..."
+            "\n[Setup] Step 2/2: Installing Diffusers, PEFT, Transformers, Accelerate, Safetensors, and SoundFile..."
         )
         self._install_proc.start(sys.executable, ["-m", "pip", "install", "-r", str(req_ml)])

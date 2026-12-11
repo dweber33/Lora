@@ -1,4 +1,4 @@
-"""Step 1: Choose Base Image Model & Guided Preset with plain-English explanations."""
+"""Step 1: Choose Modality (Image / Text / Voice), Base Model, and Guided Preset."""
 
 from __future__ import annotations
 
@@ -17,12 +17,16 @@ from PySide6.QtWidgets import (
 
 from lora_studio.core.config import TrainingConfig
 from lora_studio.core.presets import (
-    MODEL_SPECS,
+    MODALITY_SPECS,
     PRESET_SPECS,
+    Modality,
     ModelFamily,
     QualityPreset,
+    default_model_for_modality,
     evaluate_vram_fit,
+    get_modality_spec,
     get_model_spec,
+    get_models_for_modality,
     get_preset_params,
 )
 from lora_studio.core.system_info import GpuInfo
@@ -30,7 +34,7 @@ from lora_studio.ui.widgets import SelectableCard
 
 
 class SetupPage(QWidget):
-    """Step 1: Model family and guided quality preset selector."""
+    """Step 1: Multi-modal selector (Image / Text / Voice), model picker, and guided presets."""
 
     preset_applied = Signal()
     next_requested = Signal()
@@ -39,8 +43,10 @@ class SetupPage(QWidget):
         super().__init__(parent)
         self.config = config
         self.gpu_info = gpu_info
+        self._modality_cards: Dict[Modality, SelectableCard] = {}
         self._model_cards: Dict[ModelFamily, SelectableCard] = {}
         self._preset_cards: Dict[QualityPreset, SelectableCard] = {}
+        self._rendered_modality: Modality | None = None
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -53,46 +59,55 @@ class SetupPage(QWidget):
         container = QWidget()
         scroll.setWidget(container)
         layout = QVBoxLayout(container)
-        layout.setContentsMargins(28, 24, 28, 28)
-        layout.setSpacing(18)
+        layout.setContentsMargins(28, 22, 28, 28)
+        layout.setSpacing(16)
 
         # Header
-        title = QLabel("Step 1 — Choose Your Model & Guided Preset")
+        title = QLabel("Step 1 — Choose What to Train & Guided Preset")
         title.setObjectName("PageTitle")
         layout.addWidget(title)
 
         subtitle = QLabel(
-            "Pick which image generator you want to train a LoRA for, then choose a preset. "
-            "LoRA Studio fills in safe, proven settings automatically — no guesswork required."
+            "Pick whether you're training an Image, Text (LLM), or Voice/Audio LoRA, select a base model, "
+            "and choose a preset. LoRA Studio adapts every step and setting automatically."
         )
         subtitle.setObjectName("PageSubtitle")
         subtitle.setWordWrap(True)
         layout.addWidget(subtitle)
 
-        # Model family section
-        model_heading = QLabel("1. Which Image Model Are You Training For?")
-        model_heading.setObjectName("SectionTitle")
-        layout.addWidget(model_heading)
+        # 1. Modality selector
+        mod_heading = QLabel("1. What Kind of LoRA Are You Training?")
+        mod_heading.setObjectName("SectionTitle")
+        layout.addWidget(mod_heading)
 
-        model_row = QHBoxLayout()
-        model_row.setSpacing(12)
-        for family, spec in MODEL_SPECS.items():
+        mod_row = QHBoxLayout()
+        mod_row.setSpacing(12)
+        for mod_id, mspec in MODALITY_SPECS.items():
             card = SelectableCard(
-                key=family.value,
-                title=spec.name,
-                badge=f"{spec.resolution}px • {spec.min_vram_gb:.0f}+ GB VRAM",
-                subtitle=spec.summary,
-                body=f"Best for: {spec.best_for}\n\n{spec.beginner_note}",
-                footer=f"Default model: {spec.default_repo_id}",
-                accent_hex="#3B82F6",
+                key=mod_id.value,
+                title=mspec.name,
+                badge=mspec.short_name,
+                subtitle=mspec.tagline,
+                body=f"Dataset: {mspec.dataset_hint}",
+                footer=f"Output: {mspec.output_hint}",
+                accent_hex=mspec.accent_hex,
             )
-            card.clicked.connect(self._on_model_clicked)
-            self._model_cards[family] = card
-            model_row.addWidget(card, 1)
-        layout.addLayout(model_row)
+            card.clicked.connect(self._on_modality_clicked)
+            self._modality_cards[mod_id] = card
+            mod_row.addWidget(card, 1)
+        layout.addLayout(mod_row)
 
-        # Preset section
-        preset_heading = QLabel("2. Choose Your Guided Preset")
+        # 2. Model family section (dynamically populated per modality)
+        self.model_heading = QLabel("2. Choose Your Base Model")
+        self.model_heading.setObjectName("SectionTitle")
+        layout.addWidget(self.model_heading)
+
+        self.model_row = QHBoxLayout()
+        self.model_row.setSpacing(12)
+        layout.addLayout(self.model_row)
+
+        # 3. Preset section
+        preset_heading = QLabel("3. Choose Your Guided Preset")
         preset_heading.setObjectName("SectionTitle")
         layout.addWidget(preset_heading)
 
@@ -140,32 +155,72 @@ class SetupPage(QWidget):
         # Footer action row
         footer_row = QHBoxLayout()
         footer_row.addStretch()
-        next_btn = QPushButton("Next: Add Your Training Images →")
-        next_btn.setObjectName("PrimaryButton")
-        next_btn.clicked.connect(self.next_requested.emit)
-        footer_row.addWidget(next_btn)
+        self.next_btn = QPushButton("Next: Prepare Your Dataset →")
+        self.next_btn.setObjectName("PrimaryButton")
+        self.next_btn.clicked.connect(self.next_requested.emit)
+        footer_row.addWidget(self.next_btn)
         layout.addLayout(footer_row)
         layout.addStretch()
 
         self.refresh_from_config()
 
+    def _rebuild_model_cards(self, modality: Modality) -> None:
+        while self.model_row.count():
+            child = self.model_row.takeAt(0)
+            if child.widget():
+                child.widget().deleteLater()
+        self._model_cards.clear()
+
+        mod_spec = get_modality_spec(modality)
+        self.model_heading.setText(f"2. Choose Your {mod_spec.short_name} Base Model")
+        for spec in get_models_for_modality(modality):
+            card = SelectableCard(
+                key=spec.id.value,
+                title=spec.name,
+                badge=spec.badge_meta,
+                subtitle=spec.summary,
+                body=f"Best for: {spec.best_for}\n\n{spec.beginner_note}",
+                footer=f"Default model: {spec.default_repo_id}",
+                accent_hex=mod_spec.accent_hex,
+            )
+            card.clicked.connect(self._on_model_clicked)
+            self._model_cards[spec.id] = card
+            self.model_row.addWidget(card, 1)
+        self._rendered_modality = modality
+
+    def _on_modality_clicked(self, key: str) -> None:
+        new_mod = Modality(key)
+        if new_mod == self.config.get_modality():
+            return
+        gpu_gb = self.gpu_info.vram_total_gb if self.gpu_info.available else 0.0
+        default_model = default_model_for_modality(new_mod, gpu_gb)
+        self.config.dataset_dir = ""  # Clear previous modality's dataset path cleanly
+        self.config.apply_preset(default_model, self.config.get_preset(), update_base_model=True)
+        self.refresh_from_config()
+        self.preset_applied.emit()
+
     def _on_model_clicked(self, key: str) -> None:
         model = ModelFamily(key)
-        preset = self.config.get_preset()
-        self.config.apply_preset(model, preset, update_base_model=True)
+        self.config.apply_preset(model, self.config.get_preset(), update_base_model=True)
         self.refresh_from_config()
         self.preset_applied.emit()
 
     def _on_preset_clicked(self, key: str) -> None:
-        model = self.config.get_model_family()
         preset = QualityPreset(key)
-        self.config.apply_preset(model, preset, update_base_model=False)
+        self.config.apply_preset(self.config.get_model_family(), preset, update_base_model=False)
         self.refresh_from_config()
         self.preset_applied.emit()
 
     def refresh_from_config(self) -> None:
+        current_mod = self.config.get_modality()
         current_model = self.config.get_model_family()
         current_preset = self.config.get_preset()
+
+        if self._rendered_modality != current_mod:
+            self._rebuild_model_cards(current_mod)
+
+        for mid, card in self._modality_cards.items():
+            card.set_selected(mid == current_mod)
 
         for fam, card in self._model_cards.items():
             card.set_selected(fam == current_model)
@@ -173,8 +228,14 @@ class SetupPage(QWidget):
         for pid, card in self._preset_cards.items():
             hp = get_preset_params(current_model, pid)
             card.set_selected(pid == current_preset)
+            if current_mod == Modality.IMAGE:
+                extra = f"{hp.resolution}px"
+            elif current_mod == Modality.TEXT:
+                extra = f"{hp.max_seq_length} tok" + (" • QLoRA" if hp.use_4bit_qlora else "")
+            else:
+                extra = f"{hp.sample_rate // 1000} kHz"
             card.set_footer(
-                f"Rank {hp.lora_rank} • LR {hp.learning_rate:.0e} • {hp.epochs} epochs • "
+                f"Rank {hp.lora_rank} • LR {hp.learning_rate:.0e} • {hp.epochs} ep • {extra} • "
                 f"~{hp.estimated_vram_gb:.1f} GB VRAM • {hp.estimated_time_hint}"
             )
 
@@ -196,10 +257,21 @@ class SetupPage(QWidget):
         gpu_prefix = f"Detected GPU: {self.gpu_info.name} — " if self.gpu_info.available else ""
         self.vram_headline.setText(f"{gpu_prefix}{headline}")
         self.vram_advice.setText(advice)
+
+        if current_mod == Modality.IMAGE:
+            detail_part = f"Resolution {self.config.resolution}px"
+            self.next_btn.setText("Next: Add Your Training Images →")
+        elif current_mod == Modality.TEXT:
+            qlora_lbl = "4-Bit QLoRA ON" if self.config.use_4bit_qlora else "Standard LoRA"
+            detail_part = f"Max Length {self.config.max_seq_length} tokens, {qlora_lbl}"
+            self.next_btn.setText("Next: Prepare Your Text Dataset →")
+        else:
+            detail_part = f"Sample Rate {self.config.sample_rate} Hz, Max Clip {self.config.max_audio_seconds}s"
+            self.next_btn.setText("Next: Prepare Your Voice Clips →")
+
         self.preset_breakdown.setText(
             f"Active recipe ({mspec.short_name} • {PRESET_SPECS[current_preset].name}): "
-            f"Resolution {self.config.resolution}px, LoRA Rank {self.config.lora_rank} (Alpha {self.config.lora_alpha}), "
+            f"{detail_part}, LoRA Rank {self.config.lora_rank} (Alpha {self.config.lora_alpha}), "
             f"Learning Rate {self.config.learning_rate:.1e}, {self.config.epochs} Epochs, "
-            f"Precision {self.config.mixed_precision.upper()}, "
-            f"Memory Saver {'ON' if self.config.gradient_checkpointing else 'OFF'}."
+            f"Precision {self.config.mixed_precision.upper()}."
         )

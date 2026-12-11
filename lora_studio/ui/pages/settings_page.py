@@ -1,4 +1,4 @@
-"""Step 3: Project basics, Save/Load config, and collapsible Advanced Settings with plain-English help."""
+"""Step 3: Context-aware Project & Advanced Settings with plain-English explanations."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from lora_studio.core.config import FIELD_EXPLANATIONS, TrainingConfig
-from lora_studio.core.presets import get_model_spec, get_preset_spec
+from lora_studio.core.presets import Modality, get_modality_spec, get_model_spec, get_preset_spec
 
 
 def _explained_block(field_key: str, widget: QWidget) -> QWidget:
@@ -65,7 +65,7 @@ def _explained_block(field_key: str, widget: QWidget) -> QWidget:
 
 
 class SettingsPage(QWidget):
-    """Step 3: Friendly project settings with optional collapsible advanced controls."""
+    """Step 3: Friendly project settings that adapt cleanly to Image, Text, and Voice."""
 
     config_changed = Signal()
     config_loaded = Signal()
@@ -98,7 +98,8 @@ class SettingsPage(QWidget):
         header_col.addWidget(title)
 
         subtitle = QLabel(
-            "Name your LoRA and confirm where it will be saved. Hover any '?' icon for a plain-English explanation."
+            "Name your LoRA and confirm where it will be saved. Settings automatically match your chosen modality; "
+            "hover any '?' icon for a plain-English explanation."
         )
         subtitle.setObjectName("PageSubtitle")
         subtitle.setWordWrap(True)
@@ -128,9 +129,21 @@ class SettingsPage(QWidget):
         self.project_name_edit.textChanged.connect(self._write_back)
         basics_layout.addWidget(_explained_block("project_name", self.project_name_edit), 0, 0)
 
+        # Modality-specific companion field in slot (0, 1)
         self.trigger_word_edit = QLineEdit()
         self.trigger_word_edit.textChanged.connect(self._write_back)
-        basics_layout.addWidget(_explained_block("trigger_word", self.trigger_word_edit), 0, 1)
+        self.trigger_block = _explained_block("trigger_word", self.trigger_word_edit)
+        basics_layout.addWidget(self.trigger_block, 0, 1)
+
+        self.system_prompt_edit = QLineEdit()
+        self.system_prompt_edit.textChanged.connect(self._write_back)
+        self.system_prompt_block = _explained_block("system_prompt", self.system_prompt_edit)
+        basics_layout.addWidget(self.system_prompt_block, 0, 1)
+
+        self.speaker_name_edit = QLineEdit()
+        self.speaker_name_edit.textChanged.connect(self._write_back)
+        self.speaker_block = _explained_block("speaker_name", self.speaker_name_edit)
+        basics_layout.addWidget(self.speaker_block, 0, 1)
 
         # Base model row with local checkpoint picker
         base_wrap = QWidget()
@@ -204,7 +217,7 @@ class SettingsPage(QWidget):
         adv_grid.addWidget(_explained_block("lora_rank", self.rank_spin), 0, 0)
 
         self.alpha_spin = QSpinBox()
-        self.alpha_spin.setRange(1, 128)
+        self.alpha_spin.setRange(1, 256)
         self.alpha_spin.valueChanged.connect(self._write_back)
         adv_grid.addWidget(_explained_block("lora_alpha", self.alpha_spin), 0, 1)
 
@@ -220,12 +233,29 @@ class SettingsPage(QWidget):
         self.epochs_spin.valueChanged.connect(self._write_back)
         adv_grid.addWidget(_explained_block("epochs", self.epochs_spin), 1, 1)
 
+        # Modality-specific primary sizing row (row 2, col 0)
         self.resolution_combo = QComboBox()
         for res in (512, 768, 1024):
             self.resolution_combo.addItem(f"{res} × {res} px", res)
         self.resolution_combo.currentIndexChanged.connect(self._write_back)
-        adv_grid.addWidget(_explained_block("resolution", self.resolution_combo), 2, 0)
+        self.resolution_block = _explained_block("resolution", self.resolution_combo)
+        adv_grid.addWidget(self.resolution_block, 2, 0)
 
+        self.seq_len_combo = QComboBox()
+        for seq in (512, 1024, 2048, 4096):
+            self.seq_len_combo.addItem(f"{seq} tokens", seq)
+        self.seq_len_combo.currentIndexChanged.connect(self._write_back)
+        self.seq_len_block = _explained_block("max_seq_length", self.seq_len_combo)
+        adv_grid.addWidget(self.seq_len_block, 2, 0)
+
+        self.sample_rate_combo = QComboBox()
+        for sr in (16000, 22050, 24000):
+            self.sample_rate_combo.addItem(f"{sr} Hz", sr)
+        self.sample_rate_combo.currentIndexChanged.connect(self._write_back)
+        self.sample_rate_block = _explained_block("sample_rate", self.sample_rate_combo)
+        adv_grid.addWidget(self.sample_rate_block, 2, 0)
+
+        # Row 2, col 1: Save Every N Epochs (or Max Audio Sec on Voice + Save Every below)
         self.save_every_spin = QSpinBox()
         self.save_every_spin.setRange(0, 50)
         self.save_every_spin.setSpecialValueText("Final only")
@@ -259,10 +289,17 @@ class SettingsPage(QWidget):
         self.seed_spin.valueChanged.connect(self._write_back)
         adv_grid.addWidget(_explained_block("seed", self.seed_spin), 5, 0)
 
+        self.max_audio_spin = QSpinBox()
+        self.max_audio_spin.setRange(5, 60)
+        self.max_audio_spin.setSuffix(" sec")
+        self.max_audio_spin.valueChanged.connect(self._write_back)
+        self.max_audio_block = _explained_block("max_audio_seconds", self.max_audio_spin)
+        adv_grid.addWidget(self.max_audio_block, 6, 0)
+
         toggles_box = QWidget()
         toggles_box.setStyleSheet("background: transparent;")
         toggles_col = QVBoxLayout(toggles_box)
-        toggles_col.setContentsMargins(0, 16, 0, 0)
+        toggles_col.setContentsMargins(0, 14, 0, 0)
         toggles_col.setSpacing(10)
 
         self.grad_ckpt_check = QCheckBox("Enable Gradient Checkpointing (Recommended VRAM Saver)")
@@ -270,13 +307,17 @@ class SettingsPage(QWidget):
         self.grad_ckpt_check.toggled.connect(self._write_back)
         toggles_col.addWidget(self.grad_ckpt_check)
 
-        self.flip_check = QCheckBox("Random Horizontal Flip (mirror images for extra variety)")
-        self.flip_check.setToolTip(
-            "Avoid turning this on if your subject has text, logos, or asymmetrical features."
-        )
+        self.flip_check = QCheckBox("Random Horizontal Flip (mirror training images)")
+        self.flip_check.setToolTip("Avoid turning this on if your subject has text, logos, or asymmetrical features.")
         self.flip_check.toggled.connect(self._write_back)
         toggles_col.addWidget(self.flip_check)
-        adv_grid.addWidget(toggles_box, 5, 1)
+
+        self.qlora_check = QCheckBox("Use 4-Bit QLoRA (cuts LLM VRAM usage in half)")
+        self.qlora_check.setToolTip(FIELD_EXPLANATIONS["use_4bit_qlora"].plain_english)
+        self.qlora_check.toggled.connect(self._write_back)
+        toggles_col.addWidget(self.qlora_check)
+
+        adv_grid.addWidget(toggles_box, 5, 1, 2, 1)
 
         layout.addWidget(self.adv_card)
 
@@ -299,8 +340,26 @@ class SettingsPage(QWidget):
     def refresh_from_config(self) -> None:
         self._syncing = True
         try:
+            modality = self.config.get_modality()
+            is_img = modality == Modality.IMAGE
+            is_txt = modality == Modality.TEXT
+            is_voice = modality == Modality.VOICE
+
+            self.trigger_block.setVisible(is_img)
+            self.system_prompt_block.setVisible(is_txt)
+            self.speaker_block.setVisible(is_voice)
+
+            self.resolution_block.setVisible(is_img)
+            self.seq_len_block.setVisible(is_txt)
+            self.sample_rate_block.setVisible(is_voice)
+            self.max_audio_block.setVisible(is_voice)
+            self.flip_check.setVisible(is_img)
+            self.qlora_check.setVisible(is_txt or get_model_spec(self.config.get_model_family()).supports_qlora)
+
             self.project_name_edit.setText(self.config.project_name)
             self.trigger_word_edit.setText(self.config.trigger_word)
+            self.system_prompt_edit.setText(self.config.system_prompt)
+            self.speaker_name_edit.setText(self.config.speaker_name)
             self.base_model_edit.setText(self.config.base_model)
             self.output_dir_edit.setText(self.config.output_dir)
 
@@ -312,34 +371,42 @@ class SettingsPage(QWidget):
             self.batch_spin.setValue(self.config.batch_size)
             self.grad_accum_spin.setValue(self.config.gradient_accumulation_steps)
             self.seed_spin.setValue(self.config.seed)
+            self.max_audio_spin.setValue(self.config.max_audio_seconds)
             self.grad_ckpt_check.setChecked(self.config.gradient_checkpointing)
             self.flip_check.setChecked(self.config.random_flip)
+            self.qlora_check.setChecked(self.config.use_4bit_qlora)
 
-            res_idx = self.resolution_combo.findData(self.config.resolution)
-            if res_idx >= 0:
-                self.resolution_combo.setCurrentIndex(res_idx)
-
-            prec_idx = self.precision_combo.findData(self.config.mixed_precision)
-            if prec_idx >= 0:
-                self.precision_combo.setCurrentIndex(prec_idx)
-
-            sched_idx = self.scheduler_combo.findData(self.config.lr_scheduler)
-            if sched_idx >= 0:
-                self.scheduler_combo.setCurrentIndex(sched_idx)
+            for combo, val in (
+                (self.resolution_combo, self.config.resolution),
+                (self.seq_len_combo, self.config.max_seq_length),
+                (self.sample_rate_combo, self.config.sample_rate),
+                (self.precision_combo, self.config.mixed_precision),
+                (self.scheduler_combo, self.config.lr_scheduler),
+            ):
+                idx = combo.findData(val)
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
 
             self._update_preset_summary()
         finally:
             self._syncing = False
 
     def _update_preset_summary(self) -> None:
+        mod_spec = get_modality_spec(self.config.get_modality())
         mspec = get_model_spec(self.config.get_model_family())
         pspec = get_preset_spec(self.config.get_preset())
+        modality = self.config.get_modality()
+        if modality == Modality.IMAGE:
+            extra = f"{self.config.resolution}px"
+        elif modality == Modality.TEXT:
+            extra = f"{self.config.max_seq_length} tokens • {'4-Bit QLoRA' if self.config.use_4bit_qlora else 'LoRA'}"
+        else:
+            extra = f"{self.config.sample_rate} Hz • max {self.config.max_audio_seconds}s"
         self.preset_summary_label.setText(
-            f"<b>Preset Active:</b> {mspec.short_name} — {pspec.name}<br/>"
+            f"<b>Preset Active ({mod_spec.name}):</b> {mspec.short_name} — {pspec.name}<br/>"
             f"Rank {self.config.lora_rank} • Alpha {self.config.lora_alpha} • "
             f"LR {self.config.learning_rate:.1e} • {self.config.epochs} Epochs • "
-            f"{self.config.resolution}px • {self.config.mixed_precision.upper()} • "
-            f"Memory Saver {'ON' if self.config.gradient_checkpointing else 'OFF'}"
+            f"{extra} • {self.config.mixed_precision.upper()}"
         )
 
     def _write_back(self) -> None:
@@ -347,6 +414,8 @@ class SettingsPage(QWidget):
             return
         self.config.project_name = self.project_name_edit.text().strip()
         self.config.trigger_word = self.trigger_word_edit.text().strip()
+        self.config.system_prompt = self.system_prompt_edit.text().strip()
+        self.config.speaker_name = self.speaker_name_edit.text().strip()
         self.config.base_model = self.base_model_edit.text().strip()
         self.config.output_dir = self.output_dir_edit.text().strip()
         self.config.lora_rank = self.rank_spin.value()
@@ -357,18 +426,21 @@ class SettingsPage(QWidget):
         self.config.batch_size = self.batch_spin.value()
         self.config.gradient_accumulation_steps = self.grad_accum_spin.value()
         self.config.seed = self.seed_spin.value()
+        self.config.max_audio_seconds = self.max_audio_spin.value()
         self.config.gradient_checkpointing = self.grad_ckpt_check.isChecked()
         self.config.random_flip = self.flip_check.isChecked()
+        self.config.use_4bit_qlora = self.qlora_check.isChecked()
 
-        res_val = self.resolution_combo.currentData()
-        if res_val is not None:
-            self.config.resolution = int(res_val)
-        prec_val = self.precision_combo.currentData()
-        if prec_val is not None:
-            self.config.mixed_precision = str(prec_val)
-        sched_val = self.scheduler_combo.currentData()
-        if sched_val is not None:
-            self.config.lr_scheduler = str(sched_val)
+        if self.resolution_combo.currentData() is not None:
+            self.config.resolution = int(self.resolution_combo.currentData())
+        if self.seq_len_combo.currentData() is not None:
+            self.config.max_seq_length = int(self.seq_len_combo.currentData())
+        if self.sample_rate_combo.currentData() is not None:
+            self.config.sample_rate = int(self.sample_rate_combo.currentData())
+        if self.precision_combo.currentData() is not None:
+            self.config.mixed_precision = str(self.precision_combo.currentData())
+        if self.scheduler_combo.currentData() is not None:
+            self.config.lr_scheduler = str(self.scheduler_combo.currentData())
 
         self._update_preset_summary()
         self.config_changed.emit()
@@ -378,7 +450,7 @@ class SettingsPage(QWidget):
             self,
             "Select Local Base Checkpoint",
             str(Path.home()),
-            "Model Checkpoints (*.safetensors *.ckpt);;All Files (*)",
+            "Model Files (*.safetensors *.ckpt *.bin);;All Files (*)",
         )
         if path:
             self.base_model_edit.setText(path)
@@ -399,10 +471,7 @@ class SettingsPage(QWidget):
     def _save_profile(self) -> None:
         default_name = f"{self.config.project_name or 'lora_profile'}.json"
         path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Save Training Profile",
-            str(Path.cwd() / default_name),
-            "LoRA Studio Profile (*.json)",
+            self, "Save Training Profile", str(Path.cwd() / default_name), "LoRA Studio Profile (*.json)"
         )
         if path:
             self.config.save_json(path)
@@ -410,10 +479,7 @@ class SettingsPage(QWidget):
 
     def _load_profile(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self,
-            "Load Training Profile",
-            str(Path.cwd()),
-            "LoRA Studio Profile (*.json)",
+            self, "Load Training Profile", str(Path.cwd()), "LoRA Studio Profile (*.json)"
         )
         if not path:
             return

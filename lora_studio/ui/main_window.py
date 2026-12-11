@@ -1,4 +1,4 @@
-"""Main native desktop window with 4-step guided sidebar navigation."""
+"""Main native desktop window with multi-modal sidebar navigation."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 
 from lora_studio import __app_name__, __version__
 from lora_studio.core.config import TrainingConfig
-from lora_studio.core.presets import ModelFamily, QualityPreset
+from lora_studio.core.presets import Modality, ModelFamily, QualityPreset, get_modality_spec
 from lora_studio.core.system_info import query_gpu_info
 from lora_studio.ui.pages.dataset_page import DatasetPage
 from lora_studio.ui.pages.guide_page import GuidePage
@@ -32,12 +32,14 @@ class MainWindow(QMainWindow):
 
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle(f"{__app_name__} v{__version__} — Guided Image LoRA Trainer")
-        self.resize(1240, 820)
-        self.setMinimumSize(1020, 680)
+        self.setWindowTitle(f"{__app_name__} v{__version__} — Guided Image, Text & Voice LoRA Trainer")
+        self.resize(1280, 840)
+        self.setMinimumSize(1040, 700)
 
         self.gpu_info = query_gpu_info()
-        default_model = ModelFamily.SDXL if (self.gpu_info.available and self.gpu_info.vram_total_gb >= 12.0) else ModelFamily.SD15
+        default_model = (
+            ModelFamily.SDXL if (self.gpu_info.available and self.gpu_info.vram_total_gb >= 12.0) else ModelFamily.SD15
+        )
         self.config = TrainingConfig.from_preset(default_model, QualityPreset.BEGINNER)
 
         central = QWidget()
@@ -49,7 +51,7 @@ class MainWindow(QMainWindow):
         # Sidebar
         sidebar = QFrame()
         sidebar.setObjectName("Sidebar")
-        sidebar.setFixedWidth(250)
+        sidebar.setFixedWidth(252)
         sb_layout = QVBoxLayout(sidebar)
         sb_layout.setContentsMargins(16, 20, 16, 16)
         sb_layout.setSpacing(6)
@@ -58,10 +60,16 @@ class MainWindow(QMainWindow):
         brand_title.setObjectName("AppTitle")
         sb_layout.addWidget(brand_title)
 
-        brand_sub = QLabel(f"Native LoRA Trainer • v{__version__}")
+        brand_sub = QLabel(f"Multi-Modal LoRA Trainer • v{__version__}")
         brand_sub.setObjectName("AppSubtitle")
         sb_layout.addWidget(brand_sub)
-        sb_layout.addSpacing(14)
+        sb_layout.addSpacing(8)
+
+        # Active modality pill
+        self.mode_pill = QLabel()
+        self.mode_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        sb_layout.addWidget(self.mode_pill)
+        sb_layout.addSpacing(10)
 
         step_hdr = QLabel("GUIDED WORKFLOW")
         step_hdr.setStyleSheet(
@@ -71,8 +79,8 @@ class MainWindow(QMainWindow):
         sb_layout.addWidget(step_hdr)
 
         nav_labels = [
-            "1.  Model && Preset",
-            "2.  Dataset && Captions",
+            "1.  Mode, Model && Preset",
+            "2.  Dataset && Labels",
             "3.  Project Settings",
             "4.  Train && Monitor",
             "★  Learn && Setup",
@@ -140,7 +148,7 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self.guide_page)
         root.addWidget(self.stack, 1)
 
-        # Wire cross-page synchronization
+        # Cross-page sync
         self.setup_page.preset_applied.connect(self._sync_all_pages)
         self.setup_page.next_requested.connect(lambda: self.select_page(1))
 
@@ -154,7 +162,24 @@ class MainWindow(QMainWindow):
         self.train_page.jump_to_page.connect(self.select_page)
         self.guide_page.environment_updated.connect(self.train_page.refresh_preflight)
 
+        self._refresh_mode_pill()
         self.select_page(0)
+
+    def _refresh_mode_pill(self) -> None:
+        mod = self.config.get_modality()
+        spec = get_modality_spec(mod)
+        bg = {Modality.IMAGE: "#1D3557", Modality.TEXT: "#0D332B", Modality.VOICE: "#2B1E4A"}[mod]
+        self.mode_pill.setText(f"Active Mode: {spec.name}")
+        self.mode_pill.setStyleSheet(
+            f"background-color: {bg}; color: {spec.accent_hex}; border: 1px solid {spec.accent_hex}; "
+            "border-radius: 8px; padding: 6px 10px; font-size: 12px; font-weight: 700;"
+        )
+        step2_label = {
+            Modality.IMAGE: "2.  Images && Captions",
+            Modality.TEXT: "2.  Text Dataset (JSONL)",
+            Modality.VOICE: "2.  Voice Clips && Text",
+        }[mod]
+        self._nav_buttons[1].setText(step2_label)
 
     def select_page(self, index: int) -> None:
         self.stack.setCurrentIndex(index)
@@ -173,6 +198,7 @@ class MainWindow(QMainWindow):
             self.guide_page.refresh_status()
 
     def _sync_all_pages(self) -> None:
+        self._refresh_mode_pill()
         self.setup_page.refresh_from_config()
         self.dataset_page.refresh_from_config()
         self.settings_page.refresh_from_config()
