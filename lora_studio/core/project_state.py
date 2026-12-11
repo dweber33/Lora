@@ -1,0 +1,214 @@
+"""Central reactive ProjectState with persistent project.json and last-project app memory."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from PySide6.QtCore import QObject, Signal
+
+from lora_studio.core.config import CONFIG_SCHEMA_VERSION, TrainingConfig, default_output_dir
+from lora_studio.core.presets import Modality, ModelFamily, QualityPreset, default_model_for_modality
+
+PROJECT_FILENAME = "project.json"
+PROJECT_SCHEMA_VERSION = 1
+
+
+def default_app_state_path() -> Path:
+    """Return stable user-level app state path (~/.lora_studio/app_state.json)."""
+    return Path.home() / ".lora_studio" / "app_state.json"
+
+
+def load_app_state(state_path: Optional[Path] = None) -> Dict[str, Any]:
+    path = Path(state_path) if state_path is not None else default_app_state_path()
+    if not path.is_file():
+        return {"schema_version": 1, "last_project_path": "", "recent_projects": [], "custom_export_dir": ""}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            raw.setdefault("schema_version", 1)
+            raw.setdefault("last_project_path", "")
+            raw.setdefault("recent_projects", [])
+            raw.setdefault("custom_export_dir", "")
+            return raw
+    except Exception:
+        pass
+    return {"schema_version": 1, "last_project_path": "", "recent_projects": [], "custom_export_dir": ""}
+
+
+def save_app_state(data: Dict[str, Any], state_path: Optional[Path] = None) -> Path:
+    path = Path(state_path) if state_path is not None else default_app_state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = dict(data)
+    payload["schema_version"] = 1
+    payload["updated_at"] = datetime.now(timezone.utc).isoformat()
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return path
+
+
+def save_project_file(config: TrainingConfig, project_file: Optional[Path] = None) -> Path:
+    """Persist a LoRA Studio project.json inside <output_dir>/<project_slug>/project.json."""
+    target = Path(project_file) if project_file is not None else (config.project_output_path() / PROJECT_FILENAME)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema_version": PROJECT_SCHEMA_VERSION,
+        "config_schema_version": CONFIG_SCHEMA_VERSION,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "project_name": config.project_name,
+        "modality": config.modality,
+        "config": config.to_dict(),
+    }
+    target.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return target
+
+
+def load_project_file(project_file: Path) -> Optional[TrainingConfig]:
+    """Load a TrainingConfig from a project.json (or legacy config.json)."""
+    p = Path(project_file)
+    if p.is_dir():
+        p = p / PROJECT_FILENAME
+    if not p.is_file():
+        return None
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return None
+        cfg_data = raw.get("config") if isinstance(raw.get("config"), dict) else raw
+        return TrainingConfig.from_dict(cfg_data)
+    except Exception:
+        return None
+
+
+class ProjectState(QObject):
+    """Central reactive owner of the active TrainingConfig and project persistence."""
+
+    project_changed = Signal()
+    config_changed = Signal()
+    modality_changed = Signal(str)
+    dataset_changed = Signal()
+    project_saved = Signal(str)
+
+    def __init__(
+        self,
+        config: TrainingConfig,
+        *,
+        app_state_path: Optional[Path] = None,
+        parent: Optional[QObject] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.config = config
+        self._app_state_path = app_state_path
+        self._active_project_file: Optional[Path] = None
+
+    @property
+    def active_project_file(self) -> Optional[Path]:
+        return self._active_project_file
+
+    def _copy_in_place(self, source: TrainingConfig) -> None:
+        for field_name, val in asdict(source).items():
+            setattr(self.config, field_name, val)
+
+    def set_modality(self, new_modality: Modality, gpu_vram_gb: float = 0.0) -> bool:
+        if new_modality == self.config.get_modality():
+            return False
+        default_model = default_model_for_modality(new_modality, gpu_vram_gb)
+        self.config.dataset_dir = ""
+        self.config.apply_preset(default_model, self.config.get_preset(), update_base_model=True)
+        self.modality_changed.emit(new_modality.value)
+        self.project_changed.emit()
+        return True
+
+    def apply_preset(self, model: ModelFamily, preset: QualityPreset, *, update_base_model: bool = True) -> None:
+        prev_mod = self.config.modality
+        self.config.apply_preset(model, preset, update_base_model=update_base_model)
+        if self.config.modality != prev_mod:
+            self.modality_changed.emit(self.config.modality)
+        self.project_changed.emit()
+
+    def new_project(
+        self,
+        default_model: ModelFamily,
+        *,
+        preset: QualityPreset = QualityPreset.BEGINNER,
+        project_name: str = "new_lora_project",
+    ) -> None:
+        existing_output_dir = self.config.output_dir or default_output_dir()
+        fresh = TrainingConfig.from_preset(
+            default_model,
+            preset,
+            project_name=project_name,
+            trigger_word=f"ohwx_{project_name}",
+            dataset_dir="",
+            output_dir=existing_output_dir,
+        )
+        fresh.speaker_name = project_name
+        self._copy_in_place(fresh)
+        self._active_project_file = None
+        self.project_changed.emit()
+
+    def load_config_file(self, path: str | Path, *, remember: bool = True) -> bool:
+        loaded = load_project_file(Path(path))
+        if loaded is None:
+            return False
+        self._copy_in_place(loaded)
+        p = Path(path)
+        if p.name == PROJECT_FILENAME:
+            self._active_project_file = p
+        else:
+            self._active_project_file = self.config.project_output_path() / PROJECT_FILENAME
+        if remember:
+            self.save_current_project(remember=True)
+        self.project_changed.emit()
+        return True
+
+    def save_current_project(self, *, remember: bool = True) -> Optional[Path]:
+        if not self.config.project_name.strip():
+            return None
+        saved = save_project_file(self.config)
+        self._active_project_file = saved
+        if remember:
+            self._remember_project(saved)
+        self.project_saved.emit(str(saved))
+        return saved
+
+    def _remember_project(self, project_file: Path) -> None:
+        state = load_app_state(self._app_state_path)
+        resolved = str(project_file.resolve())
+        state["last_project_path"] = resolved
+        recent: List[str] = [p for p in state.get("recent_projects", []) if p != resolved]
+        recent.insert(0, resolved)
+        state["recent_projects"] = recent[:12]
+        save_app_state(state, self._app_state_path)
+
+    def restore_last_project(self) -> Optional[Path]:
+        """Restore the last active project.json saved from a previous launch, if it still exists."""
+        state = load_app_state(self._app_state_path)
+        last = str(state.get("last_project_path", "") or "").strip()
+        if not last:
+            return None
+        p = Path(last)
+        if not p.is_file():
+            return None
+        loaded = load_project_file(p)
+        if loaded is None:
+            return None
+        self._copy_in_place(loaded)
+        self._active_project_file = p
+        return p
+
+    def get_custom_export_dir(self) -> str:
+        return str(load_app_state(self._app_state_path).get("custom_export_dir", "") or "")
+
+    def set_custom_export_dir(self, folder: str) -> None:
+        state = load_app_state(self._app_state_path)
+        state["custom_export_dir"] = folder.strip()
+        save_app_state(state, self._app_state_path)
+
+    def notify_config_changed(self) -> None:
+        self.config_changed.emit()
+
+    def notify_dataset_changed(self) -> None:
+        self.dataset_changed.emit()

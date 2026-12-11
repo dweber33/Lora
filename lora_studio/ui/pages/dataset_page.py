@@ -255,7 +255,8 @@ class DatasetPage(QWidget):
         self.preview_label.setFixedSize(140, 140)
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview_label.setStyleSheet(
-            "background-color: #0B1120; border: 1px solid #26344C; border-radius: 8px; color: #64748B;"
+            f"background-color: {PALETTE['bg_canvas']}; border: 1px solid {PALETTE['border']}; "
+            f"border-radius: 8px; color: {PALETTE['text_muted']};"
         )
         preview_row.addWidget(self.preview_label)
 

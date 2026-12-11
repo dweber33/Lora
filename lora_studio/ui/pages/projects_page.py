@@ -39,7 +39,7 @@ from lora_studio.core.project_tracker import (
     scan_dashboard_snapshot,
 )
 from lora_studio.ui.theme import PALETTE
-from lora_studio.ui.widgets import MetricCard
+from lora_studio.ui.widgets import BadgePill, MetricCard
 
 
 class _DashboardScanWorker(QThread):
@@ -80,12 +80,13 @@ def _clear_layout(layout) -> None:
 
 
 class ProjectsPage(QWidget):
-    """Default landing dashboard tracking projects, training runs, resumable builder sessions & disk storage."""
+    """Project-first landing hub leading with Your LoRAs visual cards, resumable sessions & run history."""
 
     new_project_requested = Signal()
     resume_session_requested = Signal(str, str)  # modality_value, session_path
     load_config_requested = Signal(str)          # config.json path
     try_lora_requested = Signal(str)             # adapter / safetensors path
+    export_lora_requested = Signal(str)          # adapter / safetensors path
 
     def __init__(
         self,
@@ -109,20 +110,31 @@ class ProjectsPage(QWidget):
         self._retired_workers: List[_DashboardScanWorker] = []
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(24, 18, 24, 18)
-        root.setSpacing(12)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        page_scroll = QScrollArea()
+        page_scroll.setWidgetResizable(True)
+        page_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        root.addWidget(page_scroll)
+
+        page_inner = QWidget()
+        page_scroll.setWidget(page_inner)
+        layout = QVBoxLayout(page_inner)
+        layout.setContentsMargins(24, 18, 24, 22)
+        layout.setSpacing(12)
 
         # Top Title + Primary "+ New LoRA Project" CTA + Modality Filter Bar
         hdr_row = QHBoxLayout()
         hdr_row.setSpacing(12)
         hdr_col = QVBoxLayout()
         hdr_col.setSpacing(2)
-        title = QLabel("Projects & Stats")
+        title = QLabel("Your LoRA Projects")
         title.setObjectName("PageTitle")
         hdr_col.addWidget(title)
 
         sub = QLabel(
-            "Start a new LoRA project, resume saved dataset or voice recording sessions in 1 click, compare runs side-by-side, and monitor disk usage."
+            "Open any LoRA to try, export, or retrain it — or resume a saved dataset recording session in 1 click."
         )
         sub.setObjectName("PageSubtitle")
         sub.setWordWrap(True)
@@ -142,14 +154,9 @@ class ProjectsPage(QWidget):
         cta_row.addWidget(self.refresh_btn)
 
         self.new_project_btn = QPushButton("+ New LoRA Project")
+        self.new_project_btn.setObjectName("PrimaryButton")
         self.new_project_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.new_project_btn.setToolTip("Start a clean new LoRA project on Step 1 (Project & Preset)")
-        self.new_project_btn.setStyleSheet(
-            "QPushButton { background-color: #2563EB; color: #FFFFFF; border: 1px solid #60A5FA; "
-            "border-radius: 8px; padding: 8px 16px; font-size: 13px; font-weight: 700; }"
-            "QPushButton:hover { background-color: #1D4ED8; }"
-            "QPushButton:pressed { background-color: #1E40AF; }"
-        )
         self.new_project_btn.clicked.connect(self.new_project_requested.emit)
         cta_row.addWidget(self.new_project_btn)
         right_controls.addLayout(cta_row)
@@ -160,32 +167,39 @@ class ProjectsPage(QWidget):
         self._filter_buttons: Dict[str, QPushButton] = {}
         for key, lbl in (("all", "All"), ("image", "Image"), ("text", "Text"), ("voice", "Voice")):
             btn = QPushButton(lbl)
+            btn.setObjectName("FilterChip")
             btn.setCheckable(True)
             btn.setChecked(key == "all")
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setStyleSheet(
-                "QPushButton { background-color: #0F172A; color: #CBD5E1; border: 1px solid #334155; "
-                "border-radius: 7px; padding: 4px 11px; font-size: 11px; font-weight: 600; }"
-                "QPushButton:checked { background-color: #1D4ED8; color: #FFFFFF; border-color: #60A5FA; }"
-            )
             btn.clicked.connect(lambda _c=False, k=key: self.set_modality_filter(k))
             self._filter_buttons[key] = btn
             filter_row.addWidget(btn)
         right_controls.addLayout(filter_row)
 
         hdr_row.addLayout(right_controls)
-        root.addLayout(hdr_row)
+        layout.addLayout(hdr_row)
 
-        # Row 1: 4 Summary KPI Cards
-        kpi_row = QHBoxLayout()
-        kpi_row.setSpacing(10)
-        self.kpi_projects = MetricCard("PROJECTS & RUNS", "0 projects • 0 runs", "Scanning local folders…")
-        self.kpi_adapters = MetricCard("TRAINED LORAS READY", "0 ready", ".safetensors & PEFT adapters")
-        self.kpi_sessions = MetricCard("IN-PROGRESS SESSIONS", "0 active", "Resumable Voice / Image / Text drafts")
-        self.kpi_storage = MetricCard("DISK STORAGE", "0 B", "Outputs • Datasets • HF Cache")
-        for card in (self.kpi_projects, self.kpi_adapters, self.kpi_sessions, self.kpi_storage):
-            kpi_row.addWidget(card, 1)
-        root.addLayout(kpi_row)
+        # Hero Section: "Your LoRAs" Visual Card Gallery (sample thumbnail, trigger word, Try / Export / Retrain)
+        loras_card = QFrame()
+        loras_card.setObjectName("Card")
+        loras_outer = QVBoxLayout(loras_card)
+        loras_outer.setContentsMargins(14, 12, 14, 12)
+        loras_outer.setSpacing(8)
+
+        loras_hdr_row = QHBoxLayout()
+        self.loras_hdr_lbl = QLabel("Your LoRAs (0)")
+        self.loras_hdr_lbl.setObjectName("SectionTitle")
+        loras_hdr_row.addWidget(self.loras_hdr_lbl, 1)
+        loras_hint = QLabel("Best or latest run per project — 1-click Try, Export, or Retrain")
+        loras_hint.setObjectName("MutedText")
+        loras_hdr_row.addWidget(loras_hint)
+        loras_outer.addLayout(loras_hdr_row)
+
+        self.loras_grid = QGridLayout()
+        self.loras_grid.setContentsMargins(0, 0, 0, 0)
+        self.loras_grid.setSpacing(10)
+        loras_outer.addLayout(self.loras_grid)
+        layout.addWidget(loras_card)
 
         # Row 2: In-Progress Dataset Sessions Card
         sess_card = QFrame()
@@ -199,25 +213,28 @@ class ProjectsPage(QWidget):
         self.sessions_hdr_lbl.setObjectName("SectionTitle")
         sess_hdr_row.addWidget(self.sessions_hdr_lbl, 1)
         sess_hint = QLabel("Auto-saved from Step 2's Guided Dataset Builder")
-        sess_hint.setStyleSheet("font-size: 11px; color: #94A3B8; background: transparent;")
+        sess_hint.setObjectName("MutedText")
         sess_hdr_row.addWidget(sess_hint)
         sess_outer.addLayout(sess_hdr_row)
 
-        sess_scroll = QScrollArea()
-        sess_scroll.setWidgetResizable(True)
-        sess_scroll.setMinimumHeight(88)
-        sess_scroll.setMaximumHeight(112)
-        sess_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        sess_inner = QWidget()
-        sess_inner.setStyleSheet("background: transparent;")
-        self.sessions_layout = QVBoxLayout(sess_inner)
+        self.sessions_layout = QVBoxLayout()
         self.sessions_layout.setContentsMargins(0, 0, 0, 0)
         self.sessions_layout.setSpacing(6)
-        sess_scroll.setWidget(sess_inner)
-        sess_outer.addWidget(sess_scroll)
-        root.addWidget(sess_card)
+        sess_outer.addLayout(self.sessions_layout)
+        layout.addWidget(sess_card)
 
-        # Row 3: Vertical Split — Full-width Runs History Table (Top) + Side-by-Side Comparison Cards (Bottom)
+        # Row 3: Compact Workspace Summary Strip (secondary to Your LoRAs)
+        kpi_row = QHBoxLayout()
+        kpi_row.setSpacing(10)
+        self.kpi_projects = MetricCard("PROJECTS & RUNS", "0 proj • 0 runs", "Scanning local folders…")
+        self.kpi_adapters = MetricCard("TRAINED LORAS READY", "0 ready", ".safetensors & PEFT adapters")
+        self.kpi_sessions = MetricCard("IN-PROGRESS SESSIONS", "0 saved", "Resumable drafts")
+        self.kpi_storage = MetricCard("DISK STORAGE", "0 B", "Outputs • Datasets • HF Cache")
+        for card in (self.kpi_projects, self.kpi_adapters, self.kpi_sessions, self.kpi_storage):
+            kpi_row.addWidget(card, 1)
+        layout.addLayout(kpi_row)
+
+        # Row 4: Training Runs History Table + Side-by-Side Run Comparison
         splitter = QSplitter(Qt.Orientation.Vertical)
         splitter.setChildrenCollapsible(False)
 
@@ -233,11 +250,12 @@ class ProjectsPage(QWidget):
         self.runs_hdr_lbl.setObjectName("SectionTitle")
         runs_hdr_row.addWidget(self.runs_hdr_lbl, 1)
         self.scan_status_lbl = QLabel("")
-        self.scan_status_lbl.setStyleSheet("font-size: 11px; color: #94A3B8; background: transparent;")
+        self.scan_status_lbl.setObjectName("MutedText")
         runs_hdr_row.addWidget(self.scan_status_lbl)
         runs_col.addLayout(runs_hdr_row)
 
         self.runs_table = QTableWidget(0, 10)
+        self.runs_table.setMinimumHeight(140)
         self.runs_table.setHorizontalHeaderLabels(
             ["Project", "Mode", "Model & Preset", "Items", "Ep / Steps", "Final Loss", "Duration", "Ckpts", "Status", "Size • Date"]
         )
@@ -247,12 +265,12 @@ class ProjectsPage(QWidget):
         self.runs_table.verticalHeader().setVisible(False)
         self.runs_table.setAlternatingRowColors(False)
         self.runs_table.setStyleSheet(
-            "QTableWidget { background-color: #0B1120; border: 1px solid #26344C; border-radius: 8px; "
-            "gridline-color: #1E293B; color: #E2E8F0; font-size: 12px; }"
+            f"QTableWidget {{ background-color: {PALETTE['bg_canvas']}; border: 1px solid {PALETTE['border']}; border-radius: 8px; "
+            f"gridline-color: {PALETTE['border_subtle']}; color: {PALETTE['text_secondary']}; font-size: 12px; }}"
             "QTableWidget::item { padding: 5px 8px; }"
-            "QTableWidget::item:selected { background-color: #1D3557; color: #F8FAFC; }"
-            "QHeaderView::section { background-color: #111827; color: #94A3B8; border: none; "
-            "border-bottom: 1px solid #26344C; padding: 6px; font-size: 11px; font-weight: 700; }"
+            f"QTableWidget::item:selected {{ background-color: #1D3557; color: {PALETTE['text_primary']}; }}"
+            f"QHeaderView::section {{ background-color: #111827; color: {PALETTE['text_muted']}; border: none; "
+            f"border-bottom: 1px solid {PALETTE['border']}; padding: 6px; font-size: 11px; font-weight: 700; }}"
         )
         hh = self.runs_table.horizontalHeader()
         hh.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
@@ -272,16 +290,16 @@ class ProjectsPage(QWidget):
         act_row.addWidget(self.load_cfg_btn)
 
         self.try_lora_btn = QPushButton("Try This LoRA →")
-        self.try_lora_btn.setObjectName("PrimaryButton")
+        self.try_lora_btn.setObjectName("SuccessButton")
         self.try_lora_btn.setEnabled(False)
-        self.try_lora_btn.setStyleSheet(
-            "QPushButton { background-color: #059669; color: #FFFFFF; border: 1px solid #10B981; "
-            "border-radius: 8px; padding: 7px 14px; font-weight: 700; }"
-            "QPushButton:hover { background-color: #047857; }"
-            "QPushButton:disabled { background-color: #334155; color: #94A3B8; border-color: #475569; }"
-        )
         self.try_lora_btn.clicked.connect(self._on_try_lora_clicked)
         act_row.addWidget(self.try_lora_btn)
+
+        self.export_run_btn = QPushButton("Export…")
+        self.export_run_btn.setObjectName("SecondaryButton")
+        self.export_run_btn.setEnabled(False)
+        self.export_run_btn.clicked.connect(self._on_export_run_clicked)
+        act_row.addWidget(self.export_run_btn)
 
         self.open_dir_btn = QPushButton("Open Folder")
         self.open_dir_btn.setObjectName("SecondaryButton")
@@ -291,7 +309,7 @@ class ProjectsPage(QWidget):
 
         act_row.addStretch()
 
-        self.delete_run_btn = QPushButton("Delete Run")
+        self.delete_run_btn = QPushButton("Move to Recycle Bin")
         self.delete_run_btn.setObjectName("DangerButton")
         self.delete_run_btn.setEnabled(False)
         self.delete_run_btn.clicked.connect(self._on_delete_run_clicked)
@@ -312,25 +330,19 @@ class ProjectsPage(QWidget):
         self.cmp_hdr_lbl.setObjectName("SectionTitle")
         cmp_hdr_row.addWidget(self.cmp_hdr_lbl)
         self.cmp_sub_lbl = QLabel("Select any run above to compare all runs in that project side-by-side.")
-        self.cmp_sub_lbl.setStyleSheet("font-size: 11px; color: #94A3B8; background: transparent;")
+        self.cmp_sub_lbl.setObjectName("MutedText")
         cmp_hdr_row.addWidget(self.cmp_sub_lbl, 1, Qt.AlignmentFlag.AlignRight)
         cmp_outer.addLayout(cmp_hdr_row)
 
-        cmp_scroll = QScrollArea()
-        cmp_scroll.setWidgetResizable(True)
-        cmp_scroll.setMinimumHeight(140)
-        cmp_inner = QWidget()
-        cmp_inner.setStyleSheet("background: transparent;")
-        self.compare_grid = QGridLayout(cmp_inner)
+        self.compare_grid = QGridLayout()
         self.compare_grid.setContentsMargins(0, 0, 0, 0)
         self.compare_grid.setSpacing(10)
-        cmp_scroll.setWidget(cmp_inner)
-        cmp_outer.addWidget(cmp_scroll, 1)
+        cmp_outer.addLayout(self.compare_grid)
 
         splitter.addWidget(cmp_card)
         splitter.setStretchFactor(0, 2)
         splitter.setStretchFactor(1, 2)
-        root.addWidget(splitter, 1)
+        layout.addWidget(splitter, 1)
 
     # ------------------------------------------------------------------
     # SCANNING (ASYNC FOR UI + SYNC FOR TESTS)
@@ -396,6 +408,7 @@ class ProjectsPage(QWidget):
     def apply_snapshot(self, snap: DashboardSnapshot) -> None:
         self._snapshot = snap
         self._update_kpis()
+        self._render_your_loras_cards()
         self._render_sessions()
         self._render_runs_table()
 
@@ -403,6 +416,7 @@ class ProjectsPage(QWidget):
         self._active_filter = filter_key
         for k, btn in self._filter_buttons.items():
             btn.setChecked(k == filter_key)
+        self._render_your_loras_cards()
         self._render_sessions()
         self._render_runs_table()
 
@@ -438,6 +452,141 @@ class ProjectsPage(QWidget):
             "#38BDF8",
         )
 
+    def _render_your_loras_cards(self) -> None:
+        """Render hero 'Your LoRAs' visual cards (1 card per project: thumbnail, trigger, Try / Export / Retrain)."""
+        _clear_layout(self.loras_grid)
+        visible = [
+            r for r in self._snapshot.runs
+            if self._active_filter == "all" or r.modality == self._active_filter
+        ]
+        # Pick best/latest representative run per project
+        by_project: Dict[str, List[TrainingRunRecord]] = {}
+        for r in visible:
+            by_project.setdefault(r.project_name, []).append(r)
+
+        self.loras_hdr_lbl.setText(f"Your LoRAs ({len(by_project)})")
+        if not by_project:
+            empty_card = QFrame()
+            empty_card.setObjectName("SubCard")
+            ec = QHBoxLayout(empty_card)
+            ec.setContentsMargins(14, 12, 14, 12)
+            ec.setSpacing(12)
+            lbl = QLabel(
+                "<b>No trained LoRAs yet.</b><br/>"
+                f"<span style='color:{PALETTE['text_muted']};'>Click '+ New LoRA Project' to name your first LoRA, "
+                "build a guided dataset, and launch training.</span>"
+            )
+            lbl.setWordWrap(True)
+            ec.addWidget(lbl, 1)
+            btn = QPushButton("+ Start First LoRA →")
+            btn.setObjectName("PrimaryButton")
+            btn.clicked.connect(self.new_project_requested.emit)
+            ec.addWidget(btn)
+            self.loras_grid.addWidget(empty_card, 0, 0, 1, 3)
+            return
+
+        for idx, (pname, pruns) in enumerate(list(by_project.items())[:6]):
+            # Prefer real ready run with lowest loss, else newest run
+            real_runs = [r for r in pruns if r.is_adapter_ready]
+            pool = real_runs or pruns
+            hero = min(
+                pool,
+                key=lambda r: (r.final_loss if r.final_loss is not None else 9999.0),
+            )
+            try:
+                accent = get_modality_spec(Modality(hero.modality)).accent_hex
+            except Exception:
+                accent = PALETTE["accent"]
+
+            card = QFrame()
+            card.setObjectName("SubCard")
+            c_lay = QVBoxLayout(card)
+            c_lay.setContentsMargins(12, 10, 12, 10)
+            c_lay.setSpacing(8)
+
+            top_row = QHBoxLayout()
+            top_row.setSpacing(10)
+
+            # Thumbnail or crisp modality emblem
+            thumb_lbl = QLabel()
+            thumb_lbl.setFixedSize(56, 56)
+            thumb_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            loaded_thumb = False
+            if hero.sample_images:
+                reader = QImageReader(str(hero.sample_images[0]))
+                reader.setAutoTransform(True)
+                sz = reader.size()
+                if sz.isValid() and sz.width() > 0 and sz.height() > 0:
+                    reader.setScaledSize(sz.scaled(QSize(54, 54), Qt.AspectRatioMode.KeepAspectRatio))
+                img = reader.read()
+                if not img.isNull():
+                    thumb_lbl.setPixmap(QPixmap.fromImage(img))
+                    thumb_lbl.setStyleSheet(
+                        f"border: 1px solid {PALETTE['border']}; border-radius: 7px; background: {PALETTE['bg_canvas']};"
+                    )
+                    loaded_thumb = True
+            if not loaded_thumb:
+                emblem = {"image": "IMG", "text": "LLM", "voice": "VOX"}.get(hero.modality, "LORA")
+                thumb_lbl.setText(emblem)
+                thumb_lbl.setStyleSheet(
+                    f"background-color: {PALETTE['bg_card']}; color: {accent}; border: 1px solid {accent}; "
+                    "border-radius: 7px; font-size: 13px; font-weight: 700;"
+                )
+            top_row.addWidget(thumb_lbl)
+
+            info_col = QVBoxLayout()
+            info_col.setSpacing(2)
+            name_row = QHBoxLayout()
+            name_row.setSpacing(6)
+            p_lbl = QLabel(pname)
+            p_lbl.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {PALETTE['text_primary']}; background: transparent;")
+            name_row.addWidget(p_lbl, 1)
+            name_row.addWidget(BadgePill(hero.model_short_name, accent))
+            info_col.addLayout(name_row)
+
+            if hero.modality == Modality.IMAGE.value and hero.trigger_word:
+                sub_line = f"Trigger: <b>{hero.trigger_word}</b>"
+            elif hero.modality == Modality.VOICE.value and hero.speaker_name:
+                sub_line = f"Voice: <b>{hero.speaker_name}</b>"
+            else:
+                sub_line = f"{hero.status} • {len(pruns)} run(s)"
+            loss_bit = f" • Best {hero.final_loss:.4f}" if hero.final_loss is not None else ""
+            meta_lbl = QLabel(f"{sub_line}{loss_bit}")
+            meta_lbl.setWordWrap(True)
+            meta_lbl.setStyleSheet(f"font-size: 11px; color: {PALETTE['text_muted']}; background: transparent;")
+            info_col.addWidget(meta_lbl)
+            top_row.addLayout(info_col, 1)
+            c_lay.addLayout(top_row)
+
+            btn_row = QHBoxLayout()
+            btn_row.setSpacing(6)
+            target_path = str(hero.output_file if (hero.output_file and hero.output_file.exists()) else hero.run_dir)
+
+            try_b = QPushButton("Try →")
+            try_b.setObjectName("CompactSuccess")
+            try_b.setCursor(Qt.CursorShape.PointingHandCursor)
+            try_b.clicked.connect(lambda _c=False, tp=target_path: self.try_lora_requested.emit(tp))
+            btn_row.addWidget(try_b)
+
+            exp_b = QPushButton("Export…")
+            exp_b.setObjectName("CompactSecondary")
+            exp_b.setCursor(Qt.CursorShape.PointingHandCursor)
+            exp_b.clicked.connect(lambda _c=False, tp=target_path: self.export_lora_requested.emit(tp))
+            btn_row.addWidget(exp_b)
+
+            retrain_b = QPushButton("Retrain")
+            retrain_b.setObjectName("CompactAction")
+            retrain_b.setCursor(Qt.CursorShape.PointingHandCursor)
+            has_cfg = bool(hero.config_path and hero.config_path.is_file())
+            retrain_b.setEnabled(has_cfg)
+            if has_cfg:
+                retrain_b.clicked.connect(lambda _c=False, cp=str(hero.config_path): self.load_config_requested.emit(cp))
+            btn_row.addWidget(retrain_b)
+            btn_row.addStretch()
+            c_lay.addLayout(btn_row)
+
+            self.loras_grid.addWidget(card, idx // 3, idx % 3)
+
     def _render_sessions(self) -> None:
         _clear_layout(self.sessions_layout)
         visible = [
@@ -452,9 +601,8 @@ class ProjectsPage(QWidget):
                 "No saved builder sessions matching this filter. Click '+ New LoRA Project' above or open Step 2 → Guided Dataset Builder to auto-save Voice, Image, or Text progress."
             )
             empty.setWordWrap(True)
-            empty.setStyleSheet("font-size: 12px; color: #64748B; padding: 6px 2px; background: transparent;")
+            empty.setObjectName("MutedText")
             self.sessions_layout.addWidget(empty)
-            self.sessions_layout.addStretch()
             return
 
         for sess in visible:
@@ -592,6 +740,7 @@ class ProjectsPage(QWidget):
         has_run = run is not None
         self.load_cfg_btn.setEnabled(bool(run and run.config_path and run.config_path.is_file()))
         self.try_lora_btn.setEnabled(has_run)
+        self.export_run_btn.setEnabled(has_run)
         self.open_dir_btn.setEnabled(has_run)
         self.delete_run_btn.setEnabled(has_run)
 
@@ -713,15 +862,10 @@ class ProjectsPage(QWidget):
             card_acts.setSpacing(6)
 
             resume_run_btn = QPushButton("Resume / Edit")
+            resume_run_btn.setObjectName("CompactAction")
             resume_run_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             has_cfg = bool(prun.config_path and prun.config_path.is_file())
             resume_run_btn.setEnabled(has_cfg)
-            resume_run_btn.setStyleSheet(
-                "QPushButton { background-color: #1E3A8A; color: #EFF6FF; border: 1px solid #3B82F6; "
-                "border-radius: 6px; padding: 4px 10px; font-size: 11px; font-weight: 700; }"
-                "QPushButton:hover { background-color: #1D4ED8; }"
-                "QPushButton:disabled { background-color: #1E293B; color: #64748B; border-color: #334155; }"
-            )
             if has_cfg:
                 resume_run_btn.clicked.connect(
                     lambda _c=False, cp=str(prun.config_path): self.load_config_requested.emit(cp)
@@ -729,12 +873,8 @@ class ProjectsPage(QWidget):
             card_acts.addWidget(resume_run_btn)
 
             try_card_btn = QPushButton("Try LoRA →")
+            try_card_btn.setObjectName("CompactSuccess")
             try_card_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            try_card_btn.setStyleSheet(
-                "QPushButton { background-color: #065F46; color: #ECFDF5; border: 1px solid #10B981; "
-                "border-radius: 6px; padding: 4px 10px; font-size: 11px; font-weight: 700; }"
-                "QPushButton:hover { background-color: #047857; }"
-            )
             target_path = str(prun.output_file if (prun.output_file and prun.output_file.exists()) else prun.run_dir)
             try_card_btn.clicked.connect(
                 lambda _c=False, tp=target_path: self.try_lora_requested.emit(tp)
@@ -761,6 +901,13 @@ class ProjectsPage(QWidget):
         target = run.output_file if (run.output_file and run.output_file.exists()) else run.run_dir
         self.try_lora_requested.emit(str(target))
 
+    def _on_export_run_clicked(self) -> None:
+        run = self.selected_run()
+        if run is None:
+            return
+        target = run.output_file if (run.output_file and run.output_file.exists()) else run.run_dir
+        self.export_lora_requested.emit(str(target))
+
     def _on_open_folder_clicked(self) -> None:
         run = self.selected_run()
         if run and run.run_dir.exists():
@@ -772,8 +919,8 @@ class ProjectsPage(QWidget):
             return
         reply = QMessageBox.question(
             self,
-            "Delete Training Run?",
-            f"Permanently delete run folder:\n{run.run_dir}\n\n"
+            "Move Run to Recycle Bin?",
+            f"Move this training run folder to the Recycle Bin?\n{run.run_dir}\n\n"
             f"Size: {format_bytes(run.size_bytes)} • Project: {run.project_name}",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel,

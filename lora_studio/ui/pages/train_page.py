@@ -10,8 +10,8 @@ import uuid
 from pathlib import Path
 from typing import Callable, Optional
 
-from PySide6.QtCore import QProcess, QProcessEnvironment, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QTextCursor
+from PySide6.QtCore import QProcess, QProcessEnvironment, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QImageReader, QPixmap, QTextCursor
 from PySide6.QtWidgets import (
     QCheckBox,
     QFrame,
@@ -21,6 +21,9 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QSplitter,
     QVBoxLayout,
     QWidget,
 )
@@ -71,8 +74,8 @@ class TrainPage(QWidget):
         self._gpu_busy_checker: Optional[Callable[[], str]] = None
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(28, 24, 28, 24)
-        layout.setSpacing(14)
+        layout.setContentsMargins(24, 18, 24, 18)
+        layout.setSpacing(10)
 
         title = QLabel("Step 4 — Train & Monitor")
         title.setObjectName("PageTitle")
@@ -80,7 +83,7 @@ class TrainPage(QWidget):
 
         subtitle = QLabel(
             "Review your readiness summary, then start training. "
-            "Training runs in an isolated worker (`python -m lora_studio.worker`) so GPU memory is freed cleanly when done."
+            "Training runs in an isolated background process so stopping or finishing always frees 100% of your GPU memory."
         )
         subtitle.setObjectName("PageSubtitle")
         subtitle.setWordWrap(True)
@@ -89,12 +92,12 @@ class TrainPage(QWidget):
         self.preflight_banner = QFrame()
         self.preflight_banner.setObjectName("InfoBanner")
         pf_layout = QHBoxLayout(self.preflight_banner)
-        pf_layout.setContentsMargins(16, 12, 16, 12)
-        pf_layout.setSpacing(12)
+        pf_layout.setContentsMargins(14, 10, 14, 10)
+        pf_layout.setSpacing(10)
 
         self.preflight_text = QLabel()
         self.preflight_text.setWordWrap(True)
-        self.preflight_text.setStyleSheet("font-size: 12px; color: #E2E8F0; background: transparent;")
+        self.preflight_text.setStyleSheet(f"font-size: 12px; color: {PALETTE['text_secondary']}; background: transparent;")
         pf_layout.addWidget(self.preflight_text, 1)
 
         self.fix_btn = QPushButton("Fix Issue")
@@ -108,52 +111,57 @@ class TrainPage(QWidget):
         ctrl_card = QFrame()
         ctrl_card.setObjectName("Card")
         ctrl_row = QHBoxLayout(ctrl_card)
-        ctrl_row.setContentsMargins(16, 12, 16, 12)
-        ctrl_row.setSpacing(10)
+        ctrl_row.setContentsMargins(12, 9, 12, 9)
+        ctrl_row.setSpacing(8)
 
-        self.start_btn = QPushButton("▶  Start LoRA Training")
+        self.start_btn = QPushButton("▶  Start Training")
         self.start_btn.setObjectName("PrimaryButton")
+        self.start_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.start_btn.clicked.connect(self.start_training)
         ctrl_row.addWidget(self.start_btn)
 
-        self.stop_save_btn = QPushButton("💾  Stop && Save")
+        self.stop_save_btn = QPushButton("💾 Stop && Save")
         self.stop_save_btn.setObjectName("SecondaryButton")
+        self.stop_save_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.stop_save_btn.setToolTip("Stops after the current step and saves the trained LoRA weights so far.")
         self.stop_save_btn.setEnabled(False)
         self.stop_save_btn.clicked.connect(self.stop_and_save_training)
         ctrl_row.addWidget(self.stop_save_btn)
 
-        self.stop_btn = QPushButton("■  Stop")
+        self.stop_btn = QPushButton("■ Stop")
         self.stop_btn.setObjectName("DangerButton")
+        self.stop_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.stop_btn.setToolTip("Stops immediately without saving final weights.")
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self.stop_training)
         ctrl_row.addWidget(self.stop_btn)
 
-        self.dry_run_check = QCheckBox("Practice / Dry-Run Mode")
+        self.dry_run_check = QCheckBox("Dry-Run Mode")
+        self.dry_run_check.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.dry_run_check.setToolTip(FIELD_EXPLANATIONS["dry_run"].plain_english)
         self.dry_run_check.toggled.connect(self._on_dry_run_toggled)
         ctrl_row.addWidget(self.dry_run_check)
 
-        ctrl_row.addStretch()
+        ctrl_row.addStretch(1)
 
-        self.open_out_btn = QPushButton("Open Output Folder")
+        self.open_out_btn = QPushButton("Output Folder")
         self.open_out_btn.setObjectName("SecondaryButton")
+        self.open_out_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.open_out_btn.clicked.connect(self._open_output_folder)
         ctrl_row.addWidget(self.open_out_btn)
         layout.addWidget(ctrl_card)
 
         kpi_row = QHBoxLayout()
-        kpi_row.setSpacing(12)
+        kpi_row.setSpacing(10)
         self.stage_card = MetricCard("Status", "Ready", "Waiting to start")
         self.progress_card = MetricCard("Progress", "0 / 0", "ETA: —")
-        self.loss_card = MetricCard("Training Loss", "—", "Lower is better (watch for steady drop)")
-        self.gpu_card = MetricCard("GPU & VRAM", "Idle", "Polls in background when visible")
+        self.loss_card = MetricCard("Training Loss", "—", "Lower is better")
+        self.gpu_card = MetricCard("GPU & VRAM", "Idle", "Polls in background")
 
-        kpi_row.addWidget(self.stage_card)
-        kpi_row.addWidget(self.progress_card)
-        kpi_row.addWidget(self.loss_card)
-        kpi_row.addWidget(self.gpu_card)
+        kpi_row.addWidget(self.stage_card, 1)
+        kpi_row.addWidget(self.progress_card, 1)
+        kpi_row.addWidget(self.loss_card, 1)
+        kpi_row.addWidget(self.gpu_card, 1)
         layout.addLayout(kpi_row)
 
         self.progress_bar = QProgressBar()
@@ -162,8 +170,57 @@ class TrainPage(QWidget):
         self.progress_bar.setFormat("Idle — 0%")
         layout.addWidget(self.progress_bar)
 
+        # Vertical splitter prevents chart / log overlap even at minimum window height (1040x700)
+        monitor_splitter = QSplitter(Qt.Orientation.Vertical)
+        monitor_splitter.setChildrenCollapsible(False)
+
+        top_monitor = QWidget()
+        top_monitor_lay = QVBoxLayout(top_monitor)
+        top_monitor_lay.setContentsMargins(0, 0, 0, 0)
+        top_monitor_lay.setSpacing(8)
+
         self.loss_chart = LossChartWidget()
-        layout.addWidget(self.loss_chart)
+        self.loss_chart.setMinimumHeight(105)
+        top_monitor_lay.addWidget(self.loss_chart, 1)
+
+        # Live Checkpoint Preview Gallery (appears automatically as preview samples arrive)
+        self.preview_gallery_card = QFrame()
+        self.preview_gallery_card.setObjectName("Card")
+        self.preview_gallery_card.setVisible(False)
+        pg_lay = QVBoxLayout(self.preview_gallery_card)
+        pg_lay.setContentsMargins(10, 6, 10, 6)
+        pg_lay.setSpacing(4)
+
+        pg_hdr_row = QHBoxLayout()
+        self.preview_gallery_hdr = QLabel("Live Checkpoint Previews (0)")
+        self.preview_gallery_hdr.setObjectName("SectionTitle")
+        pg_hdr_row.addWidget(self.preview_gallery_hdr, 1)
+        pg_hint = QLabel("Click any preview to open full-size")
+        pg_hint.setObjectName("MutedText")
+        pg_hdr_row.addWidget(pg_hint)
+        pg_lay.addLayout(pg_hdr_row)
+
+        pg_scroll = QScrollArea()
+        pg_scroll.setWidgetResizable(True)
+        pg_scroll.setFixedHeight(88)
+        pg_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        pg_inner = QWidget()
+        pg_inner.setStyleSheet("background: transparent;")
+        self.preview_strip_layout = QHBoxLayout(pg_inner)
+        self.preview_strip_layout.setContentsMargins(0, 0, 0, 0)
+        self.preview_strip_layout.setSpacing(8)
+        self.preview_strip_layout.addStretch()
+        pg_scroll.setWidget(pg_inner)
+        pg_lay.addWidget(pg_scroll)
+        self._preview_count = 0
+        top_monitor_lay.addWidget(self.preview_gallery_card)
+        monitor_splitter.addWidget(top_monitor)
+
+        log_container = QWidget()
+        log_container.setMinimumHeight(96)
+        log_col = QVBoxLayout(log_container)
+        log_col.setContentsMargins(0, 4, 0, 0)
+        log_col.setSpacing(6)
 
         log_header = QHBoxLayout()
         log_lbl = QLabel("Live Training Log")
@@ -171,16 +228,21 @@ class TrainPage(QWidget):
         log_header.addWidget(log_lbl)
         log_header.addStretch()
         clear_log_btn = QPushButton("Clear Log")
-        clear_log_btn.setObjectName("SecondaryButton")
+        clear_log_btn.setObjectName("CompactSecondary")
         clear_log_btn.clicked.connect(lambda: self.log_view.clear())
         log_header.addWidget(clear_log_btn)
-        layout.addLayout(log_header)
+        log_col.addLayout(log_header)
 
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
-        self.log_view.setMinimumHeight(130)
+        self.log_view.setMinimumHeight(64)
         self.log_view.setStyleSheet("font-family: Consolas, 'Cascadia Mono', monospace; font-size: 12px;")
-        layout.addWidget(self.log_view, 1)
+        log_col.addWidget(self.log_view, 1)
+        monitor_splitter.addWidget(log_container)
+
+        monitor_splitter.setStretchFactor(0, 3)
+        monitor_splitter.setStretchFactor(1, 2)
+        layout.addWidget(monitor_splitter, 1)
 
         # Background non-blocking GPU telemetry polling (ONLY runs when this page is visible!)
         self._gpu_polled.connect(self._apply_gpu_info)
@@ -405,6 +467,7 @@ class TrainPage(QWidget):
         self.config.save_json(self._temp_config_path)
 
         self.loss_chart.clear()
+        self._clear_preview_gallery()
         self.log_view.clear()
         self._stdout_buffer = ""
         self._last_line_was_cr = False
@@ -543,7 +606,12 @@ class TrainPage(QWidget):
         elif etype == "checkpoint":
             self._append_log(f"[Checkpoint Saved] Epoch {evt.get('epoch', '?')} → {evt.get('path', '')}")
         elif etype == "sample":
-            self._append_log(f"[Sample Preview] Epoch {evt.get('epoch', '?')} → {evt.get('path', '')}")
+            sample_path = str(evt.get("path", ""))
+            epoch_val = evt.get("epoch", "?")
+            prompt_txt = str(evt.get("prompt", ""))
+            self._append_log(f"[Sample Preview] Epoch {epoch_val} → {sample_path}")
+            if sample_path:
+                self.add_preview_thumbnail(Path(sample_path), epoch_label=f"Epoch {epoch_val}", prompt=prompt_txt)
         elif etype == "completed":
             out_dir = evt.get("output_dir", "")
             out_file = evt.get("output_file", "")
@@ -600,6 +668,63 @@ class TrainPage(QWidget):
             self.stage_card.set_metric("Exited", f"Process exited with code {exit_code}", PALETTE["danger"])
 
         self.refresh_preflight()
+
+    def _clear_preview_gallery(self) -> None:
+        while self.preview_strip_layout.count():
+            child = self.preview_strip_layout.takeAt(0)
+            if child.widget():
+                w = child.widget()
+                w.setParent(None)
+                w.deleteLater()
+        self.preview_strip_layout.addStretch()
+        self._preview_count = 0
+        self.preview_gallery_hdr.setText("Live Checkpoint Previews (0)")
+        self.preview_gallery_card.setVisible(False)
+
+    def add_preview_thumbnail(self, img_path: Path, epoch_label: str = "", prompt: str = "") -> None:
+        """Render a checkpoint preview image live in the Step 4 gallery strip."""
+        if not img_path.is_file():
+            return
+        reader = QImageReader(str(img_path))
+        reader.setAutoTransform(True)
+        sz = reader.size()
+        if sz.isValid() and sz.width() > 0 and sz.height() > 0:
+            reader.setScaledSize(sz.scaled(QSize(76, 76), Qt.AspectRatioMode.KeepAspectRatio))
+        img = reader.read()
+        if img.isNull():
+            return
+
+        tile = QFrame()
+        tile.setObjectName("SubCard")
+        t_lay = QVBoxLayout(tile)
+        t_lay.setContentsMargins(6, 5, 6, 5)
+        t_lay.setSpacing(3)
+
+        img_btn = QPushButton()
+        img_btn.setFlat(True)
+        img_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        img_btn.setFixedSize(62, 62)
+        img_btn.setIcon(QPixmap.fromImage(img))
+        img_btn.setIconSize(QSize(58, 58))
+        tip = f"{epoch_label}\n{prompt}\nClick to open full-size: {img_path.name}" if prompt else f"{epoch_label} — Click to open {img_path.name}"
+        img_btn.setToolTip(tip)
+        img_btn.setStyleSheet(
+            f"QPushButton {{ background: {PALETTE['bg_canvas']}; border: 1px solid {PALETTE['border']}; border-radius: 6px; padding: 0px; }}"
+            f"QPushButton:hover {{ border-color: {PALETTE['accent']}; }}"
+        )
+        img_btn.clicked.connect(lambda _c=False, p=img_path: QDesktopServices.openUrl(QUrl.fromLocalFile(str(p.resolve()))))
+        t_lay.addWidget(img_btn, 0, Qt.AlignmentFlag.AlignCenter)
+
+        cap = QLabel(epoch_label or img_path.stem)
+        cap.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        cap.setStyleSheet(f"font-size: 11px; font-weight: 600; color: {PALETTE['accent_soft']}; background: transparent;")
+        t_lay.addWidget(cap)
+
+        insert_pos = max(0, self.preview_strip_layout.count() - 1)
+        self.preview_strip_layout.insertWidget(insert_pos, tile)
+        self._preview_count += 1
+        self.preview_gallery_hdr.setText(f"Live Checkpoint Previews ({self._preview_count})")
+        self.preview_gallery_card.setVisible(True)
 
     def _open_output_folder(self) -> None:
         target = self._last_output_dir or self.config.project_output_path()

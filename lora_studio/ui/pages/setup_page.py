@@ -51,6 +51,7 @@ class SetupPage(QWidget):
         self._model_cards: Dict[ModelFamily, SelectableCard] = {}
         self._preset_cards: Dict[QualityPreset, SelectableCard] = {}
         self._rendered_modality: Modality | None = None
+        self._show_details: bool = False
         self._syncing_name: bool = False
         self._last_auto_trigger: str = config.trigger_word
         self._last_auto_speaker: str = config.speaker_name
@@ -66,21 +67,32 @@ class SetupPage(QWidget):
         container = QWidget()
         scroll.setWidget(container)
         layout = QVBoxLayout(container)
-        layout.setContentsMargins(28, 22, 28, 28)
-        layout.setSpacing(14)
+        layout.setContentsMargins(24, 18, 24, 20)
+        layout.setSpacing(10)
 
-        # Header
+        # Header + Expand Details toggle
+        hdr_row = QHBoxLayout()
+        hdr_col = QVBoxLayout()
+        hdr_col.setSpacing(2)
         title = QLabel("Step 1 — Project Name, Model & Guided Preset")
         title.setObjectName("PageTitle")
-        layout.addWidget(title)
+        hdr_col.addWidget(title)
 
         subtitle = QLabel(
-            "Name your LoRA project upfront, choose Image, Text (LLM), or Voice/Audio, select a base model, "
-            "and pick a preset. Your project name automatically syncs to Step 2's Dataset Builder and Step 4 outputs."
+            "Name your project and confirm your auto-detected GPU recipe — or expand details to compare every model and preset."
         )
         subtitle.setObjectName("PageSubtitle")
         subtitle.setWordWrap(True)
-        layout.addWidget(subtitle)
+        hdr_col.addWidget(subtitle)
+        hdr_row.addLayout(hdr_col, 1)
+
+        self.details_toggle_btn = QPushButton("Show Card Details ▾")
+        self.details_toggle_btn.setObjectName("SecondaryButton")
+        self.details_toggle_btn.setCheckable(True)
+        self.details_toggle_btn.setChecked(False)
+        self.details_toggle_btn.toggled.connect(self._on_details_toggled)
+        hdr_row.addWidget(self.details_toggle_btn, 0, Qt.AlignmentFlag.AlignTop)
+        layout.addLayout(hdr_row)
 
         # 1. Project Name Card (upfront naming synced to Builder + Outputs)
         name_heading = QLabel("1. Name Your LoRA Project")
@@ -90,8 +102,8 @@ class SetupPage(QWidget):
         name_card = QFrame()
         name_card.setObjectName("Card")
         name_lay = QVBoxLayout(name_card)
-        name_lay.setContentsMargins(16, 12, 16, 12)
-        name_lay.setSpacing(6)
+        name_lay.setContentsMargins(14, 10, 14, 10)
+        name_lay.setSpacing(4)
 
         exp = FIELD_EXPLANATIONS["project_name"]
         name_row = QHBoxLayout()
@@ -141,6 +153,7 @@ class SetupPage(QWidget):
                 body=f"Dataset: {mspec.dataset_hint}",
                 footer=f"Output: {mspec.output_hint}",
                 accent_hex=mspec.accent_hex,
+                compact=not self._show_details,
             )
             card.clicked.connect(self._on_modality_clicked)
             self._modality_cards[mod_id] = card
@@ -172,6 +185,7 @@ class SetupPage(QWidget):
                 body=f"{pspec.plain_english}\n\nWhen to pick this: {pspec.when_to_use}",
                 footer=" ",
                 accent_hex=pspec.accent_hex,
+                compact=not self._show_details,
             )
             card.clicked.connect(self._on_preset_clicked)
             self._preset_cards[preset_id] = card
@@ -266,6 +280,12 @@ class SetupPage(QWidget):
                 f"Auto-synced → Speaker: {self.config.speaker_name}  •  Builder Folder: {ds_base / slug}  •  Outputs: {out_path}"
             )
 
+    def _on_details_toggled(self, checked: bool) -> None:
+        self._show_details = checked
+        self.details_toggle_btn.setText("Hide Card Details ▴" if checked else "Show Card Details ▾")
+        for card in list(self._modality_cards.values()) + list(self._model_cards.values()) + list(self._preset_cards.values()):
+            card.set_details_visible(checked)
+
     def _rebuild_model_cards(self, modality: Modality) -> None:
         while self.model_row.count():
             child = self.model_row.takeAt(0)
@@ -286,6 +306,7 @@ class SetupPage(QWidget):
                 body=f"Best for: {spec.best_for}\n\n{spec.beginner_note}",
                 footer=f"Default model: {spec.default_repo_id}",
                 accent_hex=mod_spec.accent_hex,
+                compact=not self._show_details,
             )
             card.clicked.connect(self._on_model_clicked)
             self._model_cards[spec.id] = card

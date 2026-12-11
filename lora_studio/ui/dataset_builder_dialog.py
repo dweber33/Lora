@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
     QStackedWidget,
@@ -92,6 +93,7 @@ from lora_studio.core.presets import (
     get_preset_spec,
 )
 from lora_studio.core.text_dataset import TextExample, save_text_dataset
+from lora_studio.ui.theme import PALETTE
 from lora_studio.ui.widgets import SelectableCard
 
 
@@ -156,7 +158,7 @@ class CropPreviewWidget(QFrame):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         if self._pixmap is None or self._pixmap.isNull():
-            painter.setPen(QColor("#64748B"))
+            painter.setPen(QColor(PALETTE["text_muted"]))
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Select a photo\nto preview crop")
             return
 
@@ -692,7 +694,7 @@ class DatasetBuilderDialog(QDialog):
         hdr_col.addWidget(title)
 
         sub_txt = (
-            "Pick your voice goal, inspect the built-in 5-category phonetic script, and record studio-ready 16 kHz WAV clips right inside LoRA Studio."
+            "Pick your voice goal, inspect the built-in 5-category phonetic script, and record lossless native-rate WAV clips right inside LoRA Studio (resampled cleanly during training)."
             if modality == Modality.VOICE
             else "Tell LoRA Studio what you're trying to accomplish, follow the shot-by-shot blueprint, and prepare each training item interactively."
         )
@@ -1118,14 +1120,19 @@ class DatasetBuilderDialog(QDialog):
         meta_col.setSpacing(6)
 
         hdr_meta_row = QHBoxLayout()
+        hdr_meta_row.setSpacing(12)
         self.cur_photo_name = QLabel("No photo loaded")
+        self.cur_photo_name.setMinimumWidth(0)
         self.cur_photo_name.setStyleSheet("font-size: 14px; font-weight: 700; background: transparent;")
-        hdr_meta_row.addWidget(self.cur_photo_name, 1)
+        hdr_meta_row.addWidget(self.cur_photo_name)
 
         self.include_photo_check = QCheckBox("Include this photo")
+        self.include_photo_check.setToolTip("Include this photo when exporting your prepared dataset.")
+        self.include_photo_check.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.include_photo_check.setEnabled(False)
         self.include_photo_check.toggled.connect(self._on_include_toggled)
         hdr_meta_row.addWidget(self.include_photo_check)
+        hdr_meta_row.addStretch(1)
         meta_col.addLayout(hdr_meta_row)
 
         self.cur_photo_stats = QLabel("Click '+ Add Photos…' or '+ Add Folder…' above to begin.")
@@ -1138,22 +1145,23 @@ class DatasetBuilderDialog(QDialog):
         self.cur_photo_warnings.setStyleSheet("font-size: 11px; color: #FDE68A; background: transparent;")
         meta_col.addWidget(self.cur_photo_warnings)
 
-        # Crop Alignment Selector
+        # Crop Alignment Selector (compact labels so the right panel never overflows at default width)
         crop_row = QHBoxLayout()
-        crop_row.setSpacing(6)
-        crop_lbl = QLabel("Square Crop:")
+        crop_row.setSpacing(5)
+        crop_lbl = QLabel("Crop:")
         crop_lbl.setStyleSheet("font-size: 12px; font-weight: 600; color: #94A3B8;")
         crop_row.addWidget(crop_lbl)
 
         self._crop_btn_group = QButtonGroup(self)
         self._crop_buttons: Dict[str, QPushButton] = {}
-        for key, lbl in (
-            ("top", "Top-Weighted"),
-            ("center", "Center"),
-            ("bottom", "Bottom"),
-            ("none", "Full Frame (No Crop)"),
+        for key, lbl, tip in (
+            ("top", "Top", "Top-Weighted square crop (keeps heads & faces in frame on portraits)"),
+            ("center", "Center", "Centered square crop"),
+            ("bottom", "Bottom", "Bottom-Weighted square crop"),
+            ("none", "Full Frame", "Skip square cropping (keeps full standing legs & feet intact)"),
         ):
             btn = QPushButton(lbl)
+            btn.setToolTip(tip)
             btn.setCheckable(True)
             btn.setEnabled(False)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1530,7 +1538,7 @@ class DatasetBuilderDialog(QDialog):
         tp_top.addWidget(self.tp_state_badge)
         tp_lay.addLayout(tp_top)
 
-        self.tp_filename_lbl = QLabel("Target clip: clip_001.wav (16 kHz mono 16-bit PCM WAV • transcript auto-saved)")
+        self.tp_filename_lbl = QLabel("Target clip: clip_001.wav (native mic-rate mono 16-bit PCM WAV • transcript auto-saved)")
         self.tp_filename_lbl.setStyleSheet("font-size: 12px; color: #C4B5FD; font-weight: 600; background: transparent;")
         self.tp_filename_lbl.setWordWrap(True)
         tp_lay.addWidget(self.tp_filename_lbl)

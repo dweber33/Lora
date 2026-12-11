@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
+import os
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -21,8 +21,10 @@ from PySide6.QtWidgets import (
 from lora_studio import __app_name__, __version__
 from lora_studio.core.config import TrainingConfig, default_output_dir
 from lora_studio.core.presets import Modality, ModelFamily, QualityPreset, get_modality_spec
+from lora_studio.core.project_state import ProjectState
 from lora_studio.core.system_info import query_gpu_info
 from lora_studio.ui.dataset_builder_dialog import DatasetBuilderDialog
+from lora_studio.ui.export_dialog import ExportLoRADialog
 from lora_studio.ui.pages.dataset_page import DatasetPage
 from lora_studio.ui.pages.guide_page import GuidePage
 from lora_studio.ui.pages.projects_page import ProjectsPage
@@ -30,12 +32,18 @@ from lora_studio.ui.pages.settings_page import SettingsPage
 from lora_studio.ui.pages.setup_page import SetupPage
 from lora_studio.ui.pages.test_page import TestLoRAPage
 from lora_studio.ui.pages.train_page import TrainPage
+from lora_studio.ui.theme import PALETTE
 
 
 class MainWindow(QMainWindow):
     """Top-level native desktop window for LoRA Studio."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        restore_last_project: Optional[bool] = None,
+        app_state_path: Optional[Path] = None,
+    ) -> None:
         super().__init__()
         self.setWindowTitle(f"{__app_name__} v{__version__} — Guided Image, Text & Voice LoRA Trainer")
         self.resize(1280, 840)
@@ -46,6 +54,14 @@ class MainWindow(QMainWindow):
             ModelFamily.SDXL if (self.gpu_info.available and self.gpu_info.vram_total_gb >= 12.0) else ModelFamily.SD15
         )
         self.config = TrainingConfig.from_preset(default_model, QualityPreset.BEGINNER)
+        self._persist_enabled = (
+            restore_last_project
+            if restore_last_project is not None
+            else (app_state_path is not None or os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen")
+        )
+        self.project_state = ProjectState(self.config, app_state_path=app_state_path, parent=self)
+        if self._persist_enabled:
+            self.project_state.restore_last_project()
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -77,38 +93,29 @@ class MainWindow(QMainWindow):
         sb_layout.addSpacing(10)
 
         ws_hdr = QLabel("WORKSPACE")
-        ws_hdr.setStyleSheet(
-            "font-size: 10px; font-weight: 700; color: #64748B; letter-spacing: 0.8px; "
-            "padding-left: 6px; background: transparent;"
-        )
+        ws_hdr.setObjectName("SidebarSection")
         sb_layout.addWidget(ws_hdr)
 
         nav_labels = [
-            "◫  Projects && Stats",
+            "◫  Projects && LoRAs",
             "1.  Project && Preset",
             "2.  Dataset && Labels",
             "3.  Tuning && Advanced",
             "4.  Train && Monitor",
-            "5.  Try Your LoRA",
+            "5.  Evaluate && Export",
             "★  Learn && Setup",
         ]
         self._nav_buttons: List[QPushButton] = []
         for idx, text in enumerate(nav_labels):
             if idx == 1:
                 sb_layout.addSpacing(10)
-                step_hdr = QLabel("GUIDED WORKFLOW")
-                step_hdr.setStyleSheet(
-                    "font-size: 10px; font-weight: 700; color: #64748B; letter-spacing: 0.8px; "
-                    "padding-left: 6px; background: transparent;"
-                )
+                step_hdr = QLabel("PROJECT WORKSPACE")
+                step_hdr.setObjectName("SidebarSection")
                 sb_layout.addWidget(step_hdr)
             elif idx == 6:
                 sb_layout.addSpacing(10)
                 help_hdr = QLabel("HELP & ENGINE")
-                help_hdr.setStyleSheet(
-                    "font-size: 10px; font-weight: 700; color: #64748B; letter-spacing: 0.8px; "
-                    "padding-left: 6px; background: transparent;"
-                )
+                help_hdr.setObjectName("SidebarSection")
                 sb_layout.addWidget(help_hdr)
             btn = QPushButton(text)
             btn.setObjectName("NavButton")
@@ -127,7 +134,7 @@ class MainWindow(QMainWindow):
         gpu_layout.setSpacing(2)
 
         gpu_title = QLabel("HARDWARE")
-        gpu_title.setStyleSheet("font-size: 10px; font-weight: 700; color: #64748B; background: transparent;")
+        gpu_title.setObjectName("SidebarSection")
         gpu_layout.addWidget(gpu_title)
 
         gpu_name = self.gpu_info.name if self.gpu_info.available else "CPU Mode"
@@ -172,6 +179,7 @@ class MainWindow(QMainWindow):
         self.projects_page.resume_session_requested.connect(self.resume_builder_session)
         self.projects_page.load_config_requested.connect(self.load_run_config_into_studio)
         self.projects_page.try_lora_requested.connect(self.try_lora_in_playground)
+        self.projects_page.export_lora_requested.connect(self.open_export_dialog)
 
         self.setup_page.preset_applied.connect(self._sync_all_pages)
         self.setup_page.project_name_changed.connect(self._on_project_name_changed)
@@ -188,7 +196,9 @@ class MainWindow(QMainWindow):
         self.settings_page.next_requested.connect(lambda: self.select_page(4))
 
         self.train_page.jump_to_page.connect(self.select_page)
-        self.train_page.run_completed.connect(self.test_page.set_lora_path)
+        self.train_page.run_completed.connect(self._on_training_completed)
+        self.test_page.jump_to_page.connect(self.select_page)
+        self.test_page.export_lora_requested.connect(self.open_export_dialog)
         self.guide_page.environment_updated.connect(self.train_page.invalidate_env_cache)
 
         # Prevent Train and Try Your LoRA from launching two simultaneous GPU workers
@@ -245,40 +255,40 @@ class MainWindow(QMainWindow):
         default_model = (
             ModelFamily.SDXL if (self.gpu_info.available and self.gpu_info.vram_total_gb >= 12.0) else ModelFamily.SD15
         )
-        existing_output_dir = self.config.output_dir or default_output_dir()
-        fresh = TrainingConfig.from_preset(
-            default_model,
-            QualityPreset.BEGINNER,
-            project_name="new_lora_project",
-            trigger_word="ohwx_new_lora_project",
-            dataset_dir="",
-            output_dir=existing_output_dir,
-        )
-        fresh.speaker_name = "new_lora_project"
-        for field_name, val in asdict(fresh).items():
-            setattr(self.config, field_name, val)
+        self.project_state.new_project(default_model, preset=QualityPreset.BEGINNER, project_name="new_lora_project")
         self.setup_page.reset_auto_sync_tracking()
         self._sync_all_pages()
         self.select_page(1)
         self.setup_page.focus_project_name()
 
     def load_run_config_into_studio(self, config_path: str) -> bool:
-        """Reload a past run's config.json into Steps 1–4 and jump to Step 3 (Tuning & Advanced)."""
-        p = Path(config_path)
-        if not p.is_file():
+        """Reload a past run's config.json or project.json into the workspace and jump to Step 3."""
+        if not self.project_state.load_config_file(config_path, remember=self._persist_enabled):
             return False
-        loaded = TrainingConfig.load_json(p)
-        for field_name, val in asdict(loaded).items():
-            setattr(self.config, field_name, val)
         self.setup_page.reset_auto_sync_tracking()
         self._sync_all_pages()
         self.select_page(3)
         return True
 
     def try_lora_in_playground(self, lora_path: str) -> None:
-        """Open Step 5 (Try Your LoRA) pre-loaded with the selected trained adapter."""
+        """Open Step 5 (Evaluate & Export) pre-loaded with the selected trained adapter."""
         self.test_page.set_lora_path(lora_path)
         self.select_page(5)
+
+    def open_export_dialog(self, lora_path: str) -> None:
+        """Open the 1-Click Export dialog for the selected trained LoRA."""
+        dlg = ExportLoRADialog(
+            lora_path,
+            initial_dest=self.project_state.get_custom_export_dir(),
+            on_dest_saved=self.project_state.set_custom_export_dir if self._persist_enabled else None,
+            parent=self,
+        )
+        dlg.exec()
+
+    def _on_training_completed(self, output_path: str) -> None:
+        self.test_page.set_lora_path(output_path)
+        if self._persist_enabled:
+            self.project_state.save_current_project(remember=True)
 
     def resume_builder_session(self, modality_value: str, session_path: str) -> None:
         """Launch the Guided Dataset Builder straight into Stage 3 with a saved session restored."""
@@ -302,9 +312,12 @@ class MainWindow(QMainWindow):
         accepted = dlg.exec() == DatasetBuilderDialog.DialogCode.Accepted and dlg.result_data is not None
         if accepted and dlg.result_data is not None:
             if self.config.get_modality() != mod:
-                self.setup_page._on_modality_clicked(mod.value)
+                gpu_gb = self.gpu_info.vram_total_gb if self.gpu_info.available else 0.0
+                self.project_state.set_modality(mod, gpu_vram_gb=gpu_gb)
             self.dataset_page.apply_builder_result(dlg.result_data)
             self._sync_all_pages()
+            if self._persist_enabled:
+                self.project_state.save_current_project(remember=True)
             self.select_page(2)
         elif self.stack.currentIndex() == 0:
             self.projects_page.refresh_async()
@@ -329,6 +342,11 @@ class MainWindow(QMainWindow):
         self.train_page.schedule_preflight()
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        if self._persist_enabled and self.config.project_name.strip():
+            try:
+                self.project_state.save_current_project(remember=True)
+            except Exception:
+                pass
         self.train_page.shutdown()
         self.test_page.shutdown()
         self.projects_page.shutdown()

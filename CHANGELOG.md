@@ -2,6 +2,30 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.11.0] — 2026-12-11
+
+### Added
+- **Central `ProjectState` & Persistent `project.json` (`lora_studio/core/project_state.py`, `lora_studio/ui/main_window.py`):**
+  - Added reactive `ProjectState(QObject)` managing `TrainingConfig`, `project.json` persistence, and `~/.lora_studio/app_state.json` so LoRA Studio remembers and automatically reopens your last active project on launch.
+  - Added `"schema_version": 1` to `config.json`, `training_summary.json`, and `project.json` for long-term forward compatibility across releases.
+- **Live Checkpoint Preview Gallery on Step 4 (`lora_studio/ui/pages/train_page.py`):**
+  - Renders clickable preview image thumbnails (`Epoch 5`, `Final`, etc.) directly inside Step 4 as the worker emits `sample` events instead of only logging file paths.
+- **Evaluate & Export Loop — Epoch × Strength Grid, Training Advice & 1-Click Tool Export (`lora_studio/core/export_tools.py`, `lora_studio/ui/export_dialog.py`, `lora_studio/ui/pages/test_page.py`):**
+  - Added **Epoch Grid** mode on Step 5 to discover all saved checkpoints (`checkpoint-epoch-N` + Final) and run a sequential **Epoch × Strength (0.5 / 0.8 / 1.0)** visual comparison grid.
+  - Added an automatic **Next-Step Training Advice** banner analyzing convergence / late overfitting plus 1-click **`↺ Adjust Data`**, **`↺ Tune & Retrain`**, and **`Export LoRA…`** workspace loop actions.
+  - Added **`ExportLoRADialog`**: auto-detects local ComfyUI / Automatic1111 / Forge LoRA folders for 1-click Image `.safetensors` + trigger cheat-sheet copy, generates an **Ollama `Modelfile`** + `README_MODEL_CARD.md` for Text LoRAs, and exports a self-contained **`use_my_voice.py`** script for Voice LoRAs.
+- **Visual `"Your LoRAs"` Home Cards & Safe Recycle Bin Delete (`lora_studio/ui/pages/projects_page.py`, `lora_studio/core/project_tracker.py`):**
+  - Redesigned the top of Projects Home around visual **"Your LoRAs"** cards showing each project's sample preview thumbnail (or modality badge), model, trigger word, best loss, and 1-click **Try / Export / Retrain** buttons.
+  - Switched `delete_training_run()` from permanent `shutil.rmtree` to OS Recycle Bin deletion via **`send2trash`**.
+
+### Fixed & Polished
+- **Step 4 Minimum Size (1040×700) Layout Overlap & Button Clipping (`lora_studio/ui/pages/train_page.py`):** Placed the Loss Chart, Live Checkpoint Previews, and Live Training Log inside a vertical `QSplitter` with minimum heights and streamlined the control bar so nothing overlaps or truncates at 1040×700.
+- **Dataset Builder `"Include this photo"` Clipping (`lora_studio/ui/dataset_builder_dialog.py`):** Compacted Crop button labels (`Top`, `Center`, `Bottom`, `Full Frame`) and left-aligned `"Include this photo"` next to the filename so it never clips against the scrollbar at default dialog size (1120×790).
+- **WCAG AA Contrast & Design System (`lora_studio/ui/theme.py`, `lora_studio/ui/widgets.py`):** Upgraded muted text from `#64748B` (3.4:1) to `#94A3B8` (≥ 6.4:1 contrast on cards), added shared stylesheet objectNames (`#SidebarSection`, `#MutedText`, `#SuccessButton`, `#FilterChip`, `#CompactAction`, `#CompactSuccess`, `#CompactSecondary`, `#SubCard`) and shared `BadgePill`/`SectionHeader` primitives.
+- **Compact Above-the-Fold Step 1 (`lora_studio/ui/pages/setup_page.py`):** Added compact card mode with a **`Show Card Details ▾`** toggle so Project Name, Modality, Base Model, Guided Preset, and GPU Fit Banner all fit above the fold on 1280×840.
+- **Beginner-Friendly Copy:** Removed `python -m lora_studio.worker` jargon from Step 4's subtitle and updated Voice Builder copy from `"16 kHz WAV clips"` to `"lossless native-rate WAV clips (resampled cleanly during training)"`.
+- **Expanded Tests:** Added `tests/test_v011_workspace_and_eval.py` (**63 total tests**: 60 passing locally + 3 real CPU ML tests in CI).
+
 ## [0.10.0] — 2026-12-11
 
 ### Changed

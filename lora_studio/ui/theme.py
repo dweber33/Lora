@@ -5,18 +5,26 @@ PALETTE = {
     "bg_sidebar": "#0F172A",
     "bg_card": "#162033",
     "bg_card_hover": "#1D2A42",
+    "bg_subcard": "#0D1526",
     "bg_input": "#0F172A",
     "border": "#26344C",
+    "border_subtle": "#1E293B",
     "border_focus": "#3B82F6",
-    "text_primary": "#F1F5F9",
-    "text_secondary": "#94A3B8",
-    "text_muted": "#64748B",
+    "text_primary": "#F8FAFC",
+    "text_secondary": "#CBD5E1",
+    "text_muted": "#94A3B8",  # >= 6.4:1 WCAG AA contrast on bg_card & bg_canvas
     "accent": "#3B82F6",
     "accent_hover": "#2563EB",
+    "accent_soft": "#93C5FD",
     "success": "#10B981",
+    "success_hover": "#047857",
+    "success_soft": "#6EE7B7",
     "warning": "#F59E0B",
+    "warning_soft": "#FDE68A",
     "danger": "#EF4444",
+    "danger_soft": "#FCA5A5",
     "purple": "#8B5CF6",
+    "purple_soft": "#C4B5FD",
 }
 
 STYLESHEET = f"""
@@ -63,15 +71,30 @@ QLabel#PageSubtitle {{
 }}
 
 QLabel#SectionTitle {{
-    font-size: 15px;
+    font-size: 14px;
     font-weight: 600;
     color: {PALETTE['text_primary']};
     background: transparent;
 }}
 
+QLabel#SidebarSection {{
+    font-size: 11px;
+    font-weight: 700;
+    color: {PALETTE['text_muted']};
+    letter-spacing: 0.7px;
+    padding-left: 6px;
+    background: transparent;
+}}
+
 QLabel#HelperText {{
-    font-size: 12px;
-    color: {PALETTE['text_secondary']};
+    font-size: 11px;
+    color: {PALETTE['text_muted']};
+    background: transparent;
+}}
+
+QLabel#MutedText {{
+    font-size: 11px;
+    color: {PALETTE['text_muted']};
     background: transparent;
 }}
 
@@ -79,6 +102,12 @@ QFrame#Card {{
     background-color: {PALETTE['bg_card']};
     border: 1px solid {PALETTE['border']};
     border-radius: 12px;
+}}
+
+QFrame#SubCard {{
+    background-color: {PALETTE['bg_subcard']};
+    border: 1px solid {PALETTE['border']};
+    border-radius: 9px;
 }}
 
 QFrame#InfoBanner {{
@@ -144,7 +173,92 @@ QPushButton#PrimaryButton:hover {{
 
 QPushButton#PrimaryButton:disabled {{
     background-color: #1E3A5F;
-    color: #64748B;
+    color: {PALETTE['text_muted']};
+}}
+
+QPushButton#SuccessButton {{
+    background-color: #059669;
+    color: #FFFFFF;
+    border: 1px solid {PALETTE['success']};
+    border-radius: 8px;
+    padding: 8px 14px;
+    font-weight: 600;
+    font-size: 13px;
+}}
+
+QPushButton#SuccessButton:hover {{
+    background-color: {PALETTE['success_hover']};
+}}
+
+QPushButton#SuccessButton:disabled {{
+    background-color: #1E293B;
+    color: {PALETTE['text_muted']};
+    border-color: #334155;
+}}
+
+QPushButton#FilterChip {{
+    background-color: {PALETTE['bg_input']};
+    color: {PALETTE['text_secondary']};
+    border: 1px solid #334155;
+    border-radius: 7px;
+    padding: 4px 11px;
+    font-size: 11px;
+    font-weight: 600;
+}}
+
+QPushButton#FilterChip:checked {{
+    background-color: #1D4ED8;
+    color: #FFFFFF;
+    border-color: #60A5FA;
+}}
+
+QPushButton#CompactAction {{
+    background-color: #1E3A8A;
+    color: #EFF6FF;
+    border: 1px solid {PALETTE['accent']};
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-size: 11px;
+    font-weight: 600;
+}}
+
+QPushButton#CompactAction:hover {{
+    background-color: #1D4ED8;
+}}
+
+QPushButton#CompactAction:disabled {{
+    background-color: #1E293B;
+    color: {PALETTE['text_muted']};
+    border-color: #334155;
+}}
+
+QPushButton#CompactSuccess {{
+    background-color: #065F46;
+    color: #ECFDF5;
+    border: 1px solid {PALETTE['success']};
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-size: 11px;
+    font-weight: 600;
+}}
+
+QPushButton#CompactSuccess:hover {{
+    background-color: #047857;
+}}
+
+QPushButton#CompactSecondary {{
+    background-color: {PALETTE['bg_card']};
+    color: {PALETTE['text_secondary']};
+    border: 1px solid {PALETTE['border']};
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-size: 11px;
+    font-weight: 600;
+}}
+
+QPushButton#CompactSecondary:hover {{
+    background-color: {PALETTE['bg_card_hover']};
+    color: {PALETTE['text_primary']};
 }}
 
 QPushButton#SecondaryButton {{

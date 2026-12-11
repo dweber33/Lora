@@ -29,7 +29,7 @@ from lora_studio.ui.theme import PALETTE
 
 
 class SelectableCard(QFrame):
-    """Clickable option card with badge, plain-English copy, and highlighted selected state."""
+    """Clickable option card with badge, concise tagline, optional expandable details, and footer."""
 
     clicked = Signal(str)
 
@@ -42,22 +42,24 @@ class SelectableCard(QFrame):
         body: str,
         footer: str = "",
         accent_hex: str = "#3B82F6",
+        compact: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.key = key
         self._accent = accent_hex
         self._selected = False
+        self._compact = compact
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-        self.setMinimumWidth(240)
+        self.setMinimumWidth(220)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(15, 12, 15, 12)
-        layout.setSpacing(6)
+        layout.setContentsMargins(14, 10 if compact else 12, 14, 10 if compact else 12)
+        layout.setSpacing(4 if compact else 6)
 
         header = QVBoxLayout()
-        header.setSpacing(4)
+        header.setSpacing(3)
 
         badge_row = QHBoxLayout()
         badge_row.setSpacing(6)
@@ -67,45 +69,53 @@ class SelectableCard(QFrame):
         self.badge_label.setStyleSheet(
             f"background-color: rgba({r}, {g}, {b}, 38); color: {accent_hex}; "
             f"border: 1px solid rgba({r}, {g}, {b}, 110); border-radius: 9px; "
-            "padding: 2px 9px; font-size: 11px; font-weight: 600;"
+            "padding: 2px 8px; font-size: 11px; font-weight: 600;"
         )
         badge_row.addWidget(self.badge_label, 0, Qt.AlignmentFlag.AlignLeft)
         badge_row.addStretch()
         header.addLayout(badge_row)
 
         self.title_label = QLabel(title)
-        self.title_label.setStyleSheet("font-size: 15px; font-weight: 700; background: transparent;")
+        self.title_label.setStyleSheet("font-size: 14px; font-weight: 700; background: transparent;")
         self.title_label.setWordWrap(True)
         header.addWidget(self.title_label)
         layout.addLayout(header)
 
         self.subtitle_label = QLabel(subtitle)
         self.subtitle_label.setWordWrap(True)
-        self.subtitle_label.setStyleSheet("font-size: 13px; color: #E2E8F0; font-weight: 500; background: transparent;")
+        self.subtitle_label.setStyleSheet(
+            f"font-size: 12px; color: {PALETTE['text_secondary']}; font-weight: 500; background: transparent;"
+        )
         layout.addWidget(self.subtitle_label)
 
         self.body_label = QLabel(body)
         self.body_label.setWordWrap(True)
         self.body_label.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         self.body_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.MinimumExpanding)
-        self.body_label.setStyleSheet(f"font-size: 12px; color: {PALETTE['text_secondary']}; background: transparent;")
-        wrapped_h = self.body_label.heightForWidth(250)
-        if wrapped_h > 0:
-            self.body_label.setMinimumHeight(wrapped_h)
+        self.body_label.setStyleSheet(f"font-size: 11px; color: {PALETTE['text_muted']}; background: transparent;")
+        self._full_body_min_h = max(0, self.body_label.heightForWidth(250))
+        self.setToolTip(f"{title}\n{subtitle}\n\n{body}")
         layout.addWidget(self.body_label, 1)
 
         if footer:
             self.footer_label = QLabel(footer)
             self.footer_label.setWordWrap(True)
             self.footer_label.setStyleSheet(
-                "font-size: 11px; color: #93C5FD; background: transparent; padding-top: 6px;"
+                f"font-size: 11px; color: {PALETTE['accent_soft']}; background: transparent; padding-top: 4px;"
             )
             layout.addWidget(self.footer_label)
         else:
             layout.addStretch()
             self.footer_label = None
 
+        self.set_details_visible(not compact)
         self._apply_style()
+
+    def set_details_visible(self, visible: bool) -> None:
+        self._compact = not visible
+        self.body_label.setVisible(visible)
+        self.body_label.setMinimumHeight(self._full_body_min_h if visible else 0)
+        self.updateGeometry()
 
     def set_selected(self, selected: bool) -> None:
         self._selected = selected
@@ -132,26 +142,54 @@ class SelectableCard(QFrame):
         super().mousePressEvent(event)
 
 
+class BadgePill(QLabel):
+    """Shared pill badge using theme tokens instead of ad-hoc inline styling."""
+
+    def __init__(self, text: str, accent_hex: str = PALETTE["accent"], parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.set_accent(accent_hex)
+
+    def set_accent(self, accent_hex: str) -> None:
+        qcolor = QColor(accent_hex)
+        r, g, b = qcolor.red(), qcolor.green(), qcolor.blue()
+        self.setStyleSheet(
+            f"background-color: rgba({r}, {g}, {b}, 42); color: {accent_hex}; "
+            f"border: 1px solid rgba({r}, {g}, {b}, 140); border-radius: 7px; "
+            "padding: 2px 8px; font-size: 11px; font-weight: 700;"
+        )
+
+
+class SectionHeader(QLabel):
+    """Shared section heading using the central design system."""
+
+    def __init__(self, text: str, parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self.setObjectName("SectionTitle")
+
+
 class MetricCard(QFrame):
-    """Compact live metric tile for the Training Dashboard."""
+    """Compact live metric tile for dashboards."""
 
     def __init__(self, label: str, value: str = "—", subtext: str = "", parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("Card")
-        self.setMinimumHeight(88)
+        self.setMinimumHeight(82)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 10, 14, 12)
-        layout.setSpacing(3)
+        layout.setContentsMargins(12, 9, 12, 10)
+        layout.setSpacing(2)
 
         self.caption_label = QLabel(label)
         self.caption_label.setStyleSheet(
-            f"font-size: 11px; font-weight: 600; color: {PALETTE['text_secondary']}; "
+            f"font-size: 11px; font-weight: 600; color: {PALETTE['text_muted']}; "
             "text-transform: uppercase; background: transparent;"
         )
         layout.addWidget(self.caption_label)
 
         self.value_label = QLabel(value)
-        self.value_label.setStyleSheet("font-size: 20px; font-weight: 700; color: #F8FAFC; background: transparent;")
+        self.value_label.setStyleSheet(
+            f"font-size: 19px; font-weight: 700; color: {PALETTE['text_primary']}; background: transparent;"
+        )
         layout.addWidget(self.value_label)
 
         self.sub_label = QLabel(subtext)
@@ -227,7 +265,7 @@ class LossChartWidget(QFrame):
         if not self._points:
             painter.setPen(QColor("#26344C"))
             painter.drawRoundedRect(plot, 6, 6)
-            painter.setPen(QColor("#64748B"))
+            painter.setPen(QColor(PALETTE["text_muted"]))
             painter.setFont(QFont("Segoe UI", 10))
             painter.drawText(
                 plot,

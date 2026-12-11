@@ -181,6 +181,8 @@ class TrainingRunRecord:
     size_bytes: int
     timestamp: str
     config_path: Optional[Path]
+    trigger_word: str = ""
+    speaker_name: str = ""
     sample_images: List[Path] = field(default_factory=list)
 
 
@@ -345,7 +347,7 @@ def _parse_run_dir(run_dir: Path) -> Optional[TrainingRunRecord]:
     if isinstance(ckpts_list, list):
         ckpt_count = len(ckpts_list)
     else:
-        ckpt_count = sum(1 for p in run_dir.iterdir() if p.is_dir() and p.name.startswith("checkpoint_"))
+        ckpt_count = sum(1 for p in run_dir.iterdir() if p.is_dir() and p.name.startswith(("checkpoint_", "checkpoint-")))
 
     # Locate real LoRA artifact (.safetensors or adapter_model.safetensors)
     output_file: Optional[Path] = None
@@ -416,6 +418,8 @@ def _parse_run_dir(run_dir: Path) -> Optional[TrainingRunRecord]:
         size_bytes=_dir_size_bytes(run_dir),
         timestamp=timestamp,
         config_path=config_file if config_file.is_file() else None,
+        trigger_word=str(summary.get("trigger_word") or cfg.get("trigger_word") or ""),
+        speaker_name=str(cfg.get("speaker_name") or ""),
         sample_images=sample_images,
     )
 
@@ -585,11 +589,16 @@ def scan_dashboard_snapshot(
 
 
 def delete_training_run(run_dir: Path) -> bool:
-    """Safely delete a verified LoRA Studio run directory (must contain config.json or training_summary.json)."""
+    """Safely send a verified LoRA Studio run directory to the OS Recycle Bin (fallback: rmtree)."""
     target = Path(run_dir)
     if not target.is_dir():
         return False
     if not ((target / "config.json").is_file() or (target / "training_summary.json").is_file()):
         return False
-    shutil.rmtree(target)
+    try:
+        from send2trash import send2trash
+
+        send2trash(str(target.resolve()))
+    except Exception:
+        shutil.rmtree(target)
     return True

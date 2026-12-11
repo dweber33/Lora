@@ -18,6 +18,9 @@ from lora_studio.core.presets import (
 )
 
 
+CONFIG_SCHEMA_VERSION = 1
+
+
 def default_output_dir() -> str:
     """Return a stable, CWD-independent default output folder inside the user's home directory."""
     return str(Path.home() / "LoRA_Studio_Outputs")
@@ -575,7 +578,9 @@ class TrainingConfig:
         return issues
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        data["schema_version"] = CONFIG_SCHEMA_VERSION
+        return data
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "TrainingConfig":

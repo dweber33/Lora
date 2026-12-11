@@ -7,20 +7,23 @@ import sys
 import tempfile
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QProcess, QProcessEnvironment, Qt, QUrl
-from PySide6.QtGui import QDesktopServices, QPixmap
+from PySide6.QtCore import QProcess, QProcessEnvironment, QSize, Qt, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QImageReader, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QSlider,
     QStackedWidget,
     QVBoxLayout,
@@ -28,6 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from lora_studio.core.config import TrainingConfig
+from lora_studio.core.export_tools import CheckpointEntry, analyze_training_advice, discover_run_checkpoints
 from lora_studio.core.inference import InferenceRequest, resolve_lora_run_metadata
 from lora_studio.core.presets import Modality, ModelFamily, get_model_spec
 from lora_studio.core.trainer import parse_event_line
@@ -35,7 +39,10 @@ from lora_studio.ui.theme import PALETTE
 
 
 class TestLoRAPage(QWidget):
-    """Step 5: Test any trained Image, Text, or Voice LoRA side-by-side against the base model."""
+    """Step 5: Evaluate & Export — Base vs LoRA comparison, Epoch × Strength grid, next-step advice & 1-click export."""
+
+    jump_to_page = Signal(int)
+    export_lora_requested = Signal(str)
 
     def __init__(self, config: TrainingConfig, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -47,22 +54,65 @@ class TestLoRAPage(QWidget):
         self._last_base_audio: Optional[Path] = None
         self._detected_run_meta: Optional[Dict[str, Any]] = None
         self._gpu_busy_checker: Optional[Callable[[], str]] = None
+        self._grid_mode: bool = False
+        self._grid_queue: List[Tuple[CheckpointEntry, float]] = []
+        self._grid_active_job: Optional[Tuple[CheckpointEntry, float]] = None
+        self._grid_total_jobs: int = 0
+        self._grid_cells: Dict[Tuple[str, float], QLabel] = {}
+        self._discovered_checkpoints: List[CheckpointEntry] = []
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(28, 22, 28, 22)
-        layout.setSpacing(14)
+        layout.setContentsMargins(24, 18, 24, 18)
+        layout.setSpacing(10)
 
-        title = QLabel("Step 5 — Try Your LoRA (Base vs LoRA Comparison)")
+        hdr_row = QHBoxLayout()
+        hdr_col = QVBoxLayout()
+        hdr_col.setSpacing(2)
+        title = QLabel("Step 5 — Evaluate & Export Your LoRA")
         title.setObjectName("PageTitle")
-        layout.addWidget(title)
+        hdr_col.addWidget(title)
 
         subtitle = QLabel(
-            "Test your trained LoRA right inside LoRA Studio! Compare outputs side-by-side against the base model "
-            "and dial in your ideal LoRA Strength before exporting to ComfyUI, Ollama, or Whisper."
+            "Compare Base vs LoRA side-by-side or run an Epoch × Strength grid to pick your best checkpoint, then export straight to your tools."
         )
         subtitle.setObjectName("PageSubtitle")
         subtitle.setWordWrap(True)
-        layout.addWidget(subtitle)
+        hdr_col.addWidget(subtitle)
+        hdr_row.addLayout(hdr_col, 1)
+
+        # Workspace Loop & 1-Click Export Buttons
+        loop_row = QHBoxLayout()
+        loop_row.setSpacing(6)
+        adj_data_btn = QPushButton("↺ Adjust Data")
+        adj_data_btn.setObjectName("SecondaryButton")
+        adj_data_btn.setToolTip("Jump back to Step 2 to refine captions, photos, or voice clips")
+        adj_data_btn.clicked.connect(lambda: self.jump_to_page.emit(2))
+        loop_row.addWidget(adj_data_btn)
+
+        retrain_btn = QPushButton("↺ Tune && Retrain")
+        retrain_btn.setObjectName("SecondaryButton")
+        retrain_btn.setToolTip("Jump back to Step 3 to adjust rank, learning rate, or epochs")
+        retrain_btn.clicked.connect(lambda: self.jump_to_page.emit(3))
+        loop_row.addWidget(retrain_btn)
+
+        self.export_btn = QPushButton("Export LoRA…")
+        self.export_btn.setObjectName("SuccessButton")
+        self.export_btn.setToolTip("Copy to ComfyUI / Forge / A1111, generate an Ollama Modelfile, or export a Voice script")
+        self.export_btn.clicked.connect(self._on_export_clicked)
+        loop_row.addWidget(self.export_btn)
+        hdr_row.addLayout(loop_row)
+        layout.addLayout(hdr_row)
+
+        # Next-Step Training Advice Banner
+        self.advice_banner = QFrame()
+        self.advice_banner.setObjectName("InfoBanner")
+        adv_lay = QHBoxLayout(self.advice_banner)
+        adv_lay.setContentsMargins(14, 8, 14, 8)
+        self.advice_lbl = QLabel()
+        self.advice_lbl.setWordWrap(True)
+        self.advice_lbl.setStyleSheet(f"font-size: 12px; color: {PALETTE['text_secondary']}; background: transparent;")
+        adv_lay.addWidget(self.advice_lbl, 1)
+        layout.addWidget(self.advice_banner)
 
         # Controls card
         cfg_card = QFrame()
@@ -122,18 +172,35 @@ class TestLoRAPage(QWidget):
         self.audio_row_widget.setVisible(False)
         cfg_col.addWidget(self.audio_row_widget)
 
-        # Strength slider + Compare toggle + Run button
+        # Strength slider + Compare / Epoch×Strength Grid toggle + Run button
         action_row = QHBoxLayout()
-        action_row.setSpacing(10)
+        action_row.setSpacing(8)
+
+        self.mode_single_btn = QPushButton("Base vs LoRA")
+        self.mode_single_btn.setObjectName("FilterChip")
+        self.mode_single_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.mode_single_btn.setCheckable(True)
+        self.mode_single_btn.setChecked(True)
+        self.mode_single_btn.clicked.connect(lambda: self.set_eval_mode(False))
+        action_row.addWidget(self.mode_single_btn)
+
+        self.mode_grid_btn = QPushButton("Epoch Grid")
+        self.mode_grid_btn.setObjectName("FilterChip")
+        self.mode_grid_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.mode_grid_btn.setCheckable(True)
+        self.mode_grid_btn.setChecked(False)
+        self.mode_grid_btn.setToolTip("Epoch × Strength Grid: compare saved checkpoints side-by-side at Strengths 0.5, 0.8, and 1.0")
+        self.mode_grid_btn.clicked.connect(lambda: self.set_eval_mode(True))
+        action_row.addWidget(self.mode_grid_btn)
 
         self.strength_lbl = QLabel("Strength: 0.85")
-        self.strength_lbl.setFixedWidth(96)
+        self.strength_lbl.setFixedWidth(92)
         action_row.addWidget(self.strength_lbl)
 
         self.strength_slider = QSlider(Qt.Orientation.Horizontal)
         self.strength_slider.setRange(0, 150)
         self.strength_slider.setValue(85)
-        self.strength_slider.setFixedWidth(120)
+        self.strength_slider.setFixedWidth(108)
         self.strength_slider.valueChanged.connect(
             lambda v: self.strength_lbl.setText(f"Strength: {v / 100.0:.2f}")
         )
@@ -241,6 +308,28 @@ class TestLoRAPage(QWidget):
         tts_lay.addStretch()
         self.out_stack.addWidget(tts_card)
 
+        # 3: Epoch × Strength visual evaluation grid (Image LoRAs)
+        grid_card = QFrame()
+        grid_card.setObjectName("Card")
+        grid_outer = QVBoxLayout(grid_card)
+        grid_outer.setContentsMargins(14, 12, 14, 12)
+        grid_outer.setSpacing(8)
+
+        self.grid_hdr_lbl = QLabel("Epoch × Strength Evaluation Grid")
+        self.grid_hdr_lbl.setObjectName("SectionTitle")
+        grid_outer.addWidget(self.grid_hdr_lbl)
+
+        grid_scroll = QScrollArea()
+        grid_scroll.setWidgetResizable(True)
+        grid_inner = QWidget()
+        grid_inner.setStyleSheet("background: transparent;")
+        self.eval_grid_layout = QGridLayout(grid_inner)
+        self.eval_grid_layout.setContentsMargins(0, 0, 0, 0)
+        self.eval_grid_layout.setSpacing(10)
+        grid_scroll.setWidget(grid_inner)
+        grid_outer.addWidget(grid_scroll, 1)
+        self.out_stack.addWidget(grid_card)
+
         layout.addWidget(self.out_stack, 1)
         self.refresh_from_config()
 
@@ -258,7 +347,8 @@ class TestLoRAPage(QWidget):
         img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         img_lbl.setMinimumHeight(320)
         img_lbl.setStyleSheet(
-            "background-color: #0B1120; border: 1px solid #26344C; border-radius: 8px; color: #64748B;"
+            f"background-color: {PALETTE['bg_canvas']}; border: 1px solid {PALETTE['border']}; "
+            f"border-radius: 8px; color: {PALETTE['text_muted']};"
         )
         col.addWidget(img_lbl, 1)
         return card, img_lbl
@@ -306,37 +396,78 @@ class TestLoRAPage(QWidget):
 
         self.prompt_row_widget.setVisible(not is_whisper)
         self.audio_row_widget.setVisible(is_whisper)
-        self.strength_lbl.setVisible(mod == Modality.IMAGE)
-        self.strength_slider.setVisible(mod == Modality.IMAGE)
+        is_img = mod == Modality.IMAGE
+        self.mode_single_btn.setVisible(is_img)
+        self.mode_grid_btn.setVisible(is_img)
+        if not is_img and self._grid_mode:
+            self._grid_mode = False
+            self.mode_single_btn.setChecked(True)
+            self.mode_grid_btn.setChecked(False)
+        self.strength_lbl.setVisible(is_img and not self._grid_mode)
+        self.strength_slider.setVisible(is_img and not self._grid_mode)
+        self.compare_check.setVisible(not self._grid_mode)
         self.use_4bit_check.setVisible(mspec.supports_qlora or mod == Modality.TEXT)
         self.use_4bit_check.setChecked(bool(eff["use_4bit_qlora"]))
 
+        lora_txt = self.lora_path_edit.text().strip()
+        self._discovered_checkpoints = discover_run_checkpoints(lora_txt) if lora_txt else []
+        self._refresh_advice_banner(lora_txt)
+
         if eff.get("config_path"):
             q_note = " • 4-Bit NF4" if eff["use_4bit_qlora"] else ""
-            self.detected_meta_lbl.setStyleSheet("font-size: 11px; color: #6EE7B7; background: transparent;")
+            ck_note = f" • {len(self._discovered_checkpoints)} checkpoint(s) found" if self._discovered_checkpoints else ""
+            self.detected_meta_lbl.setStyleSheet(f"font-size: 11px; color: {PALETTE['success_soft']}; background: transparent;")
             self.detected_meta_lbl.setText(
-                f"✓ Auto-detected from run config.json: {mspec.short_name} ({eff['base_model']}){q_note}"
+                f"✓ Auto-detected from run config.json: {mspec.short_name} ({eff['base_model']}){q_note}{ck_note}"
             )
         else:
             q_note = " • 4-Bit NF4" if eff["use_4bit_qlora"] else ""
-            self.detected_meta_lbl.setStyleSheet("font-size: 11px; color: #94A3B8; background: transparent;")
+            self.detected_meta_lbl.setStyleSheet(f"font-size: 11px; color: {PALETTE['text_muted']}; background: transparent;")
             self.detected_meta_lbl.setText(
                 f"Using active Step 1 model: {mspec.short_name} ({eff['base_model']}){q_note} "
                 "(browse to a run folder with config.json to auto-detect older LoRAs)"
             )
 
-        if mod == Modality.IMAGE:
-            self.out_stack.setCurrentIndex(0)
+        if is_img:
+            self.out_stack.setCurrentIndex(3 if self._grid_mode else 0)
             self.prompt_label.setText("Image Prompt:")
+            self.run_btn.setText("▶  Run Epoch × Strength Grid" if self._grid_mode else "▶  Test LoRA")
             tw = eff.get("trigger_word") or self.config.trigger_word
             if not self.prompt_edit.text().strip() and tw:
                 self.prompt_edit.setText(f"{tw}, warm natural lighting, sharp focus")
         elif mod == Modality.TEXT or is_whisper:
             self.out_stack.setCurrentIndex(1)
             self.prompt_label.setText("Chat Prompt:")
+            self.run_btn.setText("▶  Test LoRA")
         else:
             self.out_stack.setCurrentIndex(2)
             self.prompt_label.setText("Sentence to Speak:")
+            self.run_btn.setText("▶  Test LoRA")
+
+    def set_eval_mode(self, grid_mode: bool) -> None:
+        self._grid_mode = grid_mode
+        self.mode_single_btn.setChecked(not grid_mode)
+        self.mode_grid_btn.setChecked(grid_mode)
+        self.refresh_from_config()
+
+    def _refresh_advice_banner(self, lora_path: str) -> None:
+        adv = analyze_training_advice(lora_path or None)
+        banner_name = {"ok": "SuccessBanner", "warn": "WarningBanner"}.get(adv["status"], "InfoBanner")
+        self.advice_banner.setObjectName(banner_name)
+        self.advice_banner.style().unpolish(self.advice_banner)
+        self.advice_banner.style().polish(self.advice_banner)
+        self.advice_lbl.setText(f"<b>{adv['headline']}:</b> {adv['advice']}")
+
+    def _on_export_clicked(self) -> None:
+        path = self.lora_path_edit.text().strip()
+        if not path or not Path(path).exists():
+            QMessageBox.information(
+                self,
+                "Select a Trained LoRA First",
+                "Browse to a trained .safetensors file or adapter folder first, then click Export LoRA…",
+            )
+            return
+        self.export_lora_requested.emit(path)
 
     def _browse_lora_file(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -403,21 +534,111 @@ class TestLoRAPage(QWidget):
             QMessageBox.information(
                 self,
                 "Select a Trained LoRA",
-                "Browse to a trained .safetensors file or adapter folder first (or enable Practice / Dry-Run).",
+                "Browse to a trained .safetensors file or adapter folder first (or enable Dry-Run).",
             )
             return
 
+        if self._grid_mode:
+            self._start_epoch_strength_grid(lora_path, dry=dry)
+            return
+
+        self._grid_queue = []
+        self._grid_active_job = None
         run_id = uuid.uuid4().hex[:8]
         tmp_dir = Path(tempfile.gettempdir()) / "lora_studio_infer" / run_id
         tmp_dir.mkdir(parents=True, exist_ok=True)
 
         req = self.build_inference_request(tmp_dir)
-        req_file = req.save_json(tmp_dir / "infer_request.json")
+        self._launch_inference_request(req, tmp_dir)
 
+    def _start_epoch_strength_grid(self, lora_path: str, *, dry: bool) -> None:
+        """Build and run a sequential Epoch × Strength evaluation grid."""
+        checkpoints = list(self._discovered_checkpoints[:3])
+        if not checkpoints:
+            checkpoints = [
+                CheckpointEntry(
+                    label="Final",
+                    epoch=self.config.epochs,
+                    path=Path(lora_path) if lora_path else Path("dry_run_final"),
+                    is_final=True,
+                )
+            ]
+        strengths = [0.5, 0.8, 1.0]
+
+        while self.eval_grid_layout.count():
+            child = self.eval_grid_layout.takeAt(0)
+            if child.widget():
+                w = child.widget()
+                w.setParent(None)
+                w.deleteLater()
+        self._grid_cells.clear()
+
+        # Column headers = Strengths
+        corner = QLabel("Checkpoint \\ Strength")
+        corner.setStyleSheet(f"font-size: 11px; font-weight: 700; color: {PALETTE['text_muted']};")
+        self.eval_grid_layout.addWidget(corner, 0, 0)
+        for col_idx, strength in enumerate(strengths, start=1):
+            sh = QLabel(f"Strength {strength:.1f}")
+            sh.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            sh.setStyleSheet(f"font-size: 12px; font-weight: 700; color: {PALETTE['accent_soft']};")
+            self.eval_grid_layout.addWidget(sh, 0, col_idx)
+
+        self._grid_queue = []
+        for row_idx, ck in enumerate(checkpoints, start=1):
+            rlbl = QLabel(ck.label)
+            rlbl.setStyleSheet(f"font-size: 12px; font-weight: 700; color: {PALETTE['text_primary']};")
+            self.eval_grid_layout.addWidget(rlbl, row_idx, 0)
+            for col_idx, strength in enumerate(strengths, start=1):
+                cell = QLabel("Queued…")
+                cell.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                cell.setMinimumSize(140, 140)
+                cell.setStyleSheet(
+                    f"background-color: {PALETTE['bg_canvas']}; border: 1px solid {PALETTE['border']}; "
+                    f"border-radius: 8px; color: {PALETTE['text_muted']}; font-size: 11px;"
+                )
+                self.eval_grid_layout.addWidget(cell, row_idx, col_idx)
+                self._grid_cells[(ck.label, strength)] = cell
+                self._grid_queue.append((ck, strength))
+
+        self._grid_total_jobs = len(self._grid_queue)
+        self.grid_hdr_lbl.setText(
+            f"Epoch × Strength Grid ({len(checkpoints)} checkpoint(s) × {len(strengths)} strengths)"
+        )
+        self.out_stack.setCurrentIndex(3)
+        self._dispatch_next_grid_job()
+
+    def _dispatch_next_grid_job(self) -> None:
+        if not self._grid_queue:
+            self._grid_active_job = None
+            self.run_btn.setEnabled(True)
+            self.cancel_btn.setEnabled(False)
+            self.status_lbl.setText("Done ✓ — Compare every Epoch × Strength cell above to pick your best checkpoint.")
+            return
+
+        ck, strength = self._grid_queue.pop(0)
+        self._grid_active_job = (ck, strength)
+        done_so_far = self._grid_total_jobs - len(self._grid_queue)
+        cell = self._grid_cells.get((ck.label, strength))
+        if cell is not None:
+            cell.setText(f"Rendering\n{ck.label} @ {strength:.1f}…")
+
+        run_id = uuid.uuid4().hex[:8]
+        tmp_dir = Path(tempfile.gettempdir()) / "lora_studio_infer" / f"grid_{run_id}"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        req = self.build_inference_request(tmp_dir)
+        req.lora_path = str(ck.path)
+        req.lora_strength = strength
+        req.compare_base = False
+        self.status_lbl.setText(f"Grid {done_so_far}/{self._grid_total_jobs}: {ck.label} @ strength {strength:.1f}…")
+        self._launch_inference_request(req, tmp_dir)
+
+    def _launch_inference_request(self, req: InferenceRequest, tmp_dir: Path) -> None:
+        req_file = req.save_json(tmp_dir / "infer_request.json")
         self._stdout_buffer = ""
         self.run_btn.setEnabled(False)
         self.cancel_btn.setEnabled(True)
-        self.status_lbl.setText("Running isolated inference worker...")
+        if self._grid_active_job is None:
+            self.status_lbl.setText("Running isolated inference worker...")
 
         proc = QProcess(self)
         proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
@@ -435,6 +656,8 @@ class TestLoRAPage(QWidget):
         proc.start(sys.executable, ["-u", "-m", "lora_studio.worker", "--infer", str(req_file)])
 
     def cancel_test(self) -> None:
+        self._grid_queue.clear()
+        self._grid_active_job = None
         if self._process is not None and self._process.state() != QProcess.ProcessState.NotRunning:
             self._process.kill()
             self.status_lbl.setText("Cancelled inference worker — GPU VRAM released.")
@@ -459,6 +682,21 @@ class TestLoRAPage(QWidget):
             self.status_lbl.setText(f"Error: {evt.get('message', '')}")
         elif etype == "infer_result":
             mod = evt.get("modality")
+            if mod == "image" and self._grid_active_job is not None:
+                ck, strength = self._grid_active_job
+                lora_p = evt.get("lora_image", "")
+                cell = self._grid_cells.get((ck.label, strength))
+                if cell is not None and lora_p and Path(lora_p).exists():
+                    reader = QImageReader(lora_p)
+                    reader.setAutoTransform(True)
+                    sz = reader.size()
+                    if sz.isValid() and sz.width() > 0 and sz.height() > 0:
+                        reader.setScaledSize(sz.scaled(QSize(160, 160), Qt.AspectRatioMode.KeepAspectRatio))
+                    img = reader.read()
+                    if not img.isNull():
+                        cell.setPixmap(QPixmap.fromImage(img))
+                        cell.setToolTip(f"{ck.label} @ strength {strength:.1f}\n{lora_p}")
+                return
             if mod == "image":
                 self.out_stack.setCurrentIndex(0)
                 lora_p = evt.get("lora_image", "")
@@ -497,6 +735,8 @@ class TestLoRAPage(QWidget):
         if proc is not self._process:
             return
         self._process = None
+        self._grid_queue.clear()
+        self._grid_active_job = None
         self.run_btn.setEnabled(True)
         self.cancel_btn.setEnabled(False)
         self.status_lbl.setText(f"Worker launch failed ({err}): {proc.errorString()}")
@@ -508,6 +748,9 @@ class TestLoRAPage(QWidget):
             self._handle_line(self._stdout_buffer)
             self._stdout_buffer = ""
         self._process = None
+        if self._grid_active_job is not None:
+            self._dispatch_next_grid_job()
+            return
         self.run_btn.setEnabled(True)
         self.cancel_btn.setEnabled(False)
 

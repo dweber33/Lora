@@ -62,6 +62,7 @@ def _save_run_metadata(
     out_dir.mkdir(parents=True, exist_ok=True)
     config.save_json(out_dir / "config.json")
     summary = {
+        "schema_version": 1,
         "project_name": config.project_name,
         "modality": config.modality,
         "model_family": config.model_family,
