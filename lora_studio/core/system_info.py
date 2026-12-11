@@ -1,4 +1,4 @@
-"""Hardware, GPU VRAM, and ML dependency inspection utilities."""
+"""Hardware, GPU VRAM, and multi-modal ML dependency inspection utilities."""
 
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Dict, Optional
 
 import psutil
+
+from lora_studio.core.presets import Modality
 
 
 @dataclass
@@ -49,10 +51,19 @@ class EnvironmentStatus:
     packages: Dict[str, Optional[str]] = field(default_factory=dict)
     cuda_torch_ready: bool = False
 
+    def ready_for_modality(self, modality: Modality) -> bool:
+        base = ("torch", "peft", "transformers", "accelerate", "safetensors")
+        if not all(self.packages.get(pkg) is not None for pkg in base):
+            return False
+        if modality == Modality.IMAGE:
+            return self.packages.get("diffusers") is not None
+        if modality == Modality.VOICE:
+            return True  # stdlib wave + transformers/peft works; soundfile adds FLAC/MP3 support
+        return True
+
     @property
     def ml_packages_installed(self) -> bool:
-        required = ("torch", "diffusers", "peft", "transformers", "accelerate", "safetensors")
-        return all(self.packages.get(pkg) is not None for pkg in required)
+        return self.ready_for_modality(Modality.IMAGE)
 
 
 def query_gpu_info() -> GpuInfo:
@@ -110,7 +121,7 @@ def get_package_version(name: str) -> Optional[str]:
 
 
 def inspect_environment(check_path: Path | None = None) -> EnvironmentStatus:
-    """Inspect Python, GPU, RAM, disk space, and ML package readiness."""
+    """Inspect Python, GPU, RAM, disk space, and multi-modal ML package readiness."""
     target = check_path or Path.cwd()
     ram_total_gb = psutil.virtual_memory().total / (1024**3)
     try:
@@ -128,6 +139,8 @@ def inspect_environment(check_path: Path | None = None) -> EnvironmentStatus:
         "transformers",
         "accelerate",
         "safetensors",
+        "soundfile",
+        "bitsandbytes",
     ]
     packages = {pkg: get_package_version(pkg) for pkg in tracked}
     torch_ver = packages.get("torch") or ""

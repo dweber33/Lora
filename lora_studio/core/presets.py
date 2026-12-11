@@ -1,16 +1,31 @@
-"""Guided model definitions and training presets with plain-English explanations."""
+"""Guided modality, model, and preset definitions for Image, Text (LLM), and Voice LoRAs."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Dict, Tuple
+from typing import Dict, List, Tuple
+
+
+class Modality(str, Enum):
+    IMAGE = "image"
+    TEXT = "text"
+    VOICE = "voice"
 
 
 class ModelFamily(str, Enum):
+    # Image generation models
     SD15 = "sd15"
     SDXL = "sdxl"
     FLUX = "flux"
+    # Text / LLM models
+    QWEN25_3B = "qwen25_3b"
+    LLAMA32_3B = "llama32_3b"
+    QWEN25_7B = "qwen25_7b"
+    # Voice / Audio models
+    WHISPER_SMALL = "whisper_small"
+    SPEECHT5_TTS = "speecht5_tts"
+    ORPHEUS_3B = "orpheus_3b"
 
 
 class QualityPreset(str, Enum):
@@ -20,12 +35,27 @@ class QualityPreset(str, Enum):
 
 
 @dataclass(frozen=True)
+class ModalitySpec:
+    id: Modality
+    name: str
+    short_name: str
+    tagline: str
+    dataset_hint: str
+    output_hint: str
+    accent_hex: str
+
+
+@dataclass(frozen=True)
 class ModelSpec:
     id: ModelFamily
+    modality: Modality
     name: str
     short_name: str
     default_repo_id: str
-    resolution: int
+    badge_meta: str
+    resolution: int  # Image px; 0 for non-image
+    max_seq_length: int  # Text tokens; 0 for non-text
+    sample_rate: int  # Voice Hz; 0 for non-voice
     min_vram_gb: float
     recommended_vram_gb: float
     summary: str
@@ -33,6 +63,7 @@ class ModelSpec:
     beginner_note: str
     default_precision: str
     lora_target_modules: Tuple[str, ...]
+    supports_qlora: bool = False
 
 
 @dataclass(frozen=True)
@@ -48,6 +79,9 @@ class PresetHyperparams:
     mixed_precision: str
     gradient_checkpointing: bool
     resolution: int
+    max_seq_length: int
+    sample_rate: int
+    use_4bit_qlora: bool
     save_every_n_epochs: int
     estimated_vram_gb: float
     estimated_time_hint: str
@@ -65,16 +99,52 @@ class PresetSpec:
     per_model: Dict[ModelFamily, PresetHyperparams]
 
 
+MODALITY_SPECS: Dict[Modality, ModalitySpec] = {
+    Modality.IMAGE: ModalitySpec(
+        id=Modality.IMAGE,
+        name="Image LoRA",
+        short_name="Images",
+        tagline="Teach an image generator a new face, pet, product, or art style.",
+        dataset_hint="Folder of 10–30 sharp photos + matching .txt captions",
+        output_hint=".safetensors LoRA for ComfyUI, Automatic1111, Forge, or Diffusers",
+        accent_hex="#3B82F6",
+    ),
+    Modality.TEXT: ModalitySpec(
+        id=Modality.TEXT,
+        name="Text / LLM LoRA",
+        short_name="Text / LLM",
+        tagline="Teach a language model your writing voice, workflows, or domain Q&A.",
+        dataset_hint="JSONL / CSV file of Prompt → Ideal Response examples (50–2,000+)",
+        output_hint="PEFT LoRA adapter for Transformers, vLLM, LM Studio, or Ollama",
+        accent_hex="#10B981",
+    ),
+    Modality.VOICE: ModalitySpec(
+        id=Modality.VOICE,
+        name="Voice / Audio LoRA",
+        short_name="Voice / Audio",
+        tagline="Adapt speech recognition to your voice/accent or fine-tune a neural TTS voice.",
+        dataset_hint="Folder of short 3–15s .wav clips + matching transcripts (.txt or metadata.csv)",
+        output_hint="PEFT Audio/Voice LoRA adapter for Whisper, SpeechT5, or Orpheus",
+        accent_hex="#8B5CF6",
+    ),
+}
+
+
 MODEL_SPECS: Dict[ModelFamily, ModelSpec] = {
+    # --- IMAGE MODELS ---
     ModelFamily.SD15: ModelSpec(
         id=ModelFamily.SD15,
+        modality=Modality.IMAGE,
         name="Stable Diffusion 1.5",
         short_name="SD 1.5",
         default_repo_id="stable-diffusion-v1-5/stable-diffusion-v1-5",
+        badge_meta="512px • 6+ GB VRAM",
         resolution=512,
+        max_seq_length=77,
+        sample_rate=0,
         min_vram_gb=6.0,
         recommended_vram_gb=8.0,
-        summary="Fast, lightweight, and forgiving — the easiest way to learn LoRA training.",
+        summary="Fast, lightweight, and forgiving — the easiest way to learn image LoRA training.",
         best_for="Quick experiments, stylized art, learning how captions and trigger words behave.",
         beginner_note="Trains at 512x512 in just a few minutes on modern GPUs and uses very little VRAM.",
         default_precision="fp16",
@@ -82,24 +152,32 @@ MODEL_SPECS: Dict[ModelFamily, ModelSpec] = {
     ),
     ModelFamily.SDXL: ModelSpec(
         id=ModelFamily.SDXL,
+        modality=Modality.IMAGE,
         name="Stable Diffusion XL (SDXL 1.0)",
         short_name="SDXL",
         default_repo_id="stabilityai/stable-diffusion-xl-base-1.0",
+        badge_meta="1024px • 10+ GB VRAM",
         resolution=1024,
+        max_seq_length=77,
+        sample_rate=0,
         min_vram_gb=10.0,
         recommended_vram_gb=12.0,
         summary="Sharp 1024x1024 images with a huge ecosystem of community checkpoints.",
         best_for="Characters, products, portraits, and art styles with crisp detail.",
-        beginner_note="Great sweet spot on a 12-16 GB GPU. Gives noticeably higher detail than SD 1.5.",
+        beginner_note="Great sweet spot on a 12–16 GB GPU. Gives noticeably higher detail than SD 1.5.",
         default_precision="bf16",
         lora_target_modules=("to_k", "to_q", "to_v", "to_out.0"),
     ),
     ModelFamily.FLUX: ModelSpec(
         id=ModelFamily.FLUX,
+        modality=Modality.IMAGE,
         name="Flux.1 (Dev / Schnell)",
         short_name="Flux.1",
         default_repo_id="black-forest-labs/FLUX.1-dev",
+        badge_meta="1024px • 12+ GB VRAM",
         resolution=1024,
+        max_seq_length=256,
+        sample_rate=0,
         min_vram_gb=12.0,
         recommended_vram_gb=16.0,
         summary="Next-generation photorealism, anatomy, and prompt following.",
@@ -111,7 +189,162 @@ MODEL_SPECS: Dict[ModelFamily, ModelSpec] = {
         default_precision="bf16",
         lora_target_modules=("to_k", "to_q", "to_v", "to_out.0"),
     ),
+    # --- TEXT / LLM MODELS ---
+    ModelFamily.QWEN25_3B: ModelSpec(
+        id=ModelFamily.QWEN25_3B,
+        modality=Modality.TEXT,
+        name="Qwen 2.5 (3B Instruct)",
+        short_name="Qwen 2.5 3B",
+        default_repo_id="Qwen/Qwen2.5-3B-Instruct",
+        badge_meta="3B • 8+ GB VRAM • Open",
+        resolution=0,
+        max_seq_length=1024,
+        sample_rate=0,
+        min_vram_gb=8.0,
+        recommended_vram_gb=12.0,
+        summary="Fast, open-license 3B language model — downloads without a gated token.",
+        best_for="Assistant personas, writing tone, JSON formatting, and fast local experiments.",
+        beginner_note="Great first LLM to fine-tune! Fits cleanly on 12–16 GB GPUs even without 4-bit quantization.",
+        default_precision="bf16",
+        lora_target_modules=("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"),
+        supports_qlora=True,
+    ),
+    ModelFamily.LLAMA32_3B: ModelSpec(
+        id=ModelFamily.LLAMA32_3B,
+        modality=Modality.TEXT,
+        name="Llama 3.2 (3B Instruct)",
+        short_name="Llama 3.2 3B",
+        default_repo_id="meta-llama/Llama-3.2-3B-Instruct",
+        badge_meta="3B • 8+ GB VRAM",
+        resolution=0,
+        max_seq_length=1024,
+        sample_rate=0,
+        min_vram_gb=8.0,
+        recommended_vram_gb=12.0,
+        summary="Meta's compact instruction model with wide support in Ollama and LM Studio.",
+        best_for="Chatbots, personal knowledge helpers, and lightweight local deployment.",
+        beginner_note="Requires accepting Meta's free license on Hugging Face once before first download.",
+        default_precision="bf16",
+        lora_target_modules=("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"),
+        supports_qlora=True,
+    ),
+    ModelFamily.QWEN25_7B: ModelSpec(
+        id=ModelFamily.QWEN25_7B,
+        modality=Modality.TEXT,
+        name="Qwen 2.5 (7B Instruct • QLoRA)",
+        short_name="Qwen 2.5 7B",
+        default_repo_id="Qwen/Qwen2.5-7B-Instruct",
+        badge_meta="7B • 12+ GB VRAM",
+        resolution=0,
+        max_seq_length=1024,
+        sample_rate=0,
+        min_vram_gb=10.0,
+        recommended_vram_gb=16.0,
+        summary="Smarter 7B reasoning & writing model optimized for 16 GB GPUs via QLoRA.",
+        best_for="Complex domain Q&A, coding helpers, and nuanced writing style adaptation.",
+        beginner_note="Uses 4-bit QLoRA (when bitsandbytes is installed) + gradient checkpointing to fit in 16 GB VRAM.",
+        default_precision="bf16",
+        lora_target_modules=("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"),
+        supports_qlora=True,
+    ),
+    # --- VOICE / AUDIO MODELS ---
+    ModelFamily.WHISPER_SMALL: ModelSpec(
+        id=ModelFamily.WHISPER_SMALL,
+        modality=Modality.VOICE,
+        name="Whisper Small (Voice & Accent)",
+        short_name="Whisper Small",
+        default_repo_id="openai/whisper-small",
+        badge_meta="16 kHz • 6+ GB VRAM",
+        resolution=0,
+        max_seq_length=256,
+        sample_rate=16000,
+        min_vram_gb=5.0,
+        recommended_vram_gb=8.0,
+        summary="Adapt OpenAI Whisper to accurately transcribe your voice, accent, or jargon.",
+        best_for="Custom voice dictation, medical/technical terms, accents, and noisy microphones.",
+        beginner_note="Very fast & forgiving! Needs short 3–15s .wav clips paired with exact transcripts.",
+        default_precision="bf16",
+        lora_target_modules=("q_proj", "v_proj"),
+    ),
+    ModelFamily.SPEECHT5_TTS: ModelSpec(
+        id=ModelFamily.SPEECHT5_TTS,
+        modality=Modality.VOICE,
+        name="SpeechT5 (Neural Voice TTS)",
+        short_name="SpeechT5 TTS",
+        default_repo_id="microsoft/speecht5_tts",
+        badge_meta="16 kHz • 6+ GB VRAM",
+        resolution=0,
+        max_seq_length=256,
+        sample_rate=16000,
+        min_vram_gb=6.0,
+        recommended_vram_gb=8.0,
+        summary="Lightweight open-source text-to-speech model for custom speaking voices.",
+        best_for="Learning voice TTS LoRA fine-tuning cleanly on consumer GPUs.",
+        beginner_note="Clean studio speech (10–30 minutes split into 3–12s .wav clips) gives the clearest voice.",
+        default_precision="fp32",
+        lora_target_modules=("q_proj", "k_proj", "v_proj", "out_proj"),
+    ),
+    ModelFamily.ORPHEUS_3B: ModelSpec(
+        id=ModelFamily.ORPHEUS_3B,
+        modality=Modality.VOICE,
+        name="Orpheus 3B (Expressive Voice LM)",
+        short_name="Orpheus 3B",
+        default_repo_id="canopylabs/orpheus-3b-0.1-ft",
+        badge_meta="24 kHz • 12+ GB VRAM",
+        resolution=0,
+        max_seq_length=1024,
+        sample_rate=24000,
+        min_vram_gb=12.0,
+        recommended_vram_gb=16.0,
+        summary="Expressive Llama-based neural speech model for natural emotion & cadence.",
+        best_for="Lifelike narration, expressive character voices, and modern audio-token TTS.",
+        beginner_note="Fits on 16 GB GPUs with bf16 + gradient checkpointing. Accepts text+audio-token JSONL or transcripts.",
+        default_precision="bf16",
+        lora_target_modules=("q_proj", "k_proj", "v_proj", "o_proj"),
+        supports_qlora=True,
+    ),
 }
+
+
+def _hp(
+    *,
+    rank: int,
+    alpha: int,
+    lr: float,
+    epochs: int,
+    batch: int,
+    accum: int,
+    sched: str,
+    warmup: int,
+    prec: str,
+    grad_ckpt: bool,
+    res: int = 0,
+    seq: int = 0,
+    sr: int = 0,
+    qlora: bool = False,
+    save_every: int = 2,
+    vram: float = 8.0,
+    time_hint: str = "~5-10 min",
+) -> PresetHyperparams:
+    return PresetHyperparams(
+        lora_rank=rank,
+        lora_alpha=alpha,
+        learning_rate=lr,
+        epochs=epochs,
+        batch_size=batch,
+        gradient_accumulation_steps=accum,
+        lr_scheduler=sched,
+        lr_warmup_steps=warmup,
+        mixed_precision=prec,
+        gradient_checkpointing=grad_ckpt,
+        resolution=res,
+        max_seq_length=seq,
+        sample_rate=sr,
+        use_4bit_qlora=qlora,
+        save_every_n_epochs=save_every,
+        estimated_vram_gb=vram,
+        estimated_time_hint=time_hint,
+    )
 
 
 PRESET_SPECS: Dict[QualityPreset, PresetSpec] = {
@@ -121,187 +354,95 @@ PRESET_SPECS: Dict[QualityPreset, PresetSpec] = {
         badge="Recommended First Run",
         tagline="Quick results with gentle settings that avoid ruining your model.",
         plain_english=(
-            "Uses a compact LoRA size and a safe learning pace so you can test your images and "
-            "captions quickly without overfitting (memorizing the exact training photos)."
+            "Uses a compact LoRA size and a safe learning pace so you can test your dataset "
+            "quickly without overfitting (memorizing exact training examples)."
         ),
-        when_to_use="Your first test run, small datasets (10-20 images), or checking if your captions work.",
+        when_to_use="Your first test run, smaller datasets, or verifying formatting & quality.",
         accent_hex="#10B981",
         per_model={
-            ModelFamily.SD15: PresetHyperparams(
-                lora_rank=8,
-                lora_alpha=8,
-                learning_rate=1e-4,
-                epochs=8,
-                batch_size=1,
-                gradient_accumulation_steps=2,
-                lr_scheduler="cosine",
-                lr_warmup_steps=20,
-                mixed_precision="fp16",
-                gradient_checkpointing=True,
-                resolution=512,
-                save_every_n_epochs=4,
-                estimated_vram_gb=5.5,
-                estimated_time_hint="~3-6 min (15 images)",
-            ),
-            ModelFamily.SDXL: PresetHyperparams(
-                lora_rank=8,
-                lora_alpha=8,
-                learning_rate=8e-5,
-                epochs=8,
-                batch_size=1,
-                gradient_accumulation_steps=2,
-                lr_scheduler="cosine",
-                lr_warmup_steps=20,
-                mixed_precision="bf16",
-                gradient_checkpointing=True,
-                resolution=1024,
-                save_every_n_epochs=4,
-                estimated_vram_gb=10.5,
-                estimated_time_hint="~8-15 min (15 images)",
-            ),
-            ModelFamily.FLUX: PresetHyperparams(
-                lora_rank=8,
-                lora_alpha=8,
-                learning_rate=1e-4,
-                epochs=6,
-                batch_size=1,
-                gradient_accumulation_steps=4,
-                lr_scheduler="constant_with_warmup",
-                lr_warmup_steps=20,
-                mixed_precision="bf16",
-                gradient_checkpointing=True,
-                resolution=768,
-                save_every_n_epochs=3,
-                estimated_vram_gb=13.5,
-                estimated_time_hint="~15-25 min (15 images)",
-            ),
+            # Image
+            ModelFamily.SD15: _hp(rank=8, alpha=8, lr=1e-4, epochs=8, batch=1, accum=2, sched="cosine", warmup=20, prec="fp16", grad_ckpt=True, res=512, save_every=4, vram=5.5, time_hint="~3-6 min (15 imgs)"),
+            ModelFamily.SDXL: _hp(rank=8, alpha=8, lr=8e-5, epochs=8, batch=1, accum=2, sched="cosine", warmup=20, prec="bf16", grad_ckpt=True, res=1024, save_every=4, vram=10.5, time_hint="~8-15 min (15 imgs)"),
+            ModelFamily.FLUX: _hp(rank=8, alpha=8, lr=1e-4, epochs=6, batch=1, accum=4, sched="constant_with_warmup", warmup=20, prec="bf16", grad_ckpt=True, res=768, save_every=3, vram=13.5, time_hint="~15-25 min (15 imgs)"),
+            # Text / LLM
+            ModelFamily.QWEN25_3B: _hp(rank=8, alpha=16, lr=2e-4, epochs=3, batch=1, accum=4, sched="cosine", warmup=15, prec="bf16", grad_ckpt=True, seq=512, qlora=False, save_every=1, vram=8.5, time_hint="~3-8 min (200 rows)"),
+            ModelFamily.LLAMA32_3B: _hp(rank=8, alpha=16, lr=2e-4, epochs=3, batch=1, accum=4, sched="cosine", warmup=15, prec="bf16", grad_ckpt=True, seq=512, qlora=False, save_every=1, vram=8.5, time_hint="~3-8 min (200 rows)"),
+            ModelFamily.QWEN25_7B: _hp(rank=8, alpha=16, lr=1.5e-4, epochs=2, batch=1, accum=4, sched="cosine", warmup=15, prec="bf16", grad_ckpt=True, seq=512, qlora=True, save_every=1, vram=10.5, time_hint="~6-12 min (200 rows)"),
+            # Voice / Audio
+            ModelFamily.WHISPER_SMALL: _hp(rank=8, alpha=16, lr=5e-4, epochs=4, batch=2, accum=2, sched="cosine", warmup=15, prec="bf16", grad_ckpt=False, sr=16000, save_every=2, vram=4.5, time_hint="~3-6 min (50 clips)"),
+            ModelFamily.SPEECHT5_TTS: _hp(rank=8, alpha=16, lr=2e-4, epochs=5, batch=2, accum=2, sched="cosine", warmup=20, prec="fp32", grad_ckpt=False, sr=16000, save_every=2, vram=5.5, time_hint="~5-10 min (50 clips)"),
+            ModelFamily.ORPHEUS_3B: _hp(rank=8, alpha=16, lr=1.5e-4, epochs=3, batch=1, accum=4, sched="cosine", warmup=15, prec="bf16", grad_ckpt=True, seq=512, sr=24000, qlora=True, save_every=1, vram=11.5, time_hint="~10-20 min (50 clips)"),
         },
     ),
     QualityPreset.BALANCED: PresetSpec(
         id=QualityPreset.BALANCED,
         name="Balanced — Everyday Sweet Spot",
         badge="Best All-Rounder",
-        tagline="Great likeness and flexibility without slow training times.",
+        tagline="Great accuracy and flexibility without slow training times.",
         plain_english=(
-            "Doubles the LoRA capacity so it captures faces, outfits, and art styles cleanly while "
-            "still letting you mix your LoRA into new scenes and prompts."
+            "Doubles the LoRA capacity so it captures faces, writing voice, or speech nuances cleanly "
+            "while still generalizing to brand-new prompts."
         ),
-        when_to_use="Most real projects with 15-40 well-captioned images (characters, products, styles).",
+        when_to_use="Most real projects once you know your dataset is clean and well-labeled.",
         accent_hex="#3B82F6",
         per_model={
-            ModelFamily.SD15: PresetHyperparams(
-                lora_rank=16,
-                lora_alpha=16,
-                learning_rate=1e-4,
-                epochs=12,
-                batch_size=1,
-                gradient_accumulation_steps=4,
-                lr_scheduler="cosine",
-                lr_warmup_steps=40,
-                mixed_precision="fp16",
-                gradient_checkpointing=True,
-                resolution=512,
-                save_every_n_epochs=3,
-                estimated_vram_gb=6.5,
-                estimated_time_hint="~6-12 min (20 images)",
-            ),
-            ModelFamily.SDXL: PresetHyperparams(
-                lora_rank=16,
-                lora_alpha=16,
-                learning_rate=1e-4,
-                epochs=12,
-                batch_size=1,
-                gradient_accumulation_steps=4,
-                lr_scheduler="cosine",
-                lr_warmup_steps=40,
-                mixed_precision="bf16",
-                gradient_checkpointing=True,
-                resolution=1024,
-                save_every_n_epochs=3,
-                estimated_vram_gb=12.0,
-                estimated_time_hint="~15-25 min (20 images)",
-            ),
-            ModelFamily.FLUX: PresetHyperparams(
-                lora_rank=16,
-                lora_alpha=16,
-                learning_rate=1e-4,
-                epochs=10,
-                batch_size=1,
-                gradient_accumulation_steps=4,
-                lr_scheduler="cosine",
-                lr_warmup_steps=40,
-                mixed_precision="bf16",
-                gradient_checkpointing=True,
-                resolution=1024,
-                save_every_n_epochs=2,
-                estimated_vram_gb=15.0,
-                estimated_time_hint="~25-45 min (20 images)",
-            ),
+            # Image
+            ModelFamily.SD15: _hp(rank=16, alpha=16, lr=1e-4, epochs=12, batch=1, accum=4, sched="cosine", warmup=40, prec="fp16", grad_ckpt=True, res=512, save_every=3, vram=6.5, time_hint="~6-12 min (20 imgs)"),
+            ModelFamily.SDXL: _hp(rank=16, alpha=16, lr=1e-4, epochs=12, batch=1, accum=4, sched="cosine", warmup=40, prec="bf16", grad_ckpt=True, res=1024, save_every=3, vram=12.0, time_hint="~15-25 min (20 imgs)"),
+            ModelFamily.FLUX: _hp(rank=16, alpha=16, lr=1e-4, epochs=10, batch=1, accum=4, sched="cosine", warmup=40, prec="bf16", grad_ckpt=True, res=1024, save_every=2, vram=15.0, time_hint="~25-45 min (20 imgs)"),
+            # Text / LLM
+            ModelFamily.QWEN25_3B: _hp(rank=16, alpha=32, lr=1.5e-4, epochs=4, batch=1, accum=8, sched="cosine", warmup=30, prec="bf16", grad_ckpt=True, seq=1024, qlora=False, save_every=1, vram=10.5, time_hint="~8-18 min (500 rows)"),
+            ModelFamily.LLAMA32_3B: _hp(rank=16, alpha=32, lr=1.5e-4, epochs=4, batch=1, accum=8, sched="cosine", warmup=30, prec="bf16", grad_ckpt=True, seq=1024, qlora=False, save_every=1, vram=10.5, time_hint="~8-18 min (500 rows)"),
+            ModelFamily.QWEN25_7B: _hp(rank=16, alpha=32, lr=1e-4, epochs=3, batch=1, accum=8, sched="cosine", warmup=30, prec="bf16", grad_ckpt=True, seq=1024, qlora=True, save_every=1, vram=12.5, time_hint="~15-30 min (500 rows)"),
+            # Voice / Audio
+            ModelFamily.WHISPER_SMALL: _hp(rank=16, alpha=32, lr=3e-4, epochs=6, batch=2, accum=4, sched="cosine", warmup=30, prec="bf16", grad_ckpt=False, sr=16000, save_every=2, vram=5.5, time_hint="~6-12 min (100 clips)"),
+            ModelFamily.SPEECHT5_TTS: _hp(rank=16, alpha=32, lr=1.5e-4, epochs=10, batch=2, accum=4, sched="cosine", warmup=40, prec="fp32", grad_ckpt=False, sr=16000, save_every=2, vram=6.5, time_hint="~12-22 min (100 clips)"),
+            ModelFamily.ORPHEUS_3B: _hp(rank=16, alpha=32, lr=1e-4, epochs=5, batch=1, accum=8, sched="cosine", warmup=30, prec="bf16", grad_ckpt=True, seq=1024, sr=24000, qlora=True, save_every=1, vram=13.5, time_hint="~20-40 min (100 clips)"),
         },
     ),
     QualityPreset.HIGH_QUALITY: PresetSpec(
         id=QualityPreset.HIGH_QUALITY,
         name="High Quality — Maximum Detail",
         badge="Deep & Detailed",
-        tagline="Higher LoRA capacity and slower, finer learning for crisp results.",
+        tagline="Higher LoRA capacity and slower, finer learning for maximum fidelity.",
         plain_english=(
             "Uses a larger LoRA rank with a gentler learning rate and more passes over your dataset. "
-            "Captures intricate textures, fine art styles, and subtle details — takes longer to train."
+            "Captures intricate details, subtle writing nuances, or fine vocal timbre."
         ),
-        when_to_use="Larger, clean datasets (25-100 images) when you want maximum fidelity.",
+        when_to_use="Larger, super-clean datasets when you want peak quality and don't mind longer runs.",
         accent_hex="#8B5CF6",
         per_model={
-            ModelFamily.SD15: PresetHyperparams(
-                lora_rank=32,
-                lora_alpha=16,
-                learning_rate=6e-5,
-                epochs=16,
-                batch_size=1,
-                gradient_accumulation_steps=4,
-                lr_scheduler="cosine",
-                lr_warmup_steps=60,
-                mixed_precision="fp16",
-                gradient_checkpointing=True,
-                resolution=512,
-                save_every_n_epochs=4,
-                estimated_vram_gb=7.5,
-                estimated_time_hint="~12-20 min (30 images)",
-            ),
-            ModelFamily.SDXL: PresetHyperparams(
-                lora_rank=32,
-                lora_alpha=16,
-                learning_rate=6e-5,
-                epochs=16,
-                batch_size=1,
-                gradient_accumulation_steps=4,
-                lr_scheduler="cosine",
-                lr_warmup_steps=60,
-                mixed_precision="bf16",
-                gradient_checkpointing=True,
-                resolution=1024,
-                save_every_n_epochs=4,
-                estimated_vram_gb=13.5,
-                estimated_time_hint="~25-45 min (30 images)",
-            ),
-            ModelFamily.FLUX: PresetHyperparams(
-                lora_rank=32,
-                lora_alpha=16,
-                learning_rate=8e-5,
-                epochs=14,
-                batch_size=1,
-                gradient_accumulation_steps=4,
-                lr_scheduler="cosine",
-                lr_warmup_steps=60,
-                mixed_precision="bf16",
-                gradient_checkpointing=True,
-                resolution=1024,
-                save_every_n_epochs=2,
-                estimated_vram_gb=15.5,
-                estimated_time_hint="~45-80 min (30 images)",
-            ),
+            # Image
+            ModelFamily.SD15: _hp(rank=32, alpha=16, lr=6e-5, epochs=16, batch=1, accum=4, sched="cosine", warmup=60, prec="fp16", grad_ckpt=True, res=512, save_every=4, vram=7.5, time_hint="~12-20 min (30 imgs)"),
+            ModelFamily.SDXL: _hp(rank=32, alpha=16, lr=6e-5, epochs=16, batch=1, accum=4, sched="cosine", warmup=60, prec="bf16", grad_ckpt=True, res=1024, save_every=4, vram=13.5, time_hint="~25-45 min (30 imgs)"),
+            ModelFamily.FLUX: _hp(rank=32, alpha=16, lr=8e-5, epochs=14, batch=1, accum=4, sched="cosine", warmup=60, prec="bf16", grad_ckpt=True, res=1024, save_every=2, vram=15.5, time_hint="~45-80 min (30 imgs)"),
+            # Text / LLM
+            ModelFamily.QWEN25_3B: _hp(rank=32, alpha=64, lr=8e-5, epochs=5, batch=1, accum=8, sched="cosine", warmup=50, prec="bf16", grad_ckpt=True, seq=2048, qlora=False, save_every=1, vram=13.0, time_hint="~20-40 min (1k rows)"),
+            ModelFamily.LLAMA32_3B: _hp(rank=32, alpha=64, lr=8e-5, epochs=5, batch=1, accum=8, sched="cosine", warmup=50, prec="bf16", grad_ckpt=True, seq=2048, qlora=False, save_every=1, vram=13.0, time_hint="~20-40 min (1k rows)"),
+            ModelFamily.QWEN25_7B: _hp(rank=32, alpha=64, lr=6e-5, epochs=4, batch=1, accum=8, sched="cosine", warmup=50, prec="bf16", grad_ckpt=True, seq=2048, qlora=True, save_every=1, vram=14.5, time_hint="~35-65 min (1k rows)"),
+            # Voice / Audio
+            ModelFamily.WHISPER_SMALL: _hp(rank=32, alpha=64, lr=1.5e-4, epochs=10, batch=2, accum=4, sched="cosine", warmup=50, prec="bf16", grad_ckpt=False, sr=16000, save_every=2, vram=6.5, time_hint="~15-25 min (200 clips)"),
+            ModelFamily.SPEECHT5_TTS: _hp(rank=32, alpha=64, lr=8e-5, epochs=16, batch=2, accum=4, sched="cosine", warmup=60, prec="fp32", grad_ckpt=False, sr=16000, save_every=4, vram=7.5, time_hint="~25-45 min (200 clips)"),
+            ModelFamily.ORPHEUS_3B: _hp(rank=32, alpha=64, lr=6e-5, epochs=8, batch=1, accum=8, sched="cosine", warmup=50, prec="bf16", grad_ckpt=True, seq=2048, sr=24000, qlora=True, save_every=2, vram=15.0, time_hint="~40-75 min (200 clips)"),
         },
     ),
 }
+
+
+def get_modality_spec(modality: Modality) -> ModalitySpec:
+    return MODALITY_SPECS[modality]
+
+
+def get_models_for_modality(modality: Modality) -> List[ModelSpec]:
+    return [spec for spec in MODEL_SPECS.values() if spec.modality == modality]
+
+
+def default_model_for_modality(modality: Modality, gpu_vram_gb: float = 0.0) -> ModelFamily:
+    if modality == Modality.IMAGE:
+        return ModelFamily.SDXL if gpu_vram_gb >= 12.0 else ModelFamily.SD15
+    if modality == Modality.TEXT:
+        return ModelFamily.QWEN25_3B
+    return ModelFamily.WHISPER_SMALL
 
 
 def get_model_spec(model: ModelFamily) -> ModelSpec:
@@ -344,5 +485,5 @@ def evaluate_vram_fit(
     return (
         "too_low",
         f"May exceed VRAM ({estimated_vram_gb:.1f} GB needed vs {gpu_vram_gb:.1f} GB available)",
-        "Consider switching to the Beginner preset, lowering Resolution, or choosing SDXL / SD 1.5.",
+        "Consider switching to the Beginner preset, enabling 4-bit QLoRA (for LLMs), or picking a smaller model.",
     )

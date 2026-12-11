@@ -1,4 +1,4 @@
-"""Training configuration model, validation, persistence, and plain-English glossary."""
+"""Multi-modal training configuration model, validation, persistence, and plain-English glossary."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from lora_studio.core.presets import (
+    Modality,
     ModelFamily,
     QualityPreset,
     get_model_spec,
@@ -27,149 +28,174 @@ class FieldExplanation:
 FIELD_EXPLANATIONS: Dict[str, FieldExplanation] = {
     "project_name": FieldExplanation(
         label="LoRA Name",
-        short_help="The filename for your finished LoRA model.",
-        plain_english="Used to name the output folder and the final .safetensors file you load in ComfyUI or A1111.",
-        tip="Keep it short without special characters, e.g. 'my_dog_baxter' or 'watercolor_style'.",
+        short_help="The folder and filename for your finished LoRA adapter.",
+        plain_english="Used to name the output folder and saved LoRA weights file.",
+        tip="Keep it short without special characters, e.g. 'my_dog_baxter', 'coding_assistant', or 'narrator_voice'.",
     ),
     "trigger_word": FieldExplanation(
         label="Trigger Word",
-        short_help="A unique keyword you type in prompts to activate your LoRA.",
+        short_help="A unique keyword you type in image prompts to activate your LoRA.",
         plain_english=(
-            "A rare made-up token (like 'ohwx dog' or 'sks_jacket') that gets tied to your subject during training. "
-            "Whenever you include this word in an image prompt later, the model recalls what it learned."
+            "A rare made-up token (like 'ohwx_dog' or 'sks_style') tied to your visual subject during training. "
+            "Whenever you include this word in a prompt later, the model recalls what it learned."
         ),
-        tip="Pick an uncommon 1-2 word phrase that isn't a common everyday word by itself.",
+        tip="Pick an uncommon 1-2 word phrase that isn't an everyday dictionary word by itself.",
+    ),
+    "system_prompt": FieldExplanation(
+        label="Default System Prompt (LLM)",
+        short_help="Optional role instruction prepended to every Text / LLM training example.",
+        plain_english=(
+            "Sets the persona or behavior you want the language model to adopt (for example: "
+            "'You are a concise, helpful technical writer.'). Leave blank if your dataset already includes system prompts."
+        ),
+        tip="Keep it consistent with the system prompt you'll use when chatting with the trained model.",
+    ),
+    "speaker_name": FieldExplanation(
+        label="Speaker / Voice Label",
+        short_help="Optional name identifying the voice or accent in this audio dataset.",
+        plain_english="Stored in your run metadata and used for multi-speaker or Orpheus voice prompts.",
+        tip="Example: 'daniel_studio' or 'narrator_warm'.",
     ),
     "base_model": FieldExplanation(
         label="Base Model (Hugging Face ID or Local Path)",
-        short_help="The starting image model your LoRA will teach new concepts to.",
+        short_help="The starting pretrained model your LoRA will specialize.",
         plain_english=(
             "A LoRA is a small add-on trained on top of a base model. You can use the default Hugging Face model ID "
-            "(downloaded automatically on first run) or point to a local folder / .safetensors checkpoint."
+            "(downloaded automatically on first run) or point to a local folder / checkpoint."
         ),
-        tip="Leave the default unless you want to train specifically on a custom community checkpoint.",
+        tip="Leave the default unless you want to train specifically on a custom checkpoint.",
     ),
     "dataset_dir": FieldExplanation(
-        label="Training Images Folder",
-        short_help="Folder containing your training photos and matching .txt captions.",
-        plain_english=(
-            "Put 10 to 50 clear, varied images of your subject or style in one folder. "
-            "Each image can have a matching .txt file with the same name describing what is in the picture."
-        ),
-        tip="Quality beats quantity! 15 varied, sharp photos usually beat 100 blurry or identical ones.",
+        label="Dataset Path",
+        short_help="Folder of images/audio clips, or a JSONL/CSV file for Text/LLM training.",
+        plain_english="Points LoRA Studio to the training examples prepared on Step 2.",
+        tip="Use Step 2 to inspect, edit, and validate your dataset before starting.",
     ),
     "output_dir": FieldExplanation(
         label="Output Folder",
-        short_help="Where your trained LoRA (.safetensors) and checkpoints will be saved.",
-        plain_english="Every saved checkpoint and your final LoRA file will appear inside a subfolder named after your project.",
-        tip="Checkpoints saved mid-training let you compare earlier vs later versions if a run overfits.",
+        short_help="Where your trained LoRA weights and checkpoints will be saved.",
+        plain_english="Every checkpoint and your final LoRA adapter will appear inside a subfolder named after your project.",
+        tip="Checkpoints saved mid-training let you compare earlier vs later epochs if a run overfits.",
     ),
     "lora_rank": FieldExplanation(
         label="LoRA Rank (Detail Capacity)",
-        short_help="Controls how much detail the LoRA can store (and its file size).",
+        short_help="Controls how much new information the LoRA can store (and its file size).",
         plain_english=(
-            "Think of Rank as the size of the notebook the model uses to take notes about your images. "
-            "Rank 8 is compact and fast; Rank 16 is the standard sweet spot; Rank 32 captures extra detail."
+            "Think of Rank as the size of the notebook the model uses to take notes. "
+            "Rank 8 is compact and fast; Rank 16 is the everyday sweet spot; Rank 32 captures extra detail."
         ),
-        tip="Higher isn't always better! Too high on a small dataset can memorize backgrounds instead of the subject.",
+        tip="Higher isn't always better! Too high on a small dataset can memorize training examples.",
     ),
     "lora_alpha": FieldExplanation(
         label="LoRA Alpha (Strength Scaling)",
         short_help="Controls how strongly the LoRA's updates are weighted during training.",
         plain_english=(
-            "Usually kept equal to Rank (1:1) or half of Rank (1:2). Keeping Alpha equal to Rank is the "
-            "simplest, most predictable default for beginners."
+            "Image LoRAs typically use Alpha = Rank (1:1). Text & Voice LoRAs often use Alpha = 2× Rank (e.g. Rank 16, Alpha 32)."
         ),
-        tip="Leave equal to Rank unless you're following a specific recipe.",
+        tip="Stick with the preset's ratio unless you're following a specific recipe.",
     ),
     "learning_rate": FieldExplanation(
         label="Learning Rate (Study Speed)",
-        short_help="How big of a change the model makes after looking at each batch of images.",
+        short_help="How big of a change the model makes after looking at each batch.",
         plain_english=(
-            "Too high (e.g. 1e-3) and the model scrambles what it knows ('fried' images). "
-            "Too low (e.g. 1e-6) and it barely learns anything. Around 1e-4 (0.0001) is the sweet spot for LoRAs."
+            "Too high and the model scrambles what it already knows. Too low and it barely learns. "
+            "Image LoRAs usually shine around 8e-5 to 1e-4; LLM/Voice LoRAs often use 1e-4 to 3e-4."
         ),
-        tip="If results look over-cooked or noisy, try cutting the learning rate in half.",
+        tip="If outputs look distorted or repetitive, try cutting the learning rate in half.",
     ),
     "epochs": FieldExplanation(
         label="Training Epochs (Full Passes)",
-        short_help="How many times the trainer reviews every image in your dataset.",
+        short_help="How many times the trainer reviews every item in your dataset.",
         plain_english=(
-            "1 epoch = looking at every training image once. With 15-25 images, 8 to 14 epochs is usually ideal. "
-            "Too few epochs = weak likeness; too many = the LoRA ignores your prompt and copies training photos."
+            "1 epoch = seeing your entire dataset once. Small image datasets often take 8–14 epochs; "
+            "larger LLM datasets usually only need 2–5 epochs to avoid memorizing responses."
         ),
-        tip="Use 'Save Checkpoint Every' so you can test epoch 6, 8, 10 and pick the best one!",
+        tip="Use 'Save Checkpoint Every' so you can compare earlier and later epochs.",
     ),
     "resolution": FieldExplanation(
-        label="Training Resolution",
+        label="Training Resolution (Image)",
         short_help="Pixel size images are resized/cropped to during training.",
-        plain_english=(
-            "SD 1.5 was built for 512px, while SDXL and Flux were built for 1024px. "
-            "Higher resolution captures finer details but uses significantly more GPU memory."
-        ),
+        plain_english="SD 1.5 was built for 512px, while SDXL and Flux were built for 1024px.",
         tip="Use 512 for SD 1.5 and 1024 for SDXL / Flux (or 768 on Flux to save VRAM).",
+    ),
+    "max_seq_length": FieldExplanation(
+        label="Max Sequence Length (Tokens)",
+        short_help="Maximum prompt + response length processed per Text / LLM example.",
+        plain_english=(
+            "1 token is roughly ¾ of an English word. 512–1024 tokens covers most Q&A and chat turns "
+            "and uses far less VRAM than 2048–4096."
+        ),
+        tip="Start with 512 or 1024 unless your examples are long essays or full code files.",
+    ),
+    "use_4bit_qlora": FieldExplanation(
+        label="4-Bit QLoRA (VRAM Saver for LLMs)",
+        short_help="Loads the frozen base LLM in 4-bit precision to cut VRAM usage in half.",
+        plain_english=(
+            "Lets a 16 GB GPU (like an RTX 5070 Ti) fine-tune 7B–14B language models cleanly. "
+            "Requires the optional 'bitsandbytes' package; falls back smoothly to bf16 if not installed."
+        ),
+        tip="Recommended ON for 7B+ language models; optional for 3B models.",
+    ),
+    "sample_rate": FieldExplanation(
+        label="Audio Sample Rate (Hz)",
+        short_help="Target audio sample rate clips are resampled to during Voice training.",
+        plain_english=(
+            "Whisper and SpeechT5 expect 16,000 Hz mono audio. Expressive neural TTS models like Orpheus use 24,000 Hz."
+        ),
+        tip="Leave at the model's native sample rate — LoRA Studio handles resampling automatically.",
+    ),
+    "max_audio_seconds": FieldExplanation(
+        label="Max Clip Length (Seconds)",
+        short_help="Clips longer than this are trimmed during training to keep VRAM predictable.",
+        plain_english="Short 3–15 second speech segments train fastest and cleanest for both Whisper and TTS.",
+        tip="15 seconds is ideal for TTS; up to 30 seconds works well for Whisper.",
     ),
     "batch_size": FieldExplanation(
         label="Batch Size",
-        short_help="How many images the GPU processes at the exact same moment.",
-        plain_english="Batch size 1 uses the least VRAM and works great for LoRA training when paired with Gradient Accumulation.",
-        tip="Keep at 1 on 8-16 GB GPUs to avoid Out-of-Memory errors.",
+        short_help="How many examples the GPU processes at the exact same moment.",
+        plain_english="Batch size 1 or 2 uses minimal VRAM and pairs smoothly with Gradient Accumulation.",
+        tip="Keep at 1 on 8–16 GB GPUs for large image or LLM models.",
     ),
     "gradient_accumulation_steps": FieldExplanation(
         label="Gradient Accumulation",
         short_help="Simulates a larger batch without using extra GPU memory.",
-        plain_english=(
-            "Instead of updating weights after every single image, the trainer averages lessons across N images "
-            "first — giving smoother, steadier learning at zero extra VRAM cost."
-        ),
-        tip="2 to 4 is ideal for most datasets.",
+        plain_english="Averages gradients across N mini-batches before updating weights — steadier learning at zero extra VRAM cost.",
+        tip="2 to 8 is ideal for most datasets.",
     ),
     "mixed_precision": FieldExplanation(
         label="Precision (bf16 / fp16)",
         short_help="Number format used on the GPU to save memory and boost speed.",
-        plain_english=(
-            "bf16 (Brain Float 16) is modern, fast, and super stable on RTX 30/40/50 series GPUs. "
-            "fp16 works well on older cards and SD 1.5. fp32 uses double the VRAM and is rarely needed."
-        ),
-        tip="On an RTX 5070 Ti, bf16 is fast and rock-solid.",
+        plain_english="bf16 is fast and rock-solid on RTX 30/40/50 GPUs. fp16 is great for older cards and SD 1.5.",
+        tip="On an RTX 5070 Ti, bf16 is fast and numerically stable.",
     ),
     "gradient_checkpointing": FieldExplanation(
         label="Gradient Checkpointing (Memory Saver)",
         short_help="Cuts GPU VRAM usage dramatically in exchange for ~15% slower steps.",
-        plain_english="Frees intermediate math during training and recalculates it only when needed. Essential for SDXL & Flux on 12-16 GB GPUs.",
-        tip="Keep ON unless you have a 24+ GB GPU and want slightly faster SD 1.5 training.",
+        plain_english="Recomputes intermediate activations on the fly instead of storing them in VRAM.",
+        tip="Keep ON for SDXL, Flux, and 3B–7B LLMs on 12–16 GB GPUs.",
     ),
     "lr_scheduler": FieldExplanation(
         label="Learning Rate Schedule",
         short_help="How the study speed changes from start to finish.",
-        plain_english=(
-            "'cosine' starts at full speed and gently slows down near the end so the LoRA settles cleanly. "
-            "'constant_with_warmup' keeps a steady pace after a gentle start."
-        ),
-        tip="'cosine' is a reliable default for almost all runs.",
+        plain_english="'cosine' starts at full speed and gently slows down near the end so the LoRA settles cleanly.",
+        tip="'cosine' is a reliable default across Image, Text, and Voice.",
     ),
     "save_every_n_epochs": FieldExplanation(
         label="Save Checkpoint Every N Epochs",
         short_help="Automatically saves intermediate versions during training.",
-        plain_english=(
-            "Saves extra .safetensors snapshots along the way. That way, even if the final epoch overtrains, "
-            "you already have an earlier, cleaner checkpoint ready to use."
-        ),
-        tip="Set to 2-4 so you get 2-4 checkpoints to compare.",
+        plain_english="Saves snapshots mid-run so you can pick the sweetest epoch even if later epochs overfit.",
+        tip="Set to 1–4 depending on total epochs.",
     ),
     "seed": FieldExplanation(
         label="Random Seed",
-        short_help="Makes training reproducible if you want to compare changes fairly.",
-        plain_english="Any whole number works. Keeping the same seed lets you test changing one setting at a time.",
+        short_help="Makes training reproducible when comparing runs.",
+        plain_english="Keeping the same seed lets you test changing one setting fairly.",
         tip="42 is a classic default.",
     ),
     "dry_run": FieldExplanation(
         label="Practice / Dry-Run Mode",
-        short_help="Tests your workflow & live charts in seconds without downloading models or using VRAM.",
-        plain_english=(
-            "Simulates a training run on your actual dataset folder so you can verify your setup, captions, "
-            "and output path before running real GPU training."
-        ),
+        short_help="Tests your full workflow & live charts in seconds without downloading models or using VRAM.",
+        plain_english="Simulates training on your real dataset (Image, Text, or Voice) so you can verify everything before a GPU run.",
         tip="Great for your very first test click!",
     ),
 }
@@ -186,15 +212,22 @@ class ValidationIssue:
 @dataclass
 class TrainingConfig:
     project_name: str = "my_first_lora"
+    modality: str = Modality.IMAGE.value
     model_family: str = ModelFamily.SDXL.value
     preset: str = QualityPreset.BEGINNER.value
     base_model: str = "stabilityai/stable-diffusion-xl-base-1.0"
     trigger_word: str = "ohwx_subject"
+    system_prompt: str = "You are a helpful, clear, and concise assistant."
+    speaker_name: str = "custom_voice"
     dataset_dir: str = ""
     output_dir: str = str(Path.cwd() / "outputs")
 
-    # Hyperparameters (populated from preset, editable in Settings)
+    # Shared + modality-specific hyperparameters
     resolution: int = 1024
+    max_seq_length: int = 1024
+    use_4bit_qlora: bool = False
+    sample_rate: int = 16000
+    max_audio_seconds: int = 15
     lora_rank: int = 8
     lora_alpha: int = 8
     learning_rate: float = 8e-5
@@ -228,13 +261,17 @@ class TrainingConfig:
         hp = get_preset_params(model, preset)
         return cls(
             project_name=project_name,
+            modality=model_spec.modality.value,
             model_family=model.value,
             preset=preset.value,
             base_model=model_spec.default_repo_id,
             trigger_word=trigger_word,
             dataset_dir=dataset_dir,
             output_dir=output_dir or str(Path.cwd() / "outputs"),
-            resolution=hp.resolution,
+            resolution=hp.resolution or 1024,
+            max_seq_length=hp.max_seq_length or 1024,
+            use_4bit_qlora=hp.use_4bit_qlora,
+            sample_rate=hp.sample_rate or 16000,
             lora_rank=hp.lora_rank,
             lora_alpha=hp.lora_alpha,
             learning_rate=hp.learning_rate,
@@ -251,11 +288,18 @@ class TrainingConfig:
     def apply_preset(self, model: ModelFamily, preset: QualityPreset, update_base_model: bool = True) -> None:
         model_spec = get_model_spec(model)
         hp = get_preset_params(model, preset)
+        self.modality = model_spec.modality.value
         self.model_family = model.value
         self.preset = preset.value
         if update_base_model:
             self.base_model = model_spec.default_repo_id
-        self.resolution = hp.resolution
+        if hp.resolution:
+            self.resolution = hp.resolution
+        if hp.max_seq_length:
+            self.max_seq_length = hp.max_seq_length
+        if hp.sample_rate:
+            self.sample_rate = hp.sample_rate
+        self.use_4bit_qlora = hp.use_4bit_qlora
         self.lora_rank = hp.lora_rank
         self.lora_alpha = hp.lora_alpha
         self.learning_rate = hp.learning_rate
@@ -268,6 +312,9 @@ class TrainingConfig:
         self.gradient_checkpointing = hp.gradient_checkpointing
         self.save_every_n_epochs = hp.save_every_n_epochs
 
+    def get_modality(self) -> Modality:
+        return Modality(self.modality)
+
     def get_model_family(self) -> ModelFamily:
         return ModelFamily(self.model_family)
 
@@ -278,13 +325,16 @@ class TrainingConfig:
         safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in self.project_name.strip()) or "lora_run"
         return Path(self.output_dir) / safe_name
 
-    def estimate_total_steps(self, image_count: int) -> int:
-        if image_count <= 0:
+    def estimate_total_steps(self, item_count: int) -> int:
+        if item_count <= 0:
             return 0
-        steps_per_epoch = max(1, math.ceil(image_count / max(1, self.batch_size * self.gradient_accumulation_steps)))
+        steps_per_epoch = max(1, math.ceil(item_count / max(1, self.batch_size * self.gradient_accumulation_steps)))
         return steps_per_epoch * max(1, self.epochs)
 
-    def validate(self, image_count: int | None = None) -> List[ValidationIssue]:
+    def validate(self, item_count: int | None = None, image_count: int | None = None) -> List[ValidationIssue]:
+        """Validate configuration across Image, Text, and Voice modalities."""
+        count = item_count if item_count is not None else image_count
+        modality = self.get_modality()
         issues: List[ValidationIssue] = []
 
         if not self.project_name.strip():
@@ -293,7 +343,7 @@ class TrainingConfig:
                     level="error",
                     field="project_name",
                     message="Please give your LoRA a name.",
-                    suggestion="For example: 'my_pet_lora' or 'vintage_poster_style'.",
+                    suggestion="For example: 'my_pet_lora', 'writer_tone', or 'my_voice'.",
                 )
             )
 
@@ -308,43 +358,72 @@ class TrainingConfig:
             )
 
         if not self.dataset_dir.strip():
+            what = {
+                Modality.IMAGE: "training images folder",
+                Modality.TEXT: "JSONL/CSV text dataset file",
+                Modality.VOICE: "voice audio clips folder",
+            }[modality]
             issues.append(
                 ValidationIssue(
                     level="error",
                     field="dataset_dir",
-                    message="No training images folder selected yet.",
-                    suggestion="Go to Step 2 (Dataset & Captions) and choose a folder with your images.",
+                    message=f"No {what} selected yet.",
+                    suggestion="Go to Step 2 (Dataset) to select or create one.",
                 )
             )
         else:
             ds_path = Path(self.dataset_dir)
-            if not ds_path.exists() or not ds_path.is_dir():
+            if not ds_path.exists():
                 issues.append(
                     ValidationIssue(
                         level="error",
                         field="dataset_dir",
-                        message=f"Dataset folder does not exist: {self.dataset_dir}",
-                        suggestion="Select an existing folder containing PNG/JPG/WebP images.",
+                        message=f"Dataset path does not exist: {self.dataset_dir}",
+                        suggestion="Select an existing dataset on Step 2.",
                     )
                 )
-            elif image_count is not None and image_count == 0:
+            elif modality in (Modality.IMAGE, Modality.VOICE) and not ds_path.is_dir():
                 issues.append(
                     ValidationIssue(
                         level="error",
                         field="dataset_dir",
-                        message="No supported images found in the selected folder.",
-                        suggestion="Add PNG, JPG, JPEG, or WebP images to your dataset folder.",
+                        message="Please select a folder (not a single file) for Image/Voice datasets.",
                     )
                 )
-            elif image_count is not None and image_count < 5:
+            elif count is not None and count == 0:
                 issues.append(
                     ValidationIssue(
-                        level="warning",
+                        level="error",
                         field="dataset_dir",
-                        message=f"Only {image_count} image(s) found. Most LoRAs work best with 10-30 images.",
-                        suggestion="Add more varied angles/lighting if possible, or keep epochs modest.",
+                        message="No readable training items were found in the selected dataset.",
+                        suggestion="Open Step 2 to inspect or populate your dataset.",
                     )
                 )
+            elif count is not None:
+                if modality == Modality.IMAGE and count < 5:
+                    issues.append(
+                        ValidationIssue(
+                            level="warning",
+                            field="dataset_dir",
+                            message=f"Only {count} image(s) found. Most image LoRAs work best with 10–30 images.",
+                        )
+                    )
+                elif modality == Modality.TEXT and count < 10:
+                    issues.append(
+                        ValidationIssue(
+                            level="warning",
+                            field="dataset_dir",
+                            message=f"Only {count} text example(s) found. LLMs typically need 50+ diverse examples.",
+                        )
+                    )
+                elif modality == Modality.VOICE and count < 5:
+                    issues.append(
+                        ValidationIssue(
+                            level="warning",
+                            field="dataset_dir",
+                            message=f"Only {count} audio clip(s) found. Voice LoRAs work best with 20+ clean speech clips.",
+                        )
+                    )
 
         if not self.output_dir.strip():
             issues.append(
@@ -355,44 +434,38 @@ class TrainingConfig:
                 )
             )
 
-        if not self.trigger_word.strip():
+        if modality == Modality.IMAGE and not self.trigger_word.strip():
             issues.append(
                 ValidationIssue(
                     level="warning",
                     field="trigger_word",
                     message="Trigger word is empty.",
-                    suggestion="Adding a unique trigger word makes it much easier to activate your LoRA in prompts.",
+                    suggestion="Adding a unique trigger word makes it much easier to activate your Image LoRA.",
                 )
             )
 
         if self.lora_rank < 1 or self.lora_rank > 256:
-            issues.append(
-                ValidationIssue(
-                    level="error",
-                    field="lora_rank",
-                    message="LoRA Rank must be between 1 and 256.",
-                )
-            )
+            issues.append(ValidationIssue(level="error", field="lora_rank", message="LoRA Rank must be between 1 and 256."))
 
         if self.learning_rate <= 0 or self.learning_rate > 1e-2:
             issues.append(
                 ValidationIssue(
                     level="error",
                     field="learning_rate",
-                    message="Learning Rate should be between 1e-7 and 1e-2 (typically ~1e-4).",
+                    message="Learning Rate should be between 1e-7 and 1e-2.",
                 )
             )
-        elif self.learning_rate > 5e-4:
+        elif modality == Modality.IMAGE and self.learning_rate > 5e-4:
             issues.append(
                 ValidationIssue(
                     level="warning",
                     field="learning_rate",
-                    message=f"Learning rate {self.learning_rate:.1e} is quite high and may overfit or distort images.",
-                    suggestion="Try 1e-4 (0.0001) or lower for smoother results.",
+                    message=f"Learning rate {self.learning_rate:.1e} is quite high for image LoRAs and may distort images.",
+                    suggestion="Try 1e-4 or lower for smoother results.",
                 )
             )
 
-        if self.resolution < 256 or self.resolution % 64 != 0:
+        if modality == Modality.IMAGE and (self.resolution < 256 or self.resolution % 64 != 0):
             issues.append(
                 ValidationIssue(
                     level="error",
@@ -401,14 +474,17 @@ class TrainingConfig:
                 )
             )
 
-        if self.epochs < 1:
+        if modality == Modality.TEXT and self.max_seq_length < 64:
             issues.append(
                 ValidationIssue(
                     level="error",
-                    field="epochs",
-                    message="Epochs must be at least 1.",
+                    field="max_seq_length",
+                    message="Max Sequence Length must be at least 64 tokens.",
                 )
             )
+
+        if self.epochs < 1:
+            issues.append(ValidationIssue(level="error", field="epochs", message="Epochs must be at least 1."))
 
         return issues
 
@@ -419,6 +495,13 @@ class TrainingConfig:
     def from_dict(cls, data: Dict[str, Any]) -> "TrainingConfig":
         valid_fields = {f.name for f in cls.__dataclass_fields__.values()}
         filtered = {k: v for k, v in data.items() if k in valid_fields}
+        # Backwards compatibility for v0.1.0 configs without explicit `modality`
+        if "modality" not in filtered and "model_family" in filtered:
+            try:
+                spec = get_model_spec(ModelFamily(filtered["model_family"]))
+                filtered["modality"] = spec.modality.value
+            except Exception:
+                pass
         return cls(**filtered)
 
     def save_json(self, path: str | Path) -> Path:
