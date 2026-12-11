@@ -13,7 +13,7 @@ LoRA Studio includes **27 curated recipes** across **3 modalities** (Image, Text
 | Rank / Alpha | 8 / 8 | 16 / 16 | 32 / 16 |
 | Learning Rate | `1.0e-4` | `1.0e-4` | `6.0e-5` |
 | Epochs | 8 | 12 | 16 |
-| Precision / Est. VRAM | `fp16` / ~5.5 GB | `fp16` / ~6.5 GB | `fp16` / ~7.5 GB |
+| Precision / Est. VRAM | `bf16` / ~5.5 GB | `bf16` / ~6.5 GB | `bf16` / ~7.5 GB |
 
 ### Stable Diffusion XL (`sdxl`) — `stabilityai/stable-diffusion-xl-base-1.0`
 | Setting | Beginner | Balanced | High Quality |
@@ -24,14 +24,16 @@ LoRA Studio includes **27 curated recipes** across **3 modalities** (Image, Text
 | Epochs | 8 | 12 | 16 |
 | Precision / Est. VRAM | `bf16` / ~10.5 GB | `bf16` / ~12.0 GB | `bf16` / ~13.5 GB |
 
-### Flux.1 (`flux`) — `black-forest-labs/FLUX.1-dev`
+### Flux.1 (`flux`) — `black-forest-labs/FLUX.1-dev` *(24+ GB GPU & HF Token)*
 | Setting | Beginner | Balanced | High Quality |
 | :--- | :---: | :---: | :---: |
 | Resolution | 768px | 1024px | 1024px |
 | Rank / Alpha | 8 / 8 | 16 / 16 | 32 / 16 |
 | Learning Rate | `1.0e-4` | `1.0e-4` | `8.0e-5` |
 | Epochs | 6 | 10 | 14 |
-| Precision / Est. VRAM | `bf16` / ~13.5 GB | `bf16` / ~15.0 GB | `bf16` / ~15.5 GB |
+| Precision / Est. VRAM | `bf16` / ~24.0 GB | `bf16` / ~26.0 GB | `bf16` / ~28.0 GB |
+
+> Text embeddings are pre-cached and T5-XXL is unloaded before placing the Flux transformer on GPU, but full bf16 Flux training still requires a 24 GB+ GPU.
 
 ---
 
@@ -44,16 +46,16 @@ LoRA Studio includes **27 curated recipes** across **3 modalities** (Image, Text
 | Rank / Alpha | 8 / 16 | 16 / 32 | 32 / 64 |
 | Learning Rate | `2.0e-4` | `1.5e-4` | `8.0e-5` |
 | Epochs | 3 | 4 | 5 |
-| 4-Bit QLoRA / Est. VRAM | Off / ~8.5 GB | Off / ~10.5 GB | Off / ~13.0 GB |
+| 4-Bit QLoRA / Est. VRAM | Off / ~9.5 GB | Off / ~11.0 GB | Off / ~13.5 GB |
 
-### Qwen 2.5 7B (`qwen25_7b`) — `Qwen/Qwen2.5-7B-Instruct`
+### Qwen 2.5 7B (`qwen25_7b`) — `Qwen/Qwen2.5-7B-Instruct` *(Requires `bitsandbytes`)*
 | Setting | Beginner | Balanced | High Quality |
 | :--- | :---: | :---: | :---: |
 | Max Seq Length | 512 tokens | 1024 tokens | 2048 tokens |
 | Rank / Alpha | 8 / 16 | 16 / 32 | 32 / 64 |
 | Learning Rate | `1.5e-4` | `1.0e-4` | `6.0e-5` |
 | Epochs | 2 | 3 | 4 |
-| 4-Bit QLoRA / Est. VRAM | **ON** / ~10.5 GB | **ON** / ~12.5 GB | **ON** / ~14.5 GB |
+| 4-Bit QLoRA / Est. VRAM | **Required** / ~10.5 GB | **Required** / ~12.5 GB | **Required** / ~14.5 GB |
 
 ---
 
@@ -68,6 +70,15 @@ LoRA Studio includes **27 curated recipes** across **3 modalities** (Image, Text
 | Epochs | 4 | 6 | 10 |
 | Precision / Est. VRAM | `bf16` / ~4.5 GB | `bf16` / ~5.5 GB | `bf16` / ~6.5 GB |
 
+### Whisper Medium (`whisper_medium`) — `openai/whisper-medium`
+| Setting | Beginner | Balanced | High Quality |
+| :--- | :---: | :---: | :---: |
+| Sample Rate | 16,000 Hz | 16,000 Hz | 16,000 Hz |
+| Rank / Alpha | 8 / 16 | 16 / 32 | 32 / 64 |
+| Learning Rate | `3.0e-4` | `2.0e-4` | `1.0e-4` |
+| Epochs | 4 | 6 | 10 |
+| Precision / Est. VRAM | `bf16` / ~8.5 GB | `bf16` / ~10.5 GB | `bf16` / ~12.5 GB |
+
 ### SpeechT5 TTS (`speecht5_tts`) — `microsoft/speecht5_tts`
 | Setting | Beginner | Balanced | High Quality |
 | :--- | :---: | :---: | :---: |
@@ -76,12 +87,3 @@ LoRA Studio includes **27 curated recipes** across **3 modalities** (Image, Text
 | Learning Rate | `2.0e-4` | `1.5e-4` | `8.0e-5` |
 | Epochs | 5 | 10 | 16 |
 | Precision / Est. VRAM | `fp32` / ~5.5 GB | `fp32` / ~6.5 GB | `fp32` / ~7.5 GB |
-
-### Orpheus 3B (`orpheus_3b`) — `canopylabs/orpheus-3b-0.1-ft`
-| Setting | Beginner | Balanced | High Quality |
-| :--- | :---: | :---: | :---: |
-| Sample Rate / Seq | 24 kHz / 512 tok | 24 kHz / 1024 tok | 24 kHz / 2048 tok |
-| Rank / Alpha | 8 / 16 | 16 / 32 | 32 / 64 |
-| Learning Rate | `1.5e-4` | `1.0e-4` | `6.0e-5` |
-| Epochs | 3 | 5 | 8 |
-| 4-Bit QLoRA / Est. VRAM | **ON** / ~11.5 GB | **ON** / ~13.5 GB | **ON** / ~15.0 GB |

@@ -14,7 +14,7 @@ LoRA Studio replaces cryptic command-line scripts and scattered config files wit
 | :--- | :--- | :--- | :--- |
 | **Image LoRA** | Stable Diffusion 1.5, SDXL 1.0, Flux.1 | Folder of photos + `.txt` captions | `.safetensors` for ComfyUI, A1111, Forge, Diffusers |
 | **Text / LLM LoRA** | Qwen 2.5 (3B / 7B QLoRA), Llama 3.2 (3B) | `.jsonl`, `.json`, or `.csv` Prompt → Response pairs | PEFT LoRA adapter (`adapter_model.safetensors`) for Transformers, vLLM, Ollama, LM Studio |
-| **Voice / Audio LoRA** | Whisper Small, SpeechT5 TTS, Orpheus 3B | Folder of short `.wav`/`.flac`/`.mp3` clips + `.txt` or `metadata.csv` | PEFT Voice/Audio adapter + processor/tokenizer |
+| **Voice / Audio LoRA** | Whisper Small, Whisper Medium, SpeechT5 TTS | Folder of short `.wav`/`.flac`/`.mp3` clips + `.txt` or `metadata.csv` | PEFT Voice/Audio adapter + saved `speaker_embedding.pt` (TTS) |
 
 ---
 
@@ -28,7 +28,7 @@ LoRA Studio replaces cryptic command-line scripts and scattered config files wit
   - **Text / LLM:** Built-in Prompt → Ideal Response editor, 1-click starter `.jsonl` template creator, OpenAI/Alpaca/CSV auto-parser, token-length checks.
   - **Voice / Audio:** Audio clip inspector (duration, sample rate, channels), inline transcript editor, `metadata.csv` import & export, clip-length checks.
 - **Plain-English Explanations Everywhere** — Every setting includes a clear subtitle and `?` tooltip; Advanced Settings stay collapsed until needed and automatically show only controls relevant to your active modality.
-- **Isolated Subprocess Training + Live Loss Curve** — Training runs in an isolated worker (`scripts/run_trainer_cli.py`) so stopping or finishing releases **100% of GPU VRAM**. Includes **Practice / Dry-Run Mode** for all three modalities.
+- **Isolated Packaged Worker (`python -m lora_studio.worker`) + Live Loss Curve** — Training runs in an isolated worker so stopping or finishing releases **100% of GPU VRAM**. Supports **Stop & Save**, live `tqdm` download progress streaming, Hugging Face tokens for gated models, and **Practice / Dry-Run Mode** for all three modalities.
 
 ---
 

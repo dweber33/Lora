@@ -2,6 +2,25 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.3.0] — 2026-12-10
+
+### Fixed
+- **Packaged Worker & In-App Installer:** Moved the worker inside the package as `lora_studio/worker.py` (launched via `sys.executable -m lora_studio.worker`) and centralized ML package specs in `lora_studio/core/dependencies.py`, fixing the `parents[2]` "Worker Missing" bug and broken wheel installs.
+- **Stop Race Condition & Windows Termination:** Bound the 6-second fallback timer strictly to the stopped `QProcess` instance (never killing a subsequent run) and switched Windows fallback to `QProcess.kill()`.
+- **Diffusers/ComfyUI/A1111 LoRA Key Export:** Image LoRAs now export through `convert_state_dict_to_diffusers(get_peft_model_state_dict(model))`, eliminating internal PEFT `.default.` key names.
+- **Voice Models & SpeechT5 Speaker Persistence:** Removed non-audio text-only Orpheus training, added **Whisper Medium**, switched audio resampling to band-limited anti-aliased resampling (`torchaudio` → `scipy.signal.resample_poly` → windowed sinc), and saved reusable SpeechT5 speaker embeddings (`speaker_embedding.pt` + `.json`, using SpeechBrain x-vector when installed or deterministic SHA-256 fallback).
+- **Honest VRAM & Hard QLoRA Guard:** Updated Flux presets to honest `24–28 GB` VRAM requirements while pre-caching text embeddings and unloading T5-XXL before GPU training; made `bitsandbytes` a hard preflight + runtime requirement whenever 4-bit QLoRA is enabled; switched SD 1.5 defaults to `bf16` with automatic `torch.amp.GradScaler("cuda")` whenever `fp16` is selected.
+- **Data Handling Bugs:** Applied `ImageOps.exif_transpose` for portrait phone photos; fixed LJSpeech `metadata.csv` parsing when transcripts contain commas; preserved multi-turn chat conversations with per-assistant-turn `-100` label masking; dropped overlong prompts whose prompt alone exceeds `max_seq_length`; allocated unique per-run subfolders (`run_YYYYMMDD_HHMMSS`) so repeated runs never collide.
+- **UI Responsiveness:** Replaced full-image thumbnail decoding on the UI thread with EXIF-aware `QImageReader.setScaledSize` + `mtime` cache and O(1) caption row updates; moved `nvidia-smi` polling off the UI thread and paused it whenever the Train page is hidden; debounced preflight refreshes; added live `\r` `tqdm` download progress streaming.
+
+### Added
+- **Stop & Save** button to finish the current step and persist LoRA weights before exiting.
+- **Hugging Face Access Token** input on Step 3 (passed securely via `HF_TOKEN` environment variable, never persisted to `config.json`).
+- **Checkpoint Preview Prompts (`sample_prompts`)** wired into Step 3 and Image training checkpoints.
+- Unified shared `_run_training_loop(...)` eliminating duplicate loop code across Image, Text, and Voice trainers, plus self-contained Flux latent packing helpers (no private Diffusers methods) and upper-bounded dependency pins.
+- Full numeric validation (`batch_size`, `gradient_accumulation_steps`, `lora_alpha`, `max_audio_seconds`, `save_every_n_epochs`) and CWD-independent default output folder (`~/LoRA_Studio_Outputs`).
+- Expanded test suite to **27 tests** (including GUI Start-button click test, Stop-vs-Next-Run race test, EXIF rotation, multi-turn masking, LJSpeech commas, LoRA key export, and optional CPU PEFT roundtrip) plus **GitHub Actions CI on `windows-latest`** (`.github/workflows/ci.yml`).
+
 ## [0.2.0] — 2026-12-10
 
 ### Added
