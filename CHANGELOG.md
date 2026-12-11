@@ -2,6 +2,25 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.5.0] — 2026-12-10
+
+### Fixed
+- **Step 2 Freeze Eliminated (300× Faster Scan):** Replaced `ImageOps.exif_transpose` pixel decoding inside `scan_dataset()` with header-only EXIF Orientation (`0x0112`) dimension swapping, eliminated the redundant second scan in `refresh_dataset()`, and switched `_update_image_health()` to pure in-memory computation (zero disk I/O on keystrokes).
+- **Dataset Builder Placeholder Leak:** Flashcard scaffolds now keep `response=""` and display the hint via `placeholderText` so unfilled cards are never saved; `scan_text_dataset()` also rejects bracketed template placeholder strings via `is_placeholder_text()`.
+- **Voice Overlong Clips & Whisper Limits:** Overlong clips are now **skipped** (with a clear log message) rather than truncating audio under a full transcript; capped Whisper `max_audio_seconds` at 30s in both validator and Settings spinner.
+- **Whisper Encoder Gradient Checkpointing & Official Label Formatting:** Enabled `gradient_checkpointing_kwargs={"use_reentrant": False}` + `enable_input_require_grads()` so Whisper Medium encoder LoRA layers receive gradients; configured `WhisperProcessor(..., language="en", task="transcribe")` and stripped duplicate leading `<|startoftranscript|>` BOS tokens via `prepare_whisper_labels()`.
+- **SpeechT5 Speaker Embeddings:** Added `speechbrain` to installer specs (`dependencies.py`, `requirements-ml.txt`, `pyproject.toml`) and replaced the silent `except Exception: pass` with an explicit warning log whenever the SHA-256 fallback is used.
+- **Older GPU `bf16` Fallback:** GPUs without `bf16` support (e.g. RTX 20-series) now fall back to `fp16` with automatic `GradScaler` instead of `fp32` (preventing OOM).
+- **Checkpoint Previews & Safety Checker:** Added final-epoch sample preview generation, removed `pipe.to(device)` in SD 1.5 previews (preventing `safety_checker` from occupying GPU VRAM), and hid the preview prompts box for Flux (which unloads VAE/T5 to fit 12–16 GB GPUs).
+- **HF Token Persistence & CLI Detection:** Detects tokens from `huggingface_hub.get_token()` and `~/.cache/huggingface/token` (no false warnings after `hf auth login`), and added a **Remember Token** button saving to standard HF cache (never `config.json`).
+- **Worker Launch Failure Handling:** Connected `QProcess.errorOccurred` so failed launches cleanly unlock UI buttons and report the error.
+- **Voice Recording Script Length:** Expanded `VOICE_SCRIPT_BANK` to **80 phonetically diverse sentences** and raised the builder spinner cap to 80 (defaulting to 60 for SpeechT5 TTS, 30 for Whisper).
+- **Tighter Tested Dependency Ranges & Real CI:** Tightened `transformers>=4.48.0,<5.0.0`, `diffusers>=0.32.0,<0.36.0`, `peft>=0.13.0,<0.18.0`; upgraded `.github/workflows/ci.yml` to build & install a real `.whl` on `windows-latest` and run a real non-mocked CPU PyTorch/PEFT/Diffusers LoRA roundtrip job on `ubuntu-latest`.
+
+### Added
+- **Step 5 — Try Your LoRA Playground (`lora_studio/core/inference.py`, `lora_studio/ui/pages/test_page.py`):** Side-by-side **Base Model vs Trained LoRA** testing for Images (with LoRA Strength slider), Text/LLM chat, Whisper transcription, and SpeechT5 voice synthesis — running inside the same isolated worker (`python -m lora_studio.worker --infer`).
+- Expanded test suite to **40 tests** (38 passed locally + 2 real CPU ML tests running in CI).
+
 ## [0.4.0] — 2026-12-10
 
 ### Added

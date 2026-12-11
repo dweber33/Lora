@@ -32,6 +32,7 @@ LoRA Studio replaces cryptic command-line scripts and scattered config files wit
   - **Text / LLM:** Built-in Prompt → Ideal Response editor, 1-click starter `.jsonl` template creator, OpenAI/Alpaca/CSV auto-parser, token-length checks.
   - **Voice / Audio:** Audio clip inspector (duration, sample rate, channels), inline transcript editor, `metadata.csv` import & export, clip-length checks.
 - **Plain-English Explanations Everywhere** — Every setting includes a clear subtitle and `?` tooltip; Advanced Settings stay collapsed until needed and automatically show only controls relevant to your active modality.
+- **Step 5 — Try Your LoRA Playground** — Test your trained Image, Text, or Voice LoRA right inside LoRA Studio with a **LoRA Strength slider** and **Base Model vs With Your LoRA** side-by-side comparison (runs in the same isolated worker so VRAM frees 100% when done).
 - **Isolated Packaged Worker (`python -m lora_studio.worker`) + Live Loss Curve** — Training runs in an isolated worker so stopping or finishing releases **100% of GPU VRAM**. Supports **Stop & Save**, live `tqdm` download progress streaming, Hugging Face tokens for gated models, and **Practice / Dry-Run Mode** for all three modalities.
 
 ---
@@ -54,9 +55,9 @@ LoRA Studio replaces cryptic command-line scripts and scattered config files wit
 | :---: | :---: |
 | ![Guided Builder Prepare](docs/screenshots/06c_builder_prepare.png) | ![Voice Teleprompter](docs/screenshots/06d_builder_voice_teleprompter.png) |
 
-| Learn & Environment Setup | |
+| Step 5 — Try Your LoRA (Base vs LoRA) | Learn & Environment Setup |
 | :---: | :---: |
-| ![Learn and Setup](docs/screenshots/05_learn_and_setup.png) | |
+| ![Try Your LoRA](docs/screenshots/07_try_your_lora.png) | ![Learn and Setup](docs/screenshots/05_learn_and_setup.png) |
 
 ---
 
