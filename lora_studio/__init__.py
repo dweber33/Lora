@@ -1,5 +1,5 @@
 """LoRA Studio — Native desktop GUI for training Image, Text (LLM), and Voice LoRAs."""
 
 __app_name__ = "LoRA Studio"
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 __repo_url__ = "https://github.com/dweber33/Lora"

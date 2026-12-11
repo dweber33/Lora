@@ -540,7 +540,12 @@ class DatasetPage(QWidget):
 
     def open_dataset_builder(self) -> None:
         """Open the Guided Dataset Builder add-on for the active modality and apply its output."""
-        dlg = DatasetBuilderDialog(self.config.get_modality(), parent=self)
+        dlg = DatasetBuilderDialog(
+            self.config.get_modality(),
+            current_model=self.config.get_model_family(),
+            current_preset=self.config.get_preset(),
+            parent=self,
+        )
         if dlg.exec() != DatasetBuilderDialog.DialogCode.Accepted or dlg.result_data is None:
             return
         res = dlg.result_data

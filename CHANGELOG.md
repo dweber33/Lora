@@ -2,6 +2,21 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.6.0] — 2026-12-10
+
+### Added
+- **Concrete Shot-by-Shot Guide & Golden Rules (Guided Dataset Builder Stage 2):**
+  - Replaced the generic shot-count checklist with concrete numbered shot guides per category across Image blueprints — including **20 specific Person / Face shots** (*8 Close-ups, 6 Waist-up / Medium, 4 Full-body, 2 Side Profiles*) plus concrete lists for *Pet*, *Product / Object*, and *Art Style*.
+  - Added a plain-English **Golden Rules of Captioning & Variety** section explaining how to vary everything except the subject's face, caption changing details (clothes, lighting, pose, background) while leaving permanent facial traits bound to the trigger word, avoid AI-swapped backgrounds / beauty filters / close wide-angle selfies, and keep hair/facial hair consistent.
+  - Added side-by-side **Good vs. Weak Caption** example cards tailored to each blueprint (`CaptionExample`).
+- **Interactive Per-Photo Coach & Live Crop Preview (Guided Dataset Builder Stage 3):**
+  - Upgraded Image Build & Prepare into a photo-by-photo workspace with **Prev / Next navigation**, a **thumbnail strip**, and a **live Coverage Progress bar** tracking each shot category (*Close-up 0/8, Waist-up 0/6, Full-body 0/4, Side Profile 0/2*) with missing-shot hints.
+  - Added per-photo **Shot Category** pills, per-photo clickable **Caption Chips** (Framing, Angle, Expression, Outfit, Lighting, Background), unique editable captions per photo, and a one-click **Fill Unedited Photos with Base Trigger + Class** fallback.
+  - Built a native `QPainter` **`CropPreviewWidget`** that previews the exact square crop box with rule-of-thirds guides and lets users pick **Top-Weighted (Portraits)**, **Center**, or **Bottom** crop alignment (auto-defaulting tall vertical phone portraits to `top` so foreheads/heads aren't cropped off).
+  - Added automatic per-photo **quality checks** on import (`analyze_photo_drafts`) that flag blurry/soft photos, dark/underexposed photos, low-resolution images (`<768px`), tiny files (`<256px`), exact SHA-256 duplicates, and tall vertical aspect ratios.
+- **Step 1 Model Preservation:** `DatasetBuilderDialog` now receives the user's currently selected model and defaults **Also apply recommended recipe** to **unchecked** when a compatible model (such as **Flux.1**) is already selected, preventing accidental resets to SDXL.
+- **Expanded Tests:** Added unit and offscreen GUI tests covering shot-list blueprints, Golden Rules, Good/Weak examples, Top/Center/Bottom portrait crop math, blur/dark/low-res/duplicate/tall-portrait diagnostics, per-photo captioning + fallback, coverage tracking, and Flux.1 model preservation (**43 total tests**: 41 passed locally + 2 real CPU ML tests in CI).
+
 ## [0.5.0] — 2026-12-10
 
 ### Fixed

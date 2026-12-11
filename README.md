@@ -23,10 +23,10 @@ LoRA Studio replaces cryptic command-line scripts and scattered config files wit
 - **Native Desktop GUI (PySide6 / Qt 6)** — Fast startup, zero browser tabs, native file dialogs, and drag-and-drop folders.
 - **27 Guided Presets (9 Models × 3 Tiers)** — Pick **Beginner (Fast & Safe)**, **Balanced**, or **High Quality** for any Image, Text, or Voice model.
 - **Automatic GPU & VRAM Fit Check** — Reads your NVIDIA GPU telemetry (e.g., RTX 5070 Ti 16 GB) and checks whether your chosen recipe fits comfortably in VRAM.
-- **✨ Guided Dataset Builder (Novice Add-On)** — Click **✨ Guided Dataset Builder** on Step 2 to pick your goal (*Person/Face*, *Pet*, *Product/Object*, *Art Style*, *Writing Voice*, *Domain Q&A*, *Structured Assistant*, *Whisper Dictation*, or *SpeechT5 Voice*), follow an interactive coverage checklist & Do/Don't coach, and auto-prepare your dataset:
-  - **Image Auto-Prep:** Safely copies raw photos, fixes sideways phone EXIF rotation, downscales huge images, skips duplicates/tiny files, generates safe trigger words (`ohwx_<name>`), and builds starter captions using clickable tag chips.
+- **✨ Guided Dataset Builder (Novice Coach)** — Click **✨ Guided Dataset Builder** on Step 2 to pick your goal (*Person/Face*, *Pet*, *Product/Object*, *Art Style*, *Writing Voice*, *Domain Q&A*, *Structured Assistant*, *Whisper Dictation*, or *SpeechT5 Voice*), follow a concrete **Shot-by-Shot Guide**, **Golden Rules of Captioning & Variety**, and **Good vs. Weak Caption** examples (while keeping your Step 1 model selection intact), then prepare your dataset:
+  - **Interactive Per-Photo Coach (Images):** Step through imported photos one by one with a live **Coverage Progress** bar (Close-ups / Waist-up / Full-body / Side Profile), assign per-photo shot categories, build unique captions with clickable chips + unedited fallback, preview the live **square crop overlay** with **Top-Weighted (Portraits) / Center / Bottom** alignment so heads never get cut off, and catch blurry, dark, low-res (`<768px`), duplicate, or tall-portrait photos automatically.
   - **Text Flashcard Coach:** Walks you one question at a time in plain English and exports a clean `.jsonl` file.
-  - **Voice Script & Teleprompter:** Generates a phonetically rich recording script with your custom jargon, creates pre-named `.txt` transcripts + `metadata.csv`, and displays a large on-screen teleprompter.
+  - **Voice Script & Teleprompter:** Generates an 80-line phonetically rich recording script with your custom jargon, creates pre-named `.txt` transcripts + `metadata.csv`, and displays a large on-screen teleprompter.
 - **Dedicated Dataset Studios for All 3 Modalities**
   - **Images:** Drag-and-drop gallery, inline `.txt` caption editor, one-click starter captions, batch trigger-word prepender, resolution & readiness checks.
   - **Text / LLM:** Built-in Prompt → Ideal Response editor, 1-click starter `.jsonl` template creator, OpenAI/Alpaca/CSV auto-parser, token-length checks.
@@ -47,13 +47,13 @@ LoRA Studio replaces cryptic command-line scripts and scattered config files wit
 | :---: | :---: |
 | ![Voice Dataset](docs/screenshots/02c_voice_dataset.png) | ![Train and Monitor](docs/screenshots/04_train_and_monitor.png) |
 
-| Step 3 — Context-Aware Settings | Guided Dataset Builder — Novice Wizard |
+| Guided Builder — Shot-by-Shot Guide & Golden Rules | Guided Builder — Interactive Per-Photo Coach & Crop Preview |
 | :---: | :---: |
-| ![Project Settings](docs/screenshots/03_project_settings.png) | ![Guided Dataset Builder](docs/screenshots/06b_builder_coach.png) |
+| ![Guided Dataset Builder](docs/screenshots/06b_builder_coach.png) | ![Guided Builder Prepare](docs/screenshots/06c_builder_prepare.png) |
 
-| Guided Builder — Caption Chips & Auto-Prep | Guided Builder — Voice Teleprompter |
+| Step 3 — Context-Aware Settings | Guided Builder — Voice Teleprompter |
 | :---: | :---: |
-| ![Guided Builder Prepare](docs/screenshots/06c_builder_prepare.png) | ![Voice Teleprompter](docs/screenshots/06d_builder_voice_teleprompter.png) |
+| ![Project Settings](docs/screenshots/03_project_settings.png) | ![Voice Teleprompter](docs/screenshots/06d_builder_voice_teleprompter.png) |
 
 | Step 5 — Try Your LoRA (Base vs LoRA) | Learn & Environment Setup |
 | :---: | :---: |
