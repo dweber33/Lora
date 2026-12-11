@@ -506,6 +506,56 @@ VOICE_SCRIPT_BANK: Tuple[str, ...] = (
     "Sharp details and balanced contrast make photographs stand out immediately.",
     "A curious orange cat watched the raindrops race down the windowpane.",
     "With a clean dataset ready to go, training becomes smooth and predictable.",
+    "Early fog lifted over the quiet valley as hikers laced up their boots.",
+    "Two silver trains glided smoothly past the crowded downtown platform.",
+    "Always back up your project folder before testing an experimental change.",
+    "Did you hear the owl hooting softly from the oak tree last night?",
+    "Crisp mountain air made the steep climb feel surprisingly refreshing.",
+    "Twelve handwritten postcards arrived safely from friends across Europe.",
+    "Careful listening reveals subtle rhythms in everyday conversation.",
+    "The brass compass needle swung steadily north against the glass dial.",
+    "Should we schedule a quick check-in tomorrow morning at nine thirty?",
+    "Warm cinnamon rolls cooled beside a pitcher of fresh orange juice.",
+    "Small consistent habits beat sporadic bursts of frantic effort every time.",
+    "Purple wildflowers swayed gently along the edge of the narrow dirt trail.",
+    "He folded the blueprint carefully and placed it back inside the tube.",
+    "How far is the nearest lighthouse from the sandy southern cove?",
+    "Velvet curtains framed the stage just before the orchestra tuned up.",
+    "Clear punctuation helps listeners follow complex ideas without stumbling.",
+    "Three playful otters tumbled happily into the clear blue river.",
+    "Please verify your spelling whenever you enter an unfamiliar technical term.",
+    "Sunlight glittered across the ripples while sailboats drifted toward shore.",
+    "A sturdy oak workbench makes woodworking both safer and more enjoyable.",
+    "Could you repeat that final figure one more time, just a bit slower?",
+    "Cool evening breezes carried the scent of pine needles through the cabin.",
+    "Every photograph tells a slightly different story depending on the light.",
+    "Forty-eight colorful marbles clinked together inside the heavy glass jar.",
+    "Simple tools that explain themselves clearly save hours of frustration.",
+    "The old stone bridge survived three centuries of winter floods.",
+    "Where did you put the spare batteries for the wireless microphone?",
+    "Fresh lemon zest brightened the pasta sauce with a clean citrus aroma.",
+    "Patience and steady practice turn tricky techniques into second nature.",
+    "Amber streetlights flickered on one by one along the wet boulevard.",
+    "Would a shorter example make this concept easier for newcomers to grasp?",
+    "Bright emerald moss covered the fallen log beside the rushing waterfall.",
+    "Remember to pause naturally at commas so your cadence stays relaxed.",
+    "Sixteen glossy photographs lay arranged neatly across the studio desk.",
+    "Unexpected detours often lead to the most memorable discoveries of a trip.",
+    "A gentle breeze rattled the wooden shutters on the second floor.",
+    "Can we export the finished weights and test them right away?",
+    "Dark roast espresso paired wonderfully with a crisp almond biscotti.",
+    "Clean acoustic spaces keep echoes from coloring your natural voice.",
+    "The silver wristwatch kept accurate time for more than forty years.",
+    "What surprised you most when you tried training your very first model?",
+    "Soft snowflakes settled quietly on the cedar fence posts at dusk.",
+    "Honest feedback early in a project prevents expensive mistakes later on.",
+    "Five red kayaks rested upside down along the sunny wooden dock.",
+    "Keep your shoulders relaxed and breathe comfortably between sentences.",
+    "A distant freight train echoed softly across the wide prairie midnight.",
+    "Which color palette feels more inviting for the main dashboard view?",
+    "Ripe peaches and sweet cherries filled the woven wicker basket.",
+    "Thoughtful design removes guesswork so creators can focus on their craft.",
+    "Press record whenever you feel ready, and enjoy hearing your custom model come to life.",
 )
 
 
@@ -659,18 +709,18 @@ def build_text_scaffold(
                 TextExample(
                     system=system_prompt,
                     prompt=prompt,
-                    response=f"[Write your ideal {tone} answer about {topic} here]",
+                    response="",  # Kept empty so unfilled cards are NEVER saved as training answers!
                 )
             )
     return examples
 
 
 def generate_voice_recording_script(
-    num_lines: int = 20,
+    num_lines: int = 30,
     custom_terms: List[str] | None = None,
 ) -> List[str]:
-    """Generate a phonetically diverse recording script incorporating optional custom vocabulary."""
-    count = max(5, min(40, num_lines))
+    """Generate up to 80 phonetically diverse recording lines incorporating optional custom vocabulary."""
+    count = max(5, min(len(VOICE_SCRIPT_BANK), num_lines))
     lines: List[str] = []
 
     cleaned_terms = [t.strip() for t in (custom_terms or []) if t.strip()]

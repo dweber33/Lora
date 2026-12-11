@@ -547,14 +547,20 @@ class TrainingConfig:
                 )
             )
 
-        if modality == Modality.VOICE and (self.max_audio_seconds < 1 or self.max_audio_seconds > 120):
-            issues.append(
-                ValidationIssue(
-                    level="error",
-                    field="max_audio_seconds",
-                    message="Max Clip Length must be between 1 and 120 seconds.",
+        if modality == Modality.VOICE:
+            is_whisper = self.get_model_family() in (ModelFamily.WHISPER_SMALL, ModelFamily.WHISPER_MEDIUM)
+            max_allowed = 30 if is_whisper else 60
+            if self.max_audio_seconds < 1 or self.max_audio_seconds > max_allowed:
+                issues.append(
+                    ValidationIssue(
+                        level="error",
+                        field="max_audio_seconds",
+                        message=(
+                            f"Max Clip Length must be between 1 and {max_allowed} seconds"
+                            + (" (Whisper only processes up to 30s of audio)." if is_whisper else ".")
+                        ),
+                    )
                 )
-            )
 
         if self.epochs < 1:
             issues.append(ValidationIssue(level="error", field="epochs", message="Epochs must be at least 1."))

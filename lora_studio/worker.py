@@ -1,4 +1,4 @@
-"""Packaged isolated CLI worker invoked via `python -m lora_studio.worker`."""
+"""Packaged isolated CLI worker invoked via `python -m lora_studio.worker` (supports training and inference)."""
 
 from __future__ import annotations
 
@@ -6,15 +6,29 @@ import argparse
 from pathlib import Path
 
 from lora_studio.core.config import TrainingConfig
+from lora_studio.core.inference import InferenceRequest, run_inference
 from lora_studio.core.trainer import emit_event, run_training
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="LoRA Studio isolated training worker")
-    parser.add_argument("--config", required=True, help="Path to TrainingConfig JSON file")
+    parser = argparse.ArgumentParser(description="LoRA Studio isolated training & inference worker")
+    parser.add_argument("--config", default="", help="Path to TrainingConfig JSON file (training mode)")
+    parser.add_argument("--infer", default="", help="Path to InferenceRequest JSON file (Try Your LoRA mode)")
     parser.add_argument("--cancel-flag", default="", help="Optional path to immediate stop flag file")
     parser.add_argument("--save-cancel-flag", default="", help="Optional path to stop-and-save flag file")
     args = parser.parse_args(argv)
+
+    if args.infer:
+        try:
+            req = InferenceRequest.load_json(args.infer)
+        except Exception as exc:
+            emit_event("error", message=f"Could not read inference request: {exc}")
+            return 1
+        return run_inference(req)
+
+    if not args.config:
+        emit_event("error", message="Either --config or --infer must be provided.")
+        return 1
 
     try:
         config = TrainingConfig.load_json(args.config)

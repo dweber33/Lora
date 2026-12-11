@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
 from lora_studio.core.config import FIELD_EXPLANATIONS, TrainingConfig
 from lora_studio.core.dataset import scan_dataset
 from lora_studio.core.presets import Modality, get_modality_spec, get_model_spec, get_preset_spec
-from lora_studio.core.system_info import EnvironmentStatus, GpuInfo, inspect_environment, query_gpu_info
+from lora_studio.core.system_info import EnvironmentStatus, GpuInfo, detect_hf_token, inspect_environment, query_gpu_info
 from lora_studio.core.text_dataset import scan_text_dataset
 from lora_studio.core.trainer import parse_event_line
 from lora_studio.core.voice_dataset import scan_voice_dataset
@@ -51,6 +51,7 @@ class TrainPage(QWidget):
     """Step 4: Start/stop training across Image, Text, and Voice LoRAs with live telemetry."""
 
     jump_to_page = Signal(int)
+    run_completed = Signal(str)
     _gpu_polled = Signal(object)
 
     def __init__(self, config: TrainingConfig, initial_gpu: GpuInfo | None = None, parent: QWidget | None = None) -> None:
@@ -315,14 +316,14 @@ class TrainPage(QWidget):
             )
             self.fix_btn.setVisible(True)
             self.fix_btn.setText("Open Learn & Setup")
-            self._fix_target_page = 4
+            self._fix_target_page = 5
             self.start_btn.setEnabled(not self.is_running())
-        elif mspec.requires_hf_token and (not self.config.dry_run) and not (self._hf_token or os.environ.get("HF_TOKEN")):
+        elif mspec.requires_hf_token and (not self.config.dry_run) and not (self._hf_token or detect_hf_token()):
             self._set_banner_style("WarningBanner")
             self.preflight_text.setText(
                 f"{summary_line}<br/>"
                 f"<span style='color:#FDE68A;'><b>Gated model notice:</b> {mspec.short_name} requires a Hugging Face token. "
-                "Enter one on Step 3 (Project Settings) if you haven't logged in via huggingface-cli.</span>"
+                "Enter one on Step 3 (Project Settings) or run <code>hf auth login</code>.</span>"
             )
             self.fix_btn.setVisible(True)
             self.fix_btn.setText("Enter HF Token")
@@ -408,6 +409,7 @@ class TrainPage(QWidget):
         proc.setProcessEnvironment(env)
 
         proc.readyReadStandardOutput.connect(lambda p=proc: self._on_process_output(p))
+        proc.errorOccurred.connect(lambda err, p=proc: self._on_process_error(p, err))
         proc.finished.connect(lambda code, status, p=proc: self._on_process_finished(p, code, status))
         self._process = proc
 
@@ -540,6 +542,8 @@ class TrainPage(QWidget):
                 PALETTE["success"],
             )
             self._append_log(f"[Completed] Saved to: {out_file or out_dir}")
+            if out_file or out_dir:
+                self.run_completed.emit(str(out_file or out_dir))
         elif etype == "cancelled":
             msg = evt.get("message", "Training stopped by user.")
             self.stage_card.set_metric("Stopped", msg, PALETTE["warning"])
@@ -548,6 +552,19 @@ class TrainPage(QWidget):
             msg = evt.get("message", "Unknown training error.")
             self.stage_card.set_metric("Error", "Check log below for details", PALETTE["danger"])
             self._append_log(f"[Error] {msg}")
+
+    def _on_process_error(self, proc: QProcess, err) -> None:
+        """Handle worker launch failures cleanly so UI buttons never get stuck disabled."""
+        if proc is not self._process:
+            return
+        self._process = None
+        self.start_btn.setEnabled(True)
+        self.stop_btn.setEnabled(False)
+        self.stop_save_btn.setEnabled(False)
+        self.dry_run_check.setEnabled(True)
+        self.stage_card.set_metric("Launch Error", "Worker failed to start", PALETTE["danger"])
+        self._append_log(f"[Error] Could not launch worker process ({err}): {proc.errorString()}")
+        self.refresh_preflight()
 
     def _on_process_finished(self, proc: QProcess, exit_code: int, _exit_status) -> None:
         if proc is not self._process:

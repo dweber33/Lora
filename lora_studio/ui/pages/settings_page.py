@@ -25,7 +25,8 @@ from PySide6.QtWidgets import (
 )
 
 from lora_studio.core.config import FIELD_EXPLANATIONS, TrainingConfig
-from lora_studio.core.presets import Modality, get_modality_spec, get_model_spec, get_preset_spec
+from lora_studio.core.presets import Modality, ModelFamily, get_modality_spec, get_model_spec, get_preset_spec
+from lora_studio.core.system_info import detect_hf_token, save_hf_token
 
 
 def _explained_block(field_key: str, widget: QWidget) -> QWidget:
@@ -184,12 +185,29 @@ class SettingsPage(QWidget):
         out_row.addWidget(browse_out)
         basics_layout.addWidget(_explained_block("output_dir", out_wrap), 2, 0, 1, 2)
 
-        # Optional Hugging Face Token (session-only, never written into config.json!)
+        # Optional Hugging Face Token (detects existing hf auth login; optional Save to HF cache, never config.json!)
+        hf_wrap = QWidget()
+        hf_wrap.setStyleSheet("background: transparent;")
+        hf_row = QHBoxLayout(hf_wrap)
+        hf_row.setContentsMargins(0, 0, 0, 0)
+        hf_row.setSpacing(6)
         self.hf_token_edit = QLineEdit()
         self.hf_token_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.hf_token_edit.setPlaceholderText("hf_... (only needed for gated models like Llama 3.2 or FLUX.1-dev)")
+        existing_tok = detect_hf_token()
+        self.hf_token_edit.setPlaceholderText(
+            "✓ Existing Hugging Face login detected (leave blank or paste new token)"
+            if existing_tok
+            else "hf_... (only needed for gated models like Llama 3.2 or FLUX.1-dev)"
+        )
         self.hf_token_edit.textChanged.connect(lambda txt: self.hf_token_changed.emit(txt.strip()))
-        basics_layout.addWidget(_explained_block("hf_token", self.hf_token_edit), 3, 0, 1, 2)
+        hf_row.addWidget(self.hf_token_edit, 1)
+
+        save_hf_btn = QPushButton("Remember Token")
+        save_hf_btn.setObjectName("SecondaryButton")
+        save_hf_btn.setToolTip("Saves token to standard ~/.cache/huggingface/token (never inside config.json).")
+        save_hf_btn.clicked.connect(self._save_hf_token)
+        hf_row.addWidget(save_hf_btn)
+        basics_layout.addWidget(_explained_block("hf_token", hf_wrap), 3, 0, 1, 2)
 
         # Optional Checkpoint Preview Prompts (Image mode)
         self.sample_prompts_edit = QPlainTextEdit()
@@ -360,14 +378,18 @@ class SettingsPage(QWidget):
         self._syncing = True
         try:
             modality = self.config.get_modality()
+            family = self.config.get_model_family()
             is_img = modality == Modality.IMAGE
             is_txt = modality == Modality.TEXT
             is_voice = modality == Modality.VOICE
+            is_whisper = family in (ModelFamily.WHISPER_SMALL, ModelFamily.WHISPER_MEDIUM)
 
             self.trigger_block.setVisible(is_img)
-            self.sample_prompts_block.setVisible(is_img)
+            # Sample previews supported on SD 1.5 & SDXL (Flux unloads VAE/T5 to save VRAM)
+            self.sample_prompts_block.setVisible(is_img and family != ModelFamily.FLUX)
             self.system_prompt_block.setVisible(is_txt)
             self.speaker_block.setVisible(is_voice)
+            self.max_audio_spin.setMaximum(30 if is_whisper else 60)
 
             self.resolution_block.setVisible(is_img)
             self.seq_len_block.setVisible(is_txt)
@@ -470,6 +492,19 @@ class SettingsPage(QWidget):
 
         self._update_preset_summary()
         self.config_changed.emit()
+
+    def _save_hf_token(self) -> None:
+        tok = self.hf_token_edit.text().strip()
+        if not tok:
+            QMessageBox.information(self, "Enter a Token First", "Paste your Hugging Face token first to remember it.")
+            return
+        dest = save_hf_token(tok)
+        self.hf_token_changed.emit(tok)
+        QMessageBox.information(
+            self,
+            "Token Saved",
+            f"Saved token to standard Hugging Face cache:\n{dest}\n(Never stored inside project config.json files.)",
+        )
 
     def _browse_base_model(self) -> None:
         path, _ = QFileDialog.getOpenFileName(

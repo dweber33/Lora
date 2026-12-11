@@ -31,6 +31,7 @@ from lora_studio.core.dataset import (
     DatasetSummary,
     HealthCheck,
     auto_generate_starter_captions,
+    compute_dataset_checks,
     prepend_trigger_word,
     scan_dataset,
     write_caption,
@@ -677,9 +678,10 @@ class DatasetPage(QWidget):
         self._update_image_health()
 
     def _update_image_health(self) -> None:
-        if self.config.dataset_dir:
-            self.summary = scan_dataset(
-                self.config.dataset_dir,
+        # Pure in-memory health recomputation — zero disk I/O on keystrokes or caption edits!
+        if self.summary.folder is not None:
+            self.summary.checks = compute_dataset_checks(
+                self.summary.items,
                 target_resolution=self.config.resolution,
                 trigger_word=self.config.trigger_word,
             )

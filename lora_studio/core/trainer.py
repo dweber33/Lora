@@ -174,6 +174,24 @@ def _build_lr_lambda(scheduler_name: str, warmup_steps: int, total_steps: int) -
     return lr_lambda
 
 
+def prepare_whisper_labels(token_ids: List[int], decoder_start_token_id: Optional[int]) -> List[int]:
+    """Strip duplicate leading <|startoftranscript|> BOS token per Hugging Face Whisper fine-tuning spec."""
+    if decoder_start_token_id is not None and token_ids and token_ids[0] == decoder_start_token_id:
+        return list(token_ids[1:])
+    return list(token_ids)
+
+
+def resolve_cuda_precision_name(requested_precision: str, cuda_available: bool, bf16_supported: bool) -> str:
+    """Resolve effective precision; falls back bf16 -> fp16 (with GradScaler) on older GPUs (e.g. RTX 20-series)."""
+    if not cuda_available:
+        return "fp32"
+    if requested_precision == "bf16":
+        return "bf16" if bf16_supported else "fp16"
+    if requested_precision == "fp16":
+        return "fp16"
+    return "fp32"
+
+
 def _select_device_and_dtype(config: TrainingConfig):
     import torch
 
@@ -187,12 +205,19 @@ def _select_device_and_dtype(config: TrainingConfig):
             ),
         )
 
-    if config.mixed_precision == "bf16" and device.type == "cuda" and torch.cuda.is_bf16_supported():
-        weight_dtype = torch.bfloat16
-    elif config.mixed_precision == "fp16" and device.type == "cuda":
-        weight_dtype = torch.float16
-    else:
-        weight_dtype = torch.float32
+    bf16_ok = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    resolved = resolve_cuda_precision_name(config.mixed_precision, device.type == "cuda", bf16_ok)
+    if config.mixed_precision == "bf16" and resolved == "fp16":
+        emit_event(
+            "log",
+            message="GPU does not support bf16 (e.g. RTX 20-series) — automatically using fp16 with GradScaler to save VRAM.",
+        )
+
+    weight_dtype = {
+        "bf16": torch.bfloat16,
+        "fp16": torch.float16,
+        "fp32": torch.float32,
+    }[resolved]
 
     torch.manual_seed(config.seed)
     if device.type == "cuda":
@@ -303,6 +328,13 @@ def _run_training_loop(
                 except Exception as exc:
                     emit_event("log", message=f"Warning: checkpoint sample preview failed: {exc}")
 
+    # Generate final-epoch preview samples if configured
+    if sample_fn is not None:
+        try:
+            sample_fn(out_dir / "samples", config.epochs)
+        except Exception as exc:
+            emit_event("log", message=f"Warning: final sample preview failed: {exc}")
+
     return ("completed", global_step, final_loss, checkpoints)
 
 
@@ -396,6 +428,17 @@ def _run_dry_run(
                     draw.text((18, 56), config.sample_prompts[0][:44], fill=(147, 197, 253))
                     im.save(sample_img)
                     emit_event("sample", path=str(sample_img), epoch=epoch, prompt=config.sample_prompts[0])
+
+    if modality == Modality.IMAGE and config.sample_prompts and not stopped_and_saved:
+        samples_dir = out_dir / "samples"
+        samples_dir.mkdir(parents=True, exist_ok=True)
+        final_sample = samples_dir / f"epoch_{epochs:02d}_final_sample_01.png"
+        im = Image.new("RGB", (384, 384), color=(24, 38, 66))
+        draw = ImageDraw.Draw(im)
+        draw.text((18, 24), f"Dry-Run Final Preview (Epoch {epochs})", fill=(241, 245, 249))
+        draw.text((18, 56), config.sample_prompts[0][:44], fill=(147, 197, 253))
+        im.save(final_sample)
+        emit_event("sample", path=str(final_sample), epoch=epochs, prompt=config.sample_prompts[0])
 
     final_note = out_dir / f"{config.safe_project_slug()}_DRY_RUN_README.txt"
     final_note.write_text(
@@ -606,13 +649,20 @@ def _run_image_training(
             return F.mse_loss(model_pred.float(), noise.float(), reduction="mean")
 
         if config.sample_prompts:
+            # Avoid moving safety_checker onto GPU during previews!
+            if hasattr(pipe, "safety_checker"):
+                pipe.safety_checker = None
+
             def _sample_sd15(samples_dir: Path, epoch: int) -> None:
                 samples_dir.mkdir(parents=True, exist_ok=True)
                 unet.eval()
-                pipe.to(device)
                 with torch.no_grad():
                     for idx, prompt in enumerate(config.sample_prompts[:3], start=1):
-                        img = pipe(prompt, num_inference_steps=20, generator=torch.Generator(device=device).manual_seed(config.seed)).images[0]
+                        img = pipe(
+                            prompt,
+                            num_inference_steps=20,
+                            generator=torch.Generator(device=device).manual_seed(config.seed),
+                        ).images[0]
                         p = samples_dir / f"epoch_{epoch:02d}_sample_{idx:02d}.png"
                         img.save(p)
                         emit_event("sample", path=str(p), epoch=epoch, prompt=prompt)
@@ -1146,8 +1196,15 @@ def _resample_waveform(samples, orig_sr: int, target_sr: int):
         import torchaudio  # type: ignore
 
         return torchaudio.functional.resample(samples, orig_freq=orig_sr, new_freq=target_sr)
-    except Exception:
-        pass
+    except Exception as exc:
+        emit_event(
+            "log",
+            message=(
+                f"WARNING: SpeechBrain speaker x-vector extractor unavailable ({type(exc).__name__}: {exc}). "
+                "Using a deterministic SHA-256 placeholder speaker vector instead of extracting your real voice timbre. "
+                "Install 'speechbrain' via Learn & Setup for true speaker-matched SpeechT5 embeddings."
+            ),
+        )
 
     try:
         import torch
@@ -1157,8 +1214,15 @@ def _resample_waveform(samples, orig_sr: int, target_sr: int):
         up, down = target_sr // g, orig_sr // g
         resampled = resample_poly(samples.cpu().numpy(), up, down).astype("float32")
         return torch.from_numpy(resampled)
-    except Exception:
-        pass
+    except Exception as exc:
+        emit_event(
+            "log",
+            message=(
+                f"WARNING: SpeechBrain speaker x-vector extractor unavailable ({type(exc).__name__}: {exc}). "
+                "Using a deterministic SHA-256 placeholder speaker vector instead of extracting your real voice timbre. "
+                "Install 'speechbrain' via Learn & Setup for true speaker-matched SpeechT5 embeddings."
+            ),
+        )
 
     # Pure-PyTorch Hann-windowed sinc fallback (anti-aliased, never bare linear interpolation)
     import torch
@@ -1239,8 +1303,15 @@ def _compute_and_save_speaker_embedding(clips: List[Any], speaker_name: str, sam
         if vecs:
             embed = torch.nn.functional.normalize(torch.stack(vecs).mean(dim=0, keepdim=True), dim=-1)
             method = "speechbrain_xvector"
-    except Exception:
-        pass
+    except Exception as exc:
+        emit_event(
+            "log",
+            message=(
+                f"WARNING: SpeechBrain speaker x-vector extractor unavailable ({type(exc).__name__}: {exc}). "
+                "Using a deterministic SHA-256 placeholder speaker vector instead of extracting your real voice timbre. "
+                "Install 'speechbrain' via Learn & Setup for true speaker-matched SpeechT5 embeddings."
+            ),
+        )
 
     if embed is None:
         # Stable across Python runs (SHA-256 of speaker_name, never randomized hash())
@@ -1278,37 +1349,67 @@ def _run_voice_training(
     from peft import LoraConfig, get_peft_model
     from torch.utils.data import DataLoader, Dataset
 
+    model_family = config.get_model_family()
+    is_whisper = model_family in (ModelFamily.WHISPER_SMALL, ModelFamily.WHISPER_MEDIUM)
+    effective_max_sec = min(config.max_audio_seconds, 30) if is_whisper else config.max_audio_seconds
+
     ds_summary = scan_voice_dataset(
         config.dataset_dir,
         target_sample_rate=config.sample_rate,
-        max_audio_seconds=config.max_audio_seconds,
+        max_audio_seconds=effective_max_sec,
     )
-    transcribed = [c for c in ds_summary.items if c.has_transcript]
-    if not transcribed:
+    transcribed_all = [c for c in ds_summary.items if c.has_transcript]
+    if not transcribed_all:
         emit_event(
             "error",
             message="No transcribed audio clips found. Add .txt transcripts or metadata.csv on Step 2 first.",
         )
         return 1
 
+    # Skip overlong clips instead of truncating audio under a full transcript (prevents hallucinations!)
+    transcribed = [c for c in transcribed_all if c.duration_sec <= 0 or c.duration_sec <= effective_max_sec]
+    skipped_long = len(transcribed_all) - len(transcribed)
+    if skipped_long > 0:
+        emit_event(
+            "log",
+            message=(
+                f"Skipped {skipped_long} clip(s) longer than {effective_max_sec}s instead of truncating audio "
+                "under a full transcript. Split long recordings into 3–15s sentences to include them."
+            ),
+        )
+    if not transcribed:
+        emit_event(
+            "error",
+            message=(
+                f"All {len(transcribed_all)} audio clip(s) exceed the {effective_max_sec}s limit. "
+                "Split clips into 3–15s sentences or raise Max Clip Length on Step 3."
+            ),
+        )
+        return 1
+
     device, weight_dtype = _select_device_and_dtype(config)
     use_grad_scaler = device.type == "cuda" and weight_dtype == torch.float16
-    model_family = config.get_model_family()
     model_spec = get_model_spec(model_family)
     out_dir = config.create_run_output_path()
 
     emit_event("stage", stage=f"Loading {model_spec.short_name} voice model...")
 
-    if model_family in (ModelFamily.WHISPER_SMALL, ModelFamily.WHISPER_MEDIUM):
+    if is_whisper:
         from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
-        processor = WhisperProcessor.from_pretrained(config.base_model.strip())
+        processor = WhisperProcessor.from_pretrained(config.base_model.strip(), language="en", task="transcribe")
         base_model = WhisperForConditionalGeneration.from_pretrained(
             config.base_model.strip(), torch_dtype=weight_dtype
         ).to(device)
         if config.gradient_checkpointing and hasattr(base_model, "gradient_checkpointing_enable"):
-            base_model.gradient_checkpointing_enable()
+            # use_reentrant=False + enable_input_require_grads ensures Whisper encoder LoRAs receive gradients!
+            base_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+            if hasattr(base_model, "enable_input_require_grads"):
+                base_model.enable_input_require_grads()
         base_model.config.use_cache = False
+        if hasattr(base_model, "generation_config"):
+            base_model.generation_config.language = "en"
+            base_model.generation_config.task = "transcribe"
 
         model = get_peft_model(
             base_model,
@@ -1320,6 +1421,7 @@ def _run_voice_training(
                 target_modules=list(model_spec.lora_target_modules),
             ),
         )
+        bos_id = getattr(base_model.config, "decoder_start_token_id", None)
 
         class WhisperDataset(Dataset):
             def __len__(self) -> int:
@@ -1327,9 +1429,10 @@ def _run_voice_training(
 
             def __getitem__(self, idx: int):
                 clip = transcribed[idx]
-                wav = _load_audio_mono(clip.audio_path, config.sample_rate, config.max_audio_seconds)
+                wav = _load_audio_mono(clip.audio_path, config.sample_rate, effective_max_sec)
                 feats = processor.feature_extractor(wav, sampling_rate=config.sample_rate, return_tensors="pt").input_features[0]
-                label_ids = processor.tokenizer(clip.transcript, truncation=True, max_length=256).input_ids
+                raw_ids = processor.tokenizer(clip.transcript, truncation=True, max_length=256).input_ids
+                label_ids = prepare_whisper_labels(raw_ids, bos_id)
                 return {"input_features": feats, "labels": label_ids}
 
         def _collate_whisper(batch):

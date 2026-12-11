@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List
 
-from PIL import Image, ImageOps
+from PIL import Image
 
 SUPPORTED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 
@@ -81,73 +81,26 @@ def write_caption(image_path: Path, caption: str) -> Path:
     return txt
 
 
-def scan_dataset(
-    folder: str | Path,
+def _read_oriented_size(im: Image.Image) -> tuple[int, int]:
+    """Read upright (width, height) from image header + EXIF Orientation tag without decoding pixels."""
+    width, height = im.size
+    try:
+        orientation = im.getexif().get(0x0112, 1)
+    except Exception:
+        orientation = 1
+    if orientation in (5, 6, 7, 8):
+        return height, width
+    return width, height
+
+
+def compute_dataset_checks(
+    items: List[DatasetItem],
     target_resolution: int = 1024,
     trigger_word: str = "",
-) -> DatasetSummary:
-    """Scan a folder for training images, read captions, and compute beginner-friendly health checks."""
-    if not folder:
-        return DatasetSummary(
-            folder=None,
-            items=[],
-            checks=[
-                HealthCheck(
-                    status="error",
-                    title="No dataset folder selected",
-                    detail="Choose or drop a folder containing 10-30 images of your subject or style.",
-                )
-            ],
-        )
-
-    root = Path(folder)
-    if not root.exists() or not root.is_dir():
-        return DatasetSummary(
-            folder=root,
-            items=[],
-            checks=[
-                HealthCheck(
-                    status="error",
-                    title="Folder not found",
-                    detail=f"The path '{root}' does not exist.",
-                )
-            ],
-        )
-
-    image_paths = sorted(
-        p for p in root.iterdir()
-        if p.is_file() and p.suffix.lower() in SUPPORTED_IMAGE_EXTENSIONS
-    )
-
-    items: List[DatasetItem] = []
-    unreadable = 0
-    low_res = 0
-    for img_path in image_paths:
-        try:
-            with Image.open(img_path) as im:
-                transposed = ImageOps.exif_transpose(im)
-                width, height = transposed.size
-        except Exception:
-            unreadable += 1
-            continue
-
-        if min(width, height) < target_resolution // 2:
-            low_res += 1
-
-        cap = read_caption(img_path)
-        items.append(
-            DatasetItem(
-                image_path=img_path,
-                caption_path=caption_path_for(img_path),
-                caption=cap,
-                width=width,
-                height=height,
-                file_size_bytes=img_path.stat().st_size,
-            )
-        )
-
+    unreadable: int = 0,
+) -> List[HealthCheck]:
+    """Compute beginner-friendly dataset health checks in memory (zero disk I/O)."""
     checks: List[HealthCheck] = []
-
     if not items:
         checks.append(
             HealthCheck(
@@ -156,9 +109,11 @@ def scan_dataset(
                 detail="Supported formats: PNG, JPG, JPEG, WebP, BMP.",
             )
         )
-        return DatasetSummary(folder=root, items=[], checks=checks)
+        return checks
 
     count = len(items)
+    low_res = sum(1 for i in items if min(i.width, i.height) < target_resolution // 2)
+
     if count < 5:
         checks.append(
             HealthCheck(
@@ -224,7 +179,7 @@ def scan_dataset(
             HealthCheck(
                 status="warn",
                 title="No caption files (.txt) yet",
-                detail="Use 'Auto-Fill Starter Captions' below to create captions with your trigger word in one click.",
+                detail="Use 'Auto-Fill Missing Captions' below to create captions with your trigger word in one click.",
             )
         )
     else:
@@ -264,6 +219,75 @@ def scan_dataset(
                 )
             )
 
+    return checks
+
+
+def scan_dataset(
+    folder: str | Path,
+    target_resolution: int = 1024,
+    trigger_word: str = "",
+) -> DatasetSummary:
+    """Fast header-only folder scan (reads EXIF orientation tag without decoding full pixels)."""
+    if not folder:
+        return DatasetSummary(
+            folder=None,
+            items=[],
+            checks=[
+                HealthCheck(
+                    status="error",
+                    title="No dataset folder selected",
+                    detail="Choose or drop a folder containing 10-30 images of your subject or style.",
+                )
+            ],
+        )
+
+    root = Path(folder)
+    if not root.exists() or not root.is_dir():
+        return DatasetSummary(
+            folder=root,
+            items=[],
+            checks=[
+                HealthCheck(
+                    status="error",
+                    title="Folder not found",
+                    detail=f"The path '{root}' does not exist.",
+                )
+            ],
+        )
+
+    image_paths = sorted(
+        p for p in root.iterdir()
+        if p.is_file() and p.suffix.lower() in SUPPORTED_IMAGE_EXTENSIONS
+    )
+
+    items: List[DatasetItem] = []
+    unreadable = 0
+    for img_path in image_paths:
+        try:
+            with Image.open(img_path) as im:
+                width, height = _read_oriented_size(im)
+        except Exception:
+            unreadable += 1
+            continue
+
+        cap = read_caption(img_path)
+        items.append(
+            DatasetItem(
+                image_path=img_path,
+                caption_path=caption_path_for(img_path),
+                caption=cap,
+                width=width,
+                height=height,
+                file_size_bytes=img_path.stat().st_size,
+            )
+        )
+
+    checks = compute_dataset_checks(
+        items,
+        target_resolution=target_resolution,
+        trigger_word=trigger_word,
+        unreadable=unreadable,
+    )
     return DatasetSummary(folder=root, items=items, checks=checks)
 
 

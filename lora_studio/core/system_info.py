@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.metadata
+import os
 import platform
 import shutil
 import subprocess
@@ -14,6 +15,39 @@ from typing import Dict, List, Optional
 import psutil
 
 from lora_studio.core.presets import Modality
+
+
+def detect_hf_token() -> Optional[str]:
+    """Detect a Hugging Face token from env, huggingface_hub.get_token(), or standard cache file."""
+    for env_key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return val
+    try:
+        import huggingface_hub  # type: ignore
+
+        tok = huggingface_hub.get_token()
+        if tok and tok.strip():
+            return tok.strip()
+    except Exception:
+        pass
+    token_file = Path.home() / ".cache" / "huggingface" / "token"
+    if token_file.exists():
+        try:
+            tok = token_file.read_text(encoding="utf-8").strip()
+            if tok:
+                return tok
+        except OSError:
+            pass
+    return None
+
+
+def save_hf_token(token: str) -> Path:
+    """Persist a Hugging Face token to the standard HF CLI cache location (never inside config.json)."""
+    token_file = Path.home() / ".cache" / "huggingface" / "token"
+    token_file.parent.mkdir(parents=True, exist_ok=True)
+    token_file.write_text(token.strip(), encoding="utf-8")
+    return token_file
 
 
 @dataclass
@@ -143,6 +177,7 @@ def inspect_environment(check_path: Path | None = None, gpu_override: GpuInfo | 
         "safetensors",
         "soundfile",
         "bitsandbytes",
+        "speechbrain",
     ]
     packages = {pkg: get_package_version(pkg) for pkg in tracked}
     torch_ver = packages.get("torch") or ""

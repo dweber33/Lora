@@ -24,6 +24,7 @@ from lora_studio.ui.pages.dataset_page import DatasetPage
 from lora_studio.ui.pages.guide_page import GuidePage
 from lora_studio.ui.pages.settings_page import SettingsPage
 from lora_studio.ui.pages.setup_page import SetupPage
+from lora_studio.ui.pages.test_page import TestLoRAPage
 from lora_studio.ui.pages.train_page import TrainPage
 
 
@@ -83,11 +84,12 @@ class MainWindow(QMainWindow):
             "2.  Dataset && Labels",
             "3.  Project Settings",
             "4.  Train && Monitor",
+            "5.  Try Your LoRA",
             "★  Learn && Setup",
         ]
         self._nav_buttons: List[QPushButton] = []
         for idx, text in enumerate(nav_labels):
-            if idx == 4:
+            if idx == 5:
                 sb_layout.addSpacing(12)
                 help_hdr = QLabel("HELP & ENGINE")
                 help_hdr.setStyleSheet(
@@ -139,12 +141,14 @@ class MainWindow(QMainWindow):
         self.dataset_page = DatasetPage(self.config)
         self.settings_page = SettingsPage(self.config)
         self.train_page = TrainPage(self.config, initial_gpu=self.gpu_info)
+        self.test_page = TestLoRAPage(self.config)
         self.guide_page = GuidePage()
 
         self.stack.addWidget(self.setup_page)
         self.stack.addWidget(self.dataset_page)
         self.stack.addWidget(self.settings_page)
         self.stack.addWidget(self.train_page)
+        self.stack.addWidget(self.test_page)
         self.stack.addWidget(self.guide_page)
         root.addWidget(self.stack, 1)
 
@@ -159,9 +163,11 @@ class MainWindow(QMainWindow):
         self.settings_page.config_changed.connect(self._on_dataset_or_settings_changed)
         self.settings_page.config_loaded.connect(self._sync_all_pages)
         self.settings_page.hf_token_changed.connect(self.train_page.set_hf_token)
+        self.settings_page.hf_token_changed.connect(self.test_page.set_hf_token)
         self.settings_page.next_requested.connect(lambda: self.select_page(3))
 
         self.train_page.jump_to_page.connect(self.select_page)
+        self.train_page.run_completed.connect(self.test_page.set_lora_path)
         self.guide_page.environment_updated.connect(self.train_page.invalidate_env_cache)
 
         self._refresh_mode_pill()
@@ -197,6 +203,8 @@ class MainWindow(QMainWindow):
         elif index == 3:
             self.train_page.refresh_preflight()
         elif index == 4:
+            self.test_page.refresh_from_config()
+        elif index == 5:
             self.guide_page.refresh_status()
 
     def _sync_all_pages(self) -> None:
@@ -205,6 +213,7 @@ class MainWindow(QMainWindow):
         self.dataset_page.refresh_from_config()
         self.settings_page.refresh_from_config()
         self.train_page.refresh_preflight()
+        self.test_page.refresh_from_config()
 
     def _on_dataset_or_settings_changed(self) -> None:
         self.setup_page.refresh_from_config()
@@ -213,4 +222,5 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self.train_page.shutdown()
+        self.test_page.shutdown()
         super().closeEvent(event)

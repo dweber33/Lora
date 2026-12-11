@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List
@@ -11,6 +12,13 @@ from typing import Any, Dict, List
 from lora_studio.core.dataset import HealthCheck
 
 SUPPORTED_TEXT_EXTENSIONS = {".jsonl", ".json", ".csv"}
+
+_PLACEHOLDER_RE = re.compile(r"^\s*\[(?:write your|todo|placeholder|insert |your ideal)[^\]]*\]\s*$", re.IGNORECASE)
+
+
+def is_placeholder_text(text: str) -> bool:
+    """Return True if a response or prompt is an unfilled bracketed template placeholder."""
+    return bool(_PLACEHOLDER_RE.match(text.strip()))
 
 
 @dataclass
@@ -64,10 +72,18 @@ class TextExample:
     @property
     def is_valid(self) -> bool:
         if self.messages:
-            has_user = any(m.get("role") == "user" and m.get("content", "").strip() for m in self.messages)
-            has_asst = any(m.get("role") == "assistant" and m.get("content", "").strip() for m in self.messages)
+            has_user = any(
+                m.get("role") == "user" and m.get("content", "").strip() and not is_placeholder_text(m.get("content", ""))
+                for m in self.messages
+            )
+            has_asst = any(
+                m.get("role") == "assistant" and m.get("content", "").strip() and not is_placeholder_text(m.get("content", ""))
+                for m in self.messages
+            )
             return has_user and has_asst
-        return bool(self.prompt.strip() and self.response.strip())
+        p = self.prompt.strip()
+        r = self.response.strip()
+        return bool(p and r and not is_placeholder_text(p) and not is_placeholder_text(r))
 
 
 @dataclass

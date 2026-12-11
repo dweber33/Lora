@@ -500,8 +500,8 @@ class DatasetBuilderDialog(QDialog):
 
         grid.addWidget(QLabel("Script Length (clips):"), 0, 2)
         self.v_count_spin = QSpinBox()
-        self.v_count_spin.setRange(5, 30)
-        self.v_count_spin.setValue(20)
+        self.v_count_spin.setRange(5, 80)
+        self.v_count_spin.setValue(30)
         grid.addWidget(self.v_count_spin, 0, 3)
 
         grid.addWidget(QLabel("Custom Words / Jargon (optional):"), 1, 0)
@@ -622,6 +622,8 @@ class DatasetBuilderDialog(QDialog):
             self.img_class_edit.setText(bp.default_class_word)
             self._rebuild_caption_tag_chips(bp)
             self._refresh_caption_preview()
+        elif self.modality == Modality.VOICE and hasattr(self, "v_count_spin"):
+            self.v_count_spin.setValue(60 if bp.id == "voice_tts" else 30)
 
     def _rebuild_caption_tag_chips(self, bp: GoalBlueprint) -> None:
         while self.tags_layout.count():
@@ -790,8 +792,16 @@ class DatasetBuilderDialog(QDialog):
             return
         self._text_card_idx = max(0, min(len(self._text_cards) - 1, idx))
         card = self._text_cards[self._text_card_idx]
-        self.fc_counter_lbl.setText(f"Flashcard {self._text_card_idx + 1} of {len(self._text_cards)}")
+        answered = sum(1 for c in self._text_cards if c.is_valid)
+        self.fc_counter_lbl.setText(
+            f"Flashcard {self._text_card_idx + 1} of {len(self._text_cards)}  •  {answered} answered"
+        )
         self.fc_prompt_edit.setPlainText(card.prompt)
+        tone = self.txt_tone_edit.text().strip() or "clear, friendly"
+        topic = self.txt_topic_edit.text().strip() or "your topic"
+        self.fc_response_edit.setPlaceholderText(
+            f"Type your ideal {tone} answer about {topic} here (unanswered cards are skipped on save)..."
+        )
         self.fc_response_edit.setPlainText(card.response)
 
     def _step_text_card(self, delta: int) -> None:
@@ -806,14 +816,20 @@ class DatasetBuilderDialog(QDialog):
 
     def _save_built_text_dataset(self) -> None:
         self._stash_current_text_card()
-        valid = [c for c in self._text_cards if c.prompt.strip() and c.response.strip()]
+        valid = [c for c in self._text_cards if c.is_valid]
         if not valid:
-            QMessageBox.information(self, "Write at Least One Example", "Fill in both Prompt and Ideal Answer first.")
+            QMessageBox.information(
+                self,
+                "Write at Least One Answer",
+                "Fill in an ideal answer on at least one flashcard before saving (empty cards are skipped).",
+            )
             return
         target = Path(self.txt_out_edit.text().strip() or str(default_datasets_dir() / "my_text_dataset.jsonl"))
         saved = save_text_dataset(target, valid)
         self._built_text_file = saved
-        self.txt_status_lbl.setText(f"Saved {len(valid)} training example(s) to {saved}")
+        skipped = len(self._text_cards) - len(valid)
+        skip_note = f" ({skipped} unanswered card(s) skipped)" if skipped else ""
+        self.txt_status_lbl.setText(f"Saved {len(valid)} completed training example(s){skip_note} to {saved}")
         self.finish_btn.setEnabled(True)
 
     # ------------------------------------------------------------------

@@ -183,19 +183,22 @@ class GuidePage(QWidget):
             if child.widget():
                 child.widget().deleteLater()
 
-        optional_pkgs = {"soundfile", "torchaudio"}
+        optional_pkgs = {"soundfile", "torchaudio", "speechbrain"}
         for idx, (pkg, ver) in enumerate(env.packages.items()):
             row = idx // 3
             col = idx % 3
             if ver:
                 color = PALETTE["success"]
                 status_txt = f"v{ver}"
+            elif pkg == "speechbrain":
+                color = PALETTE["text_muted"]
+                status_txt = "Needed for SpeechT5 voice"
             elif pkg in optional_pkgs:
                 color = PALETTE["text_muted"]
                 status_txt = "Optional"
             elif pkg == "bitsandbytes":
                 color = PALETTE["text_muted"]
-                status_txt = "Needed for 4-bit QLoRA"
+                status_txt = "Needed for 4-bit QLoRA/Flux"
             else:
                 color = PALETTE["warning"]
                 status_txt = "Not installed"
