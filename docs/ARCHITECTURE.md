@@ -1,6 +1,6 @@
-# LoRA Studio Architecture
+# LoRA Studio Architecture (v0.2.0)
 
-This document outlines the structure of LoRA Studio for developers and contributors.
+This document outlines the multi-modal architecture of LoRA Studio for developers and contributors.
 
 ---
 
@@ -9,51 +9,45 @@ This document outlines the structure of LoRA Studio for developers and contribut
 ```text
 Lora Trainer/
 ├── lora_studio/
-│   ├── __init__.py          # App name, version, repo metadata
-│   ├── __main__.py          # `python -m lora_studio` launcher
-│   ├── app.py               # QApplication bootstrap, Fusion theme, vector badge icon
+│   ├── __init__.py          # App metadata & version (0.2.0)
+│   ├── __main__.py          # `python -m lora_studio` entry point
+│   ├── app.py               # QApplication bootstrap, Fusion theme, icon
 │   ├── core/
-│   │   ├── presets.py       # ModelFamily, QualityPreset, hyperparameter matrix, VRAM evaluator
-│   │   ├── config.py        # TrainingConfig dataclass, JSON persistence, validation, plain-English glossary
-│   │   ├── dataset.py       # Image scanning, caption I/O, starter captions, trigger-word helpers, health checks
-│   │   ├── system_info.py   # Live NVIDIA GPU telemetry via nvidia-smi + ML dependency checks
-│   │   └── trainer.py       # Diffusers + PEFT LoRA training engine (SD 1.5, SDXL, Flux) + Dry-Run mode
+│   │   ├── presets.py       # Modality (Image/Text/Voice), 9 ModelFamilies, 27 PresetHyperparams, VRAM fit
+│   │   ├── config.py        # Multi-modal TrainingConfig, JSON persistence, validation, FIELD_EXPLANATIONS
+│   │   ├── dataset.py       # Image folder scanner, .txt caption editor, starter captions, trigger-word helpers
+│   │   ├── text_dataset.py  # Text JSONL/JSON/CSV loader (Alpaca/ChatML/prompt-response), editor, starter creator
+│   │   ├── voice_dataset.py # Audio clip scanner (.wav stdlib + soundfile), transcript editor, metadata.csv export
+│   │   ├── system_info.py   # Live NVIDIA GPU telemetry via nvidia-smi + modality-aware dependency inspection
+│   │   └── trainer.py       # Multi-modal PEFT LoRA engine (Diffusers, CausalLM/QLoRA, Whisper, SpeechT5, Orpheus) + Dry-Run
 │   └── ui/
-│       ├── theme.py         # Modern dark studio Qt stylesheet and palette tokens
+│       ├── theme.py         # Dark studio Qt stylesheet & palette tokens
 │       ├── widgets.py       # SelectableCard, MetricCard, native QPainter LossChartWidget, FolderDropZone
-│       ├── main_window.py   # Sidebar-navigated MainWindow coordinating all 5 pages
+│       ├── main_window.py   # Sidebar-navigated MainWindow with dynamic Active Mode pill
 │       └── pages/
-│           ├── setup_page.py    # Step 1: Model & Preset cards + GPU fit banner
-│           ├── dataset_page.py  # Step 2: Drag-and-drop dataset manager & inline caption editor
-│           ├── settings_page.py # Step 3: Project basics + Save/Load + collapsible Advanced settings
-│           ├── train_page.py    # Step 4: Preflight checks, QProcess runner, live chart, GPU monitor
-│           └── guide_page.py    # Learn & Setup: Environment checker, 1-click installer, Field Guide
+│           ├── setup_page.py    # Step 1: Modality, Model & Guided Preset cards + GPU fit banner
+│           ├── dataset_page.py  # Step 2: Stacked Image / Text / Voice dataset studios
+│           ├── settings_page.py # Step 3: Context-aware project & collapsible advanced settings
+│           ├── train_page.py    # Step 4: Multi-modal preflight, QProcess runner, live chart, GPU monitor
+│           └── guide_page.py    # Learn & Setup: Engine status, 1-click installer, Multi-Modal Field Guide
 ├── scripts/
-│   └── run_trainer_cli.py   # Isolated training subprocess invoked by the GUI
-└── tests/                   # Unit, subprocess, and offscreen PySide6 GUI smoke tests
+│   └── run_trainer_cli.py   # Isolated subprocess worker invoked by the GUI
+└── tests/                   # 18 automated tests across core, datasets, subprocess dry-run, and GUI
 ```
 
 ---
 
-## Design Decisions
+## Key Engineering Decisions
 
-### 1. Isolated Training Subprocess (`QProcess` + JSON-Line Protocol)
-The GUI never imports PyTorch or allocates CUDA memory in the UI process. Instead, clicking **Start LoRA Training** serializes `TrainingConfig` to a temporary JSON file and launches `scripts/run_trainer_cli.py` via `QProcess`.
+### 1. Isolated Subprocess Execution (`QProcess` + JSON-Line Protocol)
+All heavy ML imports (`torch`, `diffusers`, `transformers`, `peft`, `bitsandbytes`) happen exclusively inside `scripts/run_trainer_cli.py`, spawned as a child process by `TrainPage`.
+- **Fast startup:** The desktop GUI opens instantaneously even before ML packages are installed.
+- **100% GPU VRAM cleanup:** When a run finishes or is stopped, OS process exit guarantees complete CUDA memory release.
+- **Unified telemetry:** Image, Text, and Voice engines all emit the exact same `__LORA_EVENT__:` JSON-line events (`stage`, `progress`, `checkpoint`, `log`, `completed`, `cancelled`, `error`), so the GUI dashboard works identically across every modality.
 
-**Benefits:**
-- **Instant GUI startup** — Launching the desktop app takes under a second even before PyTorch is installed.
-- **100% VRAM release** — When training completes or is cancelled, the OS reclaims every byte of GPU memory as the worker process exits.
-- **Crash isolation** — Out-of-memory errors or missing HF tokens never freeze or crash the GUI window.
-
-### 2. Structured Live Event Stream
-The worker emits newline-delimited JSON events prefixed with `__LORA_EVENT__:`:
-- `stage` — High-level phase updates (loading model, training, saving `.safetensors`).
-- `progress` — Step, total steps, epoch, loss, learning rate, and ETA seconds.
-- `checkpoint` — Emitted whenever an intermediate epoch checkpoint is written.
-- `log` — Human-readable informational lines.
-- `completed` / `cancelled` / `error` — Terminal run states.
-
-Non-prefixed stdout/stderr lines (e.g., Hugging Face download progress) pass straight through to the live log console.
-
-### 3. Single Source of Truth for Plain-English Help
-All setting labels, short helper captions, plain-English explanations, and tuning tips live in `FIELD_EXPLANATIONS` inside `lora_studio/core/config.py`, keeping UI labels and tooltips consistent across the application.
+### 2. Modality-Driven UI Adaptation
+`TrainingConfig.modality` (`image`, `text`, `voice`) serves as the single source of truth:
+- **Step 1** dynamically rebuilds the Base Model row for the chosen modality.
+- **Step 2** switches its internal `QStackedWidget` between the Image Gallery, Text JSONL Editor, and Voice Audio Studio.
+- **Step 3** shows only modality-relevant inputs (e.g., Trigger Word & Resolution for Image; System Prompt, Max Seq Length & 4-Bit QLoRA for Text; Speaker Label, Sample Rate & Max Clip Length for Voice).
+- **Step 4** runs modality-specific dataset validation and package readiness checks.

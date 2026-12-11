@@ -1,59 +1,87 @@
-# Guided Presets Reference
+# Guided Presets Reference (All 27 Recipes)
 
-LoRA Studio includes 9 curated presets (3 image model families × 3 quality tiers). Selecting any combination on **Step 1** automatically populates these values, which can still be customized under **Step 3 → Show Advanced Settings**.
-
----
-
-## Stable Diffusion 1.5 (`sd15`)
-Default base model: `stable-diffusion-v1-5/stable-diffusion-v1-5`
-
-| Setting | Beginner — Fast & Safe | Balanced — Everyday Sweet Spot | High Quality — Maximum Detail |
-| :--- | :---: | :---: | :---: |
-| **Resolution** | 512 × 512 | 512 × 512 | 512 × 512 |
-| **LoRA Rank / Alpha** | 8 / 8 | 16 / 16 | 32 / 16 |
-| **Learning Rate** | `1.0e-4` | `1.0e-4` | `6.0e-5` |
-| **Epochs** | 8 | 12 | 16 |
-| **Batch / Grad Accum** | 1 / 2 | 1 / 4 | 1 / 4 |
-| **LR Scheduler** | `cosine` | `cosine` | `cosine` |
-| **Mixed Precision** | `fp16` | `fp16` | `fp16` |
-| **Gradient Checkpointing** | ON | ON | ON |
-| **Save Checkpoint Every** | 4 epochs | 3 epochs | 4 epochs |
-| **Est. VRAM** | ~5.5 GB | ~6.5 GB | ~7.5 GB |
+LoRA Studio includes **27 curated recipes** across **3 modalities** (Image, Text/LLM, Voice/Audio), **9 base models**, and **3 quality tiers**. Selecting any combination on Step 1 fills these settings automatically.
 
 ---
 
-## Stable Diffusion XL (`sdxl`)
-Default base model: `stabilityai/stable-diffusion-xl-base-1.0`
+## 1. Image LoRA Presets
 
-| Setting | Beginner — Fast & Safe | Balanced — Everyday Sweet Spot | High Quality — Maximum Detail |
+### Stable Diffusion 1.5 (`sd15`) — `stable-diffusion-v1-5/stable-diffusion-v1-5`
+| Setting | Beginner | Balanced | High Quality |
 | :--- | :---: | :---: | :---: |
-| **Resolution** | 1024 × 1024 | 1024 × 1024 | 1024 × 1024 |
-| **LoRA Rank / Alpha** | 8 / 8 | 16 / 16 | 32 / 16 |
-| **Learning Rate** | `8.0e-5` | `1.0e-4` | `6.0e-5` |
-| **Epochs** | 8 | 12 | 16 |
-| **Batch / Grad Accum** | 1 / 2 | 1 / 4 | 1 / 4 |
-| **LR Scheduler** | `cosine` | `cosine` | `cosine` |
-| **Mixed Precision** | `bf16` | `bf16` | `bf16` |
-| **Gradient Checkpointing** | ON | ON | ON |
-| **Save Checkpoint Every** | 4 epochs | 3 epochs | 4 epochs |
-| **Est. VRAM** | ~10.5 GB | ~12.0 GB | ~13.5 GB |
+| Resolution | 512px | 512px | 512px |
+| Rank / Alpha | 8 / 8 | 16 / 16 | 32 / 16 |
+| Learning Rate | `1.0e-4` | `1.0e-4` | `6.0e-5` |
+| Epochs | 8 | 12 | 16 |
+| Precision / Est. VRAM | `fp16` / ~5.5 GB | `fp16` / ~6.5 GB | `fp16` / ~7.5 GB |
+
+### Stable Diffusion XL (`sdxl`) — `stabilityai/stable-diffusion-xl-base-1.0`
+| Setting | Beginner | Balanced | High Quality |
+| :--- | :---: | :---: | :---: |
+| Resolution | 1024px | 1024px | 1024px |
+| Rank / Alpha | 8 / 8 | 16 / 16 | 32 / 16 |
+| Learning Rate | `8.0e-5` | `1.0e-4` | `6.0e-5` |
+| Epochs | 8 | 12 | 16 |
+| Precision / Est. VRAM | `bf16` / ~10.5 GB | `bf16` / ~12.0 GB | `bf16` / ~13.5 GB |
+
+### Flux.1 (`flux`) — `black-forest-labs/FLUX.1-dev`
+| Setting | Beginner | Balanced | High Quality |
+| :--- | :---: | :---: | :---: |
+| Resolution | 768px | 1024px | 1024px |
+| Rank / Alpha | 8 / 8 | 16 / 16 | 32 / 16 |
+| Learning Rate | `1.0e-4` | `1.0e-4` | `8.0e-5` |
+| Epochs | 6 | 10 | 14 |
+| Precision / Est. VRAM | `bf16` / ~13.5 GB | `bf16` / ~15.0 GB | `bf16` / ~15.5 GB |
 
 ---
 
-## Flux.1 (`flux`)
-Default base model: `black-forest-labs/FLUX.1-dev`
+## 2. Text / LLM LoRA Presets
 
-| Setting | Beginner — Fast & Safe | Balanced — Everyday Sweet Spot | High Quality — Maximum Detail |
+### Qwen 2.5 3B (`qwen25_3b`) & Llama 3.2 3B (`llama32_3b`)
+| Setting | Beginner | Balanced | High Quality |
 | :--- | :---: | :---: | :---: |
-| **Resolution** | 768 × 768 | 1024 × 1024 | 1024 × 1024 |
-| **LoRA Rank / Alpha** | 8 / 8 | 16 / 16 | 32 / 16 |
-| **Learning Rate** | `1.0e-4` | `1.0e-4` | `8.0e-5` |
-| **Epochs** | 6 | 10 | 14 |
-| **Batch / Grad Accum** | 1 / 4 | 1 / 4 | 1 / 4 |
-| **LR Scheduler** | `constant_with_warmup` | `cosine` | `cosine` |
-| **Mixed Precision** | `bf16` | `bf16` | `bf16` |
-| **Gradient Checkpointing** | ON | ON | ON |
-| **Save Checkpoint Every** | 3 epochs | 2 epochs | 2 epochs |
-| **Est. VRAM** | ~13.5 GB | ~15.0 GB | ~15.5 GB |
+| Max Seq Length | 512 tokens | 1024 tokens | 2048 tokens |
+| Rank / Alpha | 8 / 16 | 16 / 32 | 32 / 64 |
+| Learning Rate | `2.0e-4` | `1.5e-4` | `8.0e-5` |
+| Epochs | 3 | 4 | 5 |
+| 4-Bit QLoRA / Est. VRAM | Off / ~8.5 GB | Off / ~10.5 GB | Off / ~13.0 GB |
 
-> **Note on Flux.1-dev:** Hugging Face requires accepting the model license and logging in once (`huggingface-cli login`) before downloading `black-forest-labs/FLUX.1-dev`.
+### Qwen 2.5 7B (`qwen25_7b`) — `Qwen/Qwen2.5-7B-Instruct`
+| Setting | Beginner | Balanced | High Quality |
+| :--- | :---: | :---: | :---: |
+| Max Seq Length | 512 tokens | 1024 tokens | 2048 tokens |
+| Rank / Alpha | 8 / 16 | 16 / 32 | 32 / 64 |
+| Learning Rate | `1.5e-4` | `1.0e-4` | `6.0e-5` |
+| Epochs | 2 | 3 | 4 |
+| 4-Bit QLoRA / Est. VRAM | **ON** / ~10.5 GB | **ON** / ~12.5 GB | **ON** / ~14.5 GB |
+
+---
+
+## 3. Voice / Audio LoRA Presets
+
+### Whisper Small (`whisper_small`) — `openai/whisper-small`
+| Setting | Beginner | Balanced | High Quality |
+| :--- | :---: | :---: | :---: |
+| Sample Rate | 16,000 Hz | 16,000 Hz | 16,000 Hz |
+| Rank / Alpha | 8 / 16 | 16 / 32 | 32 / 64 |
+| Learning Rate | `5.0e-4` | `3.0e-4` | `1.5e-4` |
+| Epochs | 4 | 6 | 10 |
+| Precision / Est. VRAM | `bf16` / ~4.5 GB | `bf16` / ~5.5 GB | `bf16` / ~6.5 GB |
+
+### SpeechT5 TTS (`speecht5_tts`) — `microsoft/speecht5_tts`
+| Setting | Beginner | Balanced | High Quality |
+| :--- | :---: | :---: | :---: |
+| Sample Rate | 16,000 Hz | 16,000 Hz | 16,000 Hz |
+| Rank / Alpha | 8 / 16 | 16 / 32 | 32 / 64 |
+| Learning Rate | `2.0e-4` | `1.5e-4` | `8.0e-5` |
+| Epochs | 5 | 10 | 16 |
+| Precision / Est. VRAM | `fp32` / ~5.5 GB | `fp32` / ~6.5 GB | `fp32` / ~7.5 GB |
+
+### Orpheus 3B (`orpheus_3b`) — `canopylabs/orpheus-3b-0.1-ft`
+| Setting | Beginner | Balanced | High Quality |
+| :--- | :---: | :---: | :---: |
+| Sample Rate / Seq | 24 kHz / 512 tok | 24 kHz / 1024 tok | 24 kHz / 2048 tok |
+| Rank / Alpha | 8 / 16 | 16 / 32 | 32 / 64 |
+| Learning Rate | `1.5e-4` | `1.0e-4` | `6.0e-5` |
+| Epochs | 3 | 5 | 8 |
+| 4-Bit QLoRA / Est. VRAM | **ON** / ~11.5 GB | **ON** / ~13.5 GB | **ON** / ~15.0 GB |

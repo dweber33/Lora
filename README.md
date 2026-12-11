@@ -1,35 +1,50 @@
 # LoRA Studio
 
-**A native, beginner-friendly desktop application for training image-generation LoRAs (Stable Diffusion 1.5, SDXL, and Flux.1).**
+**A native, beginner-friendly desktop application for training Image, Text (LLM), and Voice / Audio LoRAs.**
 
-LoRA Studio replaces cryptic command-line flags and scattered config files with a guided 4-step native desktop workflow, hardware-aware presets, plain-English explanations for every setting, a visual dataset & caption editor, and a live training monitor.
+LoRA Studio replaces cryptic command-line scripts and scattered config files with a guided 4-step native desktop workflow, hardware-aware presets, plain-English explanations for every setting, dedicated dataset studios for each modality, and a live training monitor.
 
-![Step 1 — Choose Model & Guided Preset](docs/screenshots/01_model_and_preset.png)
+![Step 1 — Choose Modality, Base Model & Guided Preset](docs/screenshots/01_model_and_preset.png)
+
+---
+
+## Supported Modalities & Models
+
+| Modality | Built-in Models | Dataset Format | Output Adapter |
+| :--- | :--- | :--- | :--- |
+| **Image LoRA** | Stable Diffusion 1.5, SDXL 1.0, Flux.1 | Folder of photos + `.txt` captions | `.safetensors` for ComfyUI, A1111, Forge, Diffusers |
+| **Text / LLM LoRA** | Qwen 2.5 (3B / 7B QLoRA), Llama 3.2 (3B) | `.jsonl`, `.json`, or `.csv` Prompt → Response pairs | PEFT LoRA adapter (`adapter_model.safetensors`) for Transformers, vLLM, Ollama, LM Studio |
+| **Voice / Audio LoRA** | Whisper Small, SpeechT5 TTS, Orpheus 3B | Folder of short `.wav`/`.flac`/`.mp3` clips + `.txt` or `metadata.csv` | PEFT Voice/Audio adapter + processor/tokenizer |
 
 ---
 
 ## Highlights
 
-- **Native Desktop GUI (PySide6 / Qt 6)** — Runs directly on your computer with zero browser tabs, native file pickers, drag-and-drop folders, and instant startup.
-- **Guided Model & Preset Cards** — Choose **Stable Diffusion 1.5**, **SDXL 1.0**, or **Flux.1**, then pick **Beginner (Fast & Safe)**, **Balanced**, or **High Quality**.
-- **Automatic GPU & VRAM Fit Check** — Detects your NVIDIA GPU (e.g., RTX 5070 Ti) and tells you immediately whether your chosen model and preset fit comfortably in VRAM.
-- **Plain-English Explanations Everywhere** — Every setting includes a clear subtitle and `?` tooltip explaining what it actually controls and how to tune it. Advanced settings stay neatly tucked away until you want them.
-- **Built-in Dataset & Caption Helper** — Drag and drop an image folder, inspect thumbnails, edit `.txt` captions inline, auto-fill starter captions, prepend trigger words in one click, and run automatic dataset health checks.
-- **Live Training Dashboard & Isolated GPU Runner** — Watch real-time progress, ETA, a native live loss curve, and live GPU VRAM/temperature telemetry. Training runs in an isolated subprocess so stopping or finishing releases **100% of GPU memory**.
-- **Practice / Dry-Run Mode** — Test your entire workflow, dataset checks, and live charts in seconds without downloading multi-gigabyte model weights.
-- **Standard `.safetensors` Outputs** — Produces LoRA files ready to drop directly into **ComfyUI**, **Automatic1111**, **SD Forge**, or **Diffusers**.
+- **Native Desktop GUI (PySide6 / Qt 6)** — Fast startup, zero browser tabs, native file dialogs, and drag-and-drop folders.
+- **27 Guided Presets (9 Models × 3 Tiers)** — Pick **Beginner (Fast & Safe)**, **Balanced**, or **High Quality** for any Image, Text, or Voice model.
+- **Automatic GPU & VRAM Fit Check** — Reads your NVIDIA GPU telemetry (e.g., RTX 5070 Ti 16 GB) and checks whether your chosen recipe fits comfortably in VRAM.
+- **Dedicated Dataset Studios for All 3 Modalities**
+  - **Images:** Drag-and-drop gallery, inline `.txt` caption editor, one-click starter captions, batch trigger-word prepender, resolution & readiness checks.
+  - **Text / LLM:** Built-in Prompt → Ideal Response editor, 1-click starter `.jsonl` template creator, OpenAI/Alpaca/CSV auto-parser, token-length checks.
+  - **Voice / Audio:** Audio clip inspector (duration, sample rate, channels), inline transcript editor, `metadata.csv` import & export, clip-length checks.
+- **Plain-English Explanations Everywhere** — Every setting includes a clear subtitle and `?` tooltip; Advanced Settings stay collapsed until needed and automatically show only controls relevant to your active modality.
+- **Isolated Subprocess Training + Live Loss Curve** — Training runs in an isolated worker (`scripts/run_trainer_cli.py`) so stopping or finishing releases **100% of GPU VRAM**. Includes **Practice / Dry-Run Mode** for all three modalities.
 
 ---
 
 ## Screenshots
 
-| Step 2 — Dataset & Captions | Step 3 — Settings with Plain-English Help |
+| Step 2 (Image) — Images & Captions | Step 2 (Text / LLM) — Prompt → Response Studio |
 | :---: | :---: |
-| ![Dataset and Captions](docs/screenshots/02_dataset_and_captions.png) | ![Project Settings](docs/screenshots/03_project_settings.png) |
+| ![Image Dataset](docs/screenshots/02_dataset_and_captions.png) | ![Text Dataset](docs/screenshots/02b_text_dataset.png) |
 
-| Step 4 — Live Training Monitor | Learn & Environment Setup |
+| Step 2 (Voice) — Audio Clips & Transcripts | Step 4 — Live Training Monitor |
 | :---: | :---: |
-| ![Train and Monitor](docs/screenshots/04_train_and_monitor.png) | ![Learn and Setup](docs/screenshots/05_learn_and_setup.png) |
+| ![Voice Dataset](docs/screenshots/02c_voice_dataset.png) | ![Train and Monitor](docs/screenshots/04_train_and_monitor.png) |
+
+| Step 3 — Context-Aware Settings | Learn & Environment Setup |
+| :---: | :---: |
+| ![Project Settings](docs/screenshots/03_project_settings.png) | ![Learn and Setup](docs/screenshots/05_learn_and_setup.png) |
 
 ---
 
@@ -42,46 +57,43 @@ cd Lora
 ```
 
 ### 2. Launch the native GUI
-Double-click **`Launch_LoRA_Studio.bat`** (it automatically creates `.venv` and installs GUI dependencies on first run), or run from PowerShell:
+Double-click **`Launch_LoRA_Studio.bat`** (automatically creates `.venv` and installs GUI packages on first launch), or run from PowerShell:
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\pip.exe install -r requirements.txt
 .\.venv\Scripts\python.exe -m lora_studio
 ```
 
-### 3. Install the GPU Training Engine (for real LoRA training)
-You have two easy options:
+### 3. Install the GPU Training Engine (for real GPU training)
 - **Inside the app:** Open **Learn & Setup** and click **Install / Update GPU Training Engine**.
-- **One-click script:** Double-click **`Setup_Training_Engine.bat`** (installs PyTorch with NVIDIA CUDA + `diffusers`, `peft`, `transformers`, `accelerate`, and `safetensors`).
+- **One-click script:** Double-click **`Setup_Training_Engine.bat`** (installs PyTorch with NVIDIA CUDA `cu130` + `diffusers`, `peft`, `transformers`, `accelerate`, `safetensors`, `soundfile`).
+- **Optional 4-bit QLoRA for 7B+ Text LLMs:** `.\.venv\Scripts\pip.exe install bitsandbytes`
 
-> **Want to try the app before downloading ML packages?** Enable **Practice / Dry-Run Mode** on Step 4 to run a fast end-to-end simulation on your dataset folder.
-
----
-
-## Guided 4-Step Workflow
-
-1. **Model & Preset** — Pick SD 1.5, SDXL, or Flux.1 and choose Beginner, Balanced, or High Quality. Review the automatic GPU VRAM fit banner.
-2. **Dataset & Captions** — Drag and drop a folder of 10–30 sharp images, set your Trigger Word, auto-fill or customize `.txt` captions, and verify the Dataset Readiness Checklist.
-3. **Project Settings** — Name your LoRA, confirm your output folder, save/load reusable JSON profiles, and optionally expand **Advanced Settings**.
-4. **Train & Monitor** — Start training, monitor the live Loss curve and GPU VRAM/temperature, and click **Open Output Folder** when your `.safetensors` LoRA is ready.
+> **Want to test all 3 modalities immediately?** Enable **Practice / Dry-Run Mode** on Step 4 to run a fast end-to-end simulation without downloading model weights.
 
 ---
 
 ## Using Your Trained LoRA
 
-When training finishes, open your project's output folder (`outputs/<project_name>/`):
-- **ComfyUI:** Copy `<project_name>.safetensors` to `ComfyUI/models/loras/` and attach a **Load LoRA** node.
-- **Automatic1111 / Forge:** Copy `<project_name>.safetensors` to `models/Lora/` and add `<lora:<project_name>:0.8>` plus your trigger word to your prompt.
+Outputs are saved in `outputs/<project_name>/` alongside `config.json` and `training_summary.json`:
+
+- **Image LoRA (`.safetensors`):**
+  - **ComfyUI:** Copy to `ComfyUI/models/loras/` and attach a **Load LoRA** node.
+  - **Automatic1111 / Forge:** Copy to `models/Lora/` and use `<lora:<name>:0.8>` + your trigger word.
+- **Text / LLM LoRA (PEFT adapter folder):**
+  - Load directly with Hugging Face `PeftModel.from_pretrained(base_model, "outputs/<project_name>")`, serve via **vLLM** (`--lora-modules`), or merge & convert to GGUF for **Ollama / LM Studio**.
+- **Voice / Audio LoRA (PEFT adapter folder):**
+  - Load directly with `PeftModel.from_pretrained(...)` alongside the saved `WhisperProcessor` or `SpeechT5Processor` in the output folder.
 
 ---
 
 ## Documentation
 
-- [Beginner's Guide to Training LoRAs](docs/BEGINNER_GUIDE.md) — Plain-English guide to datasets, captions, trigger words, loss curves, and avoiding overfitting.
-- [Guided Presets Reference](docs/PRESETS.md) — Exact settings for every Model × Preset combination and VRAM requirements.
-- [Architecture Overview](docs/ARCHITECTURE.md) — Codebase layout, subprocess training isolation, and live JSON event protocol.
-- [Changelog](CHANGELOG.md) — Version history and release notes.
-- [Contributing](CONTRIBUTING.md) — How to run tests and contribute improvements.
+- [Beginner's Guide (Image, Text & Voice)](docs/BEGINNER_GUIDE.md)
+- [Guided Presets Reference (All 27 Recipes)](docs/PRESETS.md)
+- [Architecture Overview](docs/ARCHITECTURE.md)
+- [Changelog](CHANGELOG.md)
+- [Contributing](CONTRIBUTING.md)
 
 ---
 
@@ -91,7 +103,7 @@ When training finishes, open your project's output folder (`outputs/<project_nam
 .\.venv\Scripts\pytest.exe -v
 ```
 
-Tests verify preset matrices, config persistence and validation, dataset scanning and caption helpers, end-to-end subprocess dry-run training + cancellation, and offscreen PySide6 GUI navigation.
+Tests cover all 27 preset combinations, config persistence/validation, Image/Text/Voice dataset managers, isolated subprocess dry-run & cancellation for all 3 modalities, and offscreen PySide6 multi-modal GUI navigation.
 
 ---
 
