@@ -2,31 +2,48 @@
 
 from __future__ import annotations
 
+import math
 import os
+import wave
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PIL import Image, ImageDraw
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import QApplication
 
 from lora_studio.core.dataset import read_caption, scan_dataset
 from lora_studio.core.dataset_builder import (
     GOAL_BLUEPRINTS,
+    VOICE_SCRIPT_BANK,
+    VOICE_SCRIPT_CATEGORIES,
     analyze_photo_drafts,
     apply_base_caption_to_unedited,
     build_text_scaffold,
+    classify_mic_meter_zone,
     compose_guided_caption,
+    compute_audio_levels_dbfs,
     compute_coverage_progress,
     compute_square_crop_box,
+    compute_voice_progress,
     create_voice_workspace,
     crop_image_aligned,
+    generate_categorized_voice_script,
     generate_voice_recording_script,
     get_blueprint,
     get_blueprints_for_modality,
+    inspect_voice_clip_wav,
+    mono_floats_to_pcm16_bytes,
+    normalize_peak_dbfs,
+    pcm_bytes_to_mono_floats,
     prepare_image_dataset,
     prepare_image_dataset_from_drafts,
+    resample_mono_floats,
+    save_recorded_wav,
     suggest_trigger_word,
+    trim_silence_mono,
 )
 from lora_studio.core.presets import Modality, ModelFamily
 from lora_studio.core.text_dataset import scan_text_dataset
@@ -347,3 +364,212 @@ def test_dataset_builder_preserves_existing_model_and_runs_per_photo_coach(tmp_p
     assert dlg_v.finish_btn.isEnabled()
     assert (tmp_path / "voice_out" / "RECORDING_SCRIPT.txt").exists()
     dlg_v.close()
+
+
+def _make_sine(freq_hz: float, duration_sec: float, sample_rate: int = 16000, amplitude: float = 0.25) -> list[float]:
+    n = int(round(duration_sec * sample_rate))
+    return [amplitude * math.sin(2.0 * math.pi * freq_hz * i / float(sample_rate)) for i in range(n)]
+
+
+def test_categorized_phonetic_voice_script_and_stage2_plan():
+    expected_keys = {
+        "phonetic_core",
+        "questions",
+        "pauses_cadence",
+        "numbers_acronyms",
+        "expressive_tone",
+    }
+    assert {c.key for c in VOICE_SCRIPT_CATEGORIES} == expected_keys
+    assert len(VOICE_SCRIPT_BANK) == 80
+    assert len(set(VOICE_SCRIPT_BANK)) == 80
+
+    # Both voice blueprints expose structured 5-category plans for Stage 2
+    asr_bp = get_blueprint("voice_asr")
+    tts_bp = get_blueprint("voice_tts")
+    assert {c.key for c in asr_bp.shot_categories} == expected_keys
+    assert sum(c.target_count for c in asr_bp.shot_categories) == 30
+    assert {c.key for c in tts_bp.shot_categories} == expected_keys
+    assert sum(c.target_count for c in tts_bp.shot_categories) == 60
+    assert all(len(c.concrete_shots) >= 3 for c in tts_bp.shot_categories)
+
+    # Proportional balanced script allocation across all 5 categories
+    lines_60 = generate_categorized_voice_script(num_lines=60, filename_prefix="clip")
+    assert len(lines_60) == 60
+    assert lines_60[0].clip_filename == "clip_001.wav"
+    counts_60: dict[str, int] = {}
+    for ln in lines_60:
+        counts_60[ln.category_key] = counts_60.get(ln.category_key, 0) + 1
+    assert counts_60 == {
+        "phonetic_core": 20,
+        "questions": 10,
+        "pauses_cadence": 10,
+        "numbers_acronyms": 10,
+        "expressive_tone": 10,
+    }
+
+    # Custom jargon lines weave cleanly alongside all 5 phonetic categories
+    lines_custom = generate_categorized_voice_script(num_lines=20, custom_terms=["LoRA Studio", "RTX 5070 Ti"])
+    assert len(lines_custom) == 20
+    assert sum(1 for ln in lines_custom if ln.category_key == "custom_terms") == 2
+    assert expected_keys.issubset({ln.category_key for ln in lines_custom})
+
+
+def test_wav_silence_trimming_peak_normalization_resampling_and_warnings(tmp_path: Path):
+    # 1. Decode 48 kHz stereo PCM16 with 0.8s leading silence + 1.6s clean tone (-12 dBFS peak) + 0.8s trailing silence
+    sr_in = 48000
+    tone_amp = 10.0 ** (-12.0 / 20.0)
+    mono_48k = [0.0] * int(0.8 * sr_in) + _make_sine(440.0, 1.6, sample_rate=sr_in, amplitude=tone_amp) + [0.0] * int(0.8 * sr_in)
+    mono_pcm16 = mono_floats_to_pcm16_bytes(mono_48k)
+    stereo_pcm16 = b"".join(mono_pcm16[i : i + 2] * 2 for i in range(0, len(mono_pcm16), 2))
+    decoded = pcm_bytes_to_mono_floats(stereo_pcm16, sample_format="int16", channels=2)
+    assert len(decoded) == len(mono_48k)
+
+    # Save with 16 kHz resample + auto-trim silence (>0.25s) + peak normalization to -3.0 dBFS
+    dest_wav = tmp_path / "clip_001.wav"
+    metrics = save_recorded_wav(
+        decoded,
+        sr_in,
+        dest_wav,
+        target_sample_rate=16000,
+        auto_trim_silence=True,
+        normalize_audio=True,
+        target_peak_dbfs=-3.0,
+        max_duration_sec=15.0,
+    )
+    assert dest_wav.exists()
+    with wave.open(str(dest_wav), "rb") as wf:
+        assert wf.getnchannels() == 1
+        assert wf.getsampwidth() == 2
+        assert wf.getframerate() == 16000
+
+    # Raw 3.2s audio should be trimmed to ~1.84s (1.6s speech + 2 * 0.12s natural padding)
+    assert 1.65 <= metrics.duration_sec <= 2.05
+    # Final peak normalized accurately to -3.0 dBFS
+    assert -3.2 <= metrics.final_peak_dbfs <= -2.8
+    assert metrics.clipped is False
+    assert metrics.too_quiet is False
+    assert metrics.too_long is False
+
+    # Short silence (<0.25s) must NOT be trimmed aggressively
+    short_edge = [0.0] * int(0.15 * 16000) + _make_sine(330.0, 1.0, sample_rate=16000, amplitude=0.25) + [0.0] * int(0.15 * 16000)
+    untrimmed = trim_silence_mono(short_edge, sample_rate=16000, max_edge_silence_sec=0.25)
+    assert len(untrimmed) == len(short_edge)
+
+    # Clipping detection (raw peak 0.0 dBFS), too-quiet detection (-30 dBFS), and >15s warning
+    clipped_samples = _make_sine(440.0, 1.5, sample_rate=16000, amplitude=1.0)
+    m_clip = save_recorded_wav(clipped_samples, 16000, tmp_path / "clip_hot.wav")
+    assert m_clip.clipped is True
+
+    quiet_samples = _make_sine(440.0, 1.5, sample_rate=16000, amplitude=0.025)
+    m_quiet = save_recorded_wav(quiet_samples, 16000, tmp_path / "clip_quiet.wav")
+    assert m_quiet.too_quiet is True
+
+    long_samples = _make_sine(440.0, 16.0, sample_rate=16000, amplitude=0.25)
+    m_long = save_recorded_wav(long_samples, 16000, tmp_path / "clip_long.wav", auto_trim_silence=False)
+    assert m_long.too_long is True
+
+    # Live mic meter zone classification (green ideal, red clip, amber room noise)
+    assert classify_mic_meter_zone(-16.0, -12.0, is_recording=True)[0] == "ideal"
+    assert classify_mic_meter_zone(-4.0, -0.2, is_recording=True)[0] == "clip"
+    assert classify_mic_meter_zone(-34.0, -24.0, is_recording=False)[0] == "noisy"
+    assert classify_mic_meter_zone(-56.0, -48.0, is_recording=False)[0] == "quiet"
+
+    # Disk WAV inspector matches written WAV cleanly
+    inspected = inspect_voice_clip_wav(dest_wav)
+    assert inspected is not None
+    assert inspected.sample_rate == 16000
+    assert inspected.channels == 1
+    assert 1.65 <= inspected.duration_sec <= 2.05
+
+
+def test_voice_teleprompter_recording_ui_states_and_progress(tmp_path: Path):
+    app = _get_app()
+    dlg = DatasetBuilderDialog(Modality.VOICE, current_model=ModelFamily.SPEECHT5_TTS)
+    dlg.show()
+    app.processEvents()
+
+    # Step 1 model preserved (SpeechT5 not overwritten)
+    assert dlg.apply_preset_check.isChecked() is False
+
+    # Stage 2 shows built-in phonetic script plan
+    dlg.go_to_stage(1)
+    assert "Phonetic Script Plan" in dlg.coach_title.text()
+
+    # Stage 3: Build a 12-clip voice workspace
+    dlg.go_to_stage(2)
+    out_dir = tmp_path / "voice_studio"
+    dlg.v_speaker_edit.setText("clip")
+    dlg.v_count_spin.setValue(12)
+    dlg.v_out_edit.setText(str(out_dir))
+    dlg._run_voice_workspace_build()
+
+    assert len(dlg._voice_drafts) == 12
+    assert dlg.voice_clip_list.count() == 12
+    assert dlg.v_play_btn.isEnabled() is False
+    assert dlg.v_rerecord_btn.isEnabled() is False
+    script_text = (out_dir / "RECORDING_SCRIPT.txt").read_text(encoding="utf-8")
+    assert "--- Phonetically Balanced Core ---" in script_text
+    assert (out_dir / "metadata.csv").exists()
+    assert (out_dir / "clip_001.txt").exists()
+
+    # Live meter updates react cleanly to ideal, clipped, and loud room noise signals
+    ideal_chunk = _make_sine(440.0, 0.05, sample_rate=16000, amplitude=0.25)  # ~ -12 dBFS
+    dlg._audio_ctrl.inject_test_audio_chunk(ideal_chunk, 16000)
+    assert "Ideal recording level" in dlg.mic_meter_lbl.text()
+
+    clip_chunk = _make_sine(440.0, 0.05, sample_rate=16000, amplitude=0.99)
+    dlg._audio_ctrl.inject_test_audio_chunk(clip_chunk, 16000)
+    assert "CLIPPING" in dlg.mic_meter_lbl.text()
+
+    # Record line 1 -> inject audio with silence edges -> stop & save -> verify WAV, checkmark, playback/rerecord & progress
+    dlg.v_record_btn.click()
+    assert dlg._audio_ctrl.is_recording is True
+    assert "Stop" in dlg.v_record_btn.text()
+    assert dlg.v_play_btn.isEnabled() is False
+
+    take1 = [0.0] * 12000 + _make_sine(440.0, 2.0, sample_rate=16000, amplitude=0.22) + [0.0] * 12000
+    dlg._audio_ctrl.inject_test_audio_chunk(take1, 16000)
+    assert "REC" in dlg.tp_state_badge.text()
+
+    # Stop & save via Spacebar while focus is on clip list
+    dlg.voice_clip_list.setFocus()
+    app.processEvents()
+    space_ev = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier, " ")
+    QApplication.sendEvent(dlg.voice_clip_list, space_ev)
+
+    assert dlg._audio_ctrl.is_recording is False
+    assert (out_dir / "clip_001.wav").exists()
+    assert dlg._voice_drafts[0].recorded is True
+    assert dlg._voice_drafts[0].warnings == []
+    assert dlg.v_play_btn.isEnabled() is True
+    assert dlg.v_rerecord_btn.isEnabled() is True
+    assert dlg.voice_clip_list.item(0).text().startswith("✓ clip_001.wav")
+    assert "Recorded: 1 / 12 clips" in dlg.voice_progress_summary_lbl.text()
+
+    # Spacebar while focused in QLineEdit must NOT trigger recording
+    dlg.v_terms_edit.setFocus()
+    app.processEvents()
+    space_ev2 = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier, " ")
+    QApplication.sendEvent(dlg.v_terms_edit, space_ev2)
+    assert dlg._audio_ctrl.is_recording is False
+
+    # Re-record clip 1 with a clipped take -> flags amber warning in clip list & diagnostics
+    dlg.v_rerecord_btn.click()
+    assert dlg._audio_ctrl.is_recording is True
+    dlg._audio_ctrl.inject_test_audio_chunk(_make_sine(440.0, 1.5, sample_rate=16000, amplitude=1.0), 16000)
+    dlg.v_record_btn.click()
+    assert dlg._voice_drafts[0].clipped is True
+    assert dlg.voice_clip_list.item(0).text().startswith("⚠ clip_001.wav")
+    assert "Clipped audio" in dlg.v_clip_diag_lbl.text()
+
+    # External Audacity drop-in workflow: save clip_002.wav externally and click Scan WAVs
+    save_recorded_wav(_make_sine(330.0, 2.5, sample_rate=16000, amplitude=0.25), 16000, out_dir / "clip_002.wav")
+    dlg.v_scan_btn.click()
+    assert dlg._voice_drafts[1].recorded is True
+    assert "Recorded: 2 / 12 clips" in dlg.voice_progress_summary_lbl.text()
+
+    prog = compute_voice_progress(dlg._voice_drafts)
+    assert prog.recorded_count == 2
+    assert prog.total_duration_sec > 3.5
+
+    dlg.close()

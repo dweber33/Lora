@@ -2,6 +2,23 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.7.0] — 2026-12-10
+
+### Added
+- **Structured 5-Category Phonetic & Prosody Script Plan (Voice Builder Stage 2 & Core):**
+  - Organized `VOICE_SCRIPT_BANK` (80 unique English sentences) into 5 explicit labeled categories (`VOICE_SCRIPT_CATEGORIES`): **Phonetically Balanced Core** (28 Harvard-style phoneme & cluster lines), **Questions & Rising Intonation** (14 yes/no & wh-questions), **Natural Pauses, Lists & Cadence** (14 multi-clause/comma/em-dash lines), **Numbers, Dates, Prices & Acronyms** (12 digit/date/currency/acronym lines), and **Expressive & Conversational Tone** (12 storytelling/conversational lines).
+  - Upgraded Voice Stage 2 to display the structured 5-category script plan with targets and sample lines, making clear that the full script and recorder are built right into Stage 3.
+  - Added balanced proportional script generation (`generate_categorized_voice_script`) across all 5 categories (+ optional custom jargon) and live per-category progress tracking (`compute_voice_progress`) with total recorded minutes.
+- **Built-In Microphone Recording & Playback Studio (Voice Builder Stage 3 — No Audacity Needed):**
+  - Implemented `VoiceAudioController` using `PySide6.QtMultimedia` (`QAudioSource`, `QAudioSink`, `QMediaDevices`, `QAudioFormat`) with microphone selector dropdown, non-locking RAM-buffered WAV playback, and safe automatic cleanup on dialog close/stage switch.
+  - Built native `QPainter` **`AudioLevelMeterWidget`** (`-60` to `0 dBFS` VU meter with peak-hold tick, emerald `-18` to `-6 dBFS` ideal zone, red clipping warning, and amber room background noise alert).
+  - Added one-click **Record / Stop** (plus focus-safe **Spacebar** shortcut that ignores text fields), **Play Back**, **Re-Record**, **Auto-advance after save**, and **Next Missing** navigation.
+  - Built pure-Python stdlib WAV DSP pipeline (`pcm_bytes_to_mono_floats`, anti-aliased `resample_mono_floats`, `trim_silence_mono` for >0.25s leading/trailing silence, `normalize_peak_dbfs` to `-3.0 dBFS`, and `save_recorded_wav`) outputting clean **16 kHz mono 16-bit PCM WAV** files alongside automatic `.txt`, `metadata.csv`, and categorized `RECORDING_SCRIPT.txt`.
+  - Added live clip list with green `✓` checkmarks, per-clip durations, amber `⚠` audio warnings (clipped / too quiet / >15s / <1s), plus **↻ Scan WAVs** and **Open Recording Folder** for external Audacity/DAW workflows.
+- **UI Polish & Tests:**
+  - Fixed `QListWidget::item:selected` text contrast in [theme.py](lora_studio/ui/theme.py) across active/inactive windows.
+  - Expanded test suite to **46 total tests** (44 passing locally + 2 real CPU ML tests in CI) covering the 5-category phonetic script, 48 kHz→16 kHz resampling, >0.25s silence trimming, `-3 dBFS` normalization, clipping/quiet/long diagnostics, live meter zones, Spacebar shortcut guards, and full Voice Recording Coach GUI states.
+
 ## [0.6.0] — 2026-12-10
 
 ### Added

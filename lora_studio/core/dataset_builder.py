@@ -1,12 +1,16 @@
-"""Guided Dataset Builder blueprints, per-photo quality analyzer, crop aligner, coverage tracker, and builders."""
+"""Guided Dataset Builder blueprints, per-photo quality analyzer, crop aligner, voice recording DSP & coverage tracker."""
 
 from __future__ import annotations
 
+import array
 import hashlib
+import math
 import re
+import sys
+import wave
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from PIL import Image, ImageOps, ImageStat
 
@@ -137,6 +141,243 @@ class PhotoPrepReport:
     cropped_count: int = 0
     resized_count: int = 0
     captions_written: int = 0
+
+
+@dataclass(frozen=True)
+class VoiceScriptCategory:
+    """Explicit phonetic & prosody category for built-in voice recording scripts."""
+
+    key: str
+    label: str
+    short_label: str
+    why_it_matters: str
+    sentences: Tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class VoiceScriptLine:
+    index: int
+    clip_filename: str
+    category_key: str
+    category_label: str
+    text: str
+
+
+@dataclass
+class VoiceRecordingMetrics:
+    wav_path: Path
+    duration_sec: float
+    sample_rate: int
+    channels: int
+    raw_rms_dbfs: float
+    raw_peak_dbfs: float
+    final_rms_dbfs: float
+    final_peak_dbfs: float
+    clipped: bool = False
+    too_quiet: bool = False
+    too_long: bool = False
+    too_short: bool = False
+
+
+@dataclass
+class VoiceClipDraft:
+    """Per-line voice recording state inside Stage 3's Built-In Recording Coach."""
+
+    line: VoiceScriptLine
+    wav_path: Path
+    recorded: bool = False
+    duration_sec: float = 0.0
+    raw_rms_dbfs: float = -96.0
+    raw_peak_dbfs: float = -96.0
+    peak_dbfs: float = -96.0
+    rms_dbfs: float = -96.0
+    clipped: bool = False
+    too_quiet: bool = False
+    too_long: bool = False
+    too_short: bool = False
+
+    @property
+    def warnings(self) -> List[str]:
+        if not self.recorded:
+            return []
+        notes: List[str] = []
+        if self.clipped:
+            notes.append(f"Clipped audio (peak {self.raw_peak_dbfs:.1f} dBFS) — step slightly back or lower mic gain")
+        if self.too_quiet:
+            notes.append(f"Very quiet take (raw peak {self.raw_peak_dbfs:.1f} dBFS) — speak closer to mic")
+        if self.too_long:
+            notes.append(f"Over 15s ({self.duration_sec:.1f}s) — re-record a bit brisker for cleaner training")
+        if self.too_short:
+            notes.append(f"Very short ({self.duration_sec:.2f}s) — verify the full sentence was captured")
+        return notes
+
+
+@dataclass
+class VoiceProgressSummary:
+    categories: List[CoverageCategoryProgress]
+    recorded_count: int
+    total_count: int
+    total_duration_sec: float
+
+    @property
+    def total_minutes(self) -> float:
+        return self.total_duration_sec / 60.0
+
+    @property
+    def formatted_duration(self) -> str:
+        total_s = int(round(self.total_duration_sec))
+        mins, secs = divmod(max(0, total_s), 60)
+        return f"{mins}:{secs:02d}"
+
+
+# 80 phonetically rich English recording sentences grouped into 5 explicit speech & prosody categories
+VOICE_SCRIPT_CATEGORIES: Tuple[VoiceScriptCategory, ...] = (
+    VoiceScriptCategory(
+        key="phonetic_core",
+        label="Phonetically Balanced Core",
+        short_label="Phonetic Core",
+        why_it_matters="Harvard-style sentences covering all 44 English phonemes, voiced/unvoiced pairs, fricatives (th/sh/zh), and crisp consonant clusters.",
+        sentences=(
+            "The quick brown fox jumps calmly over the sleeping garden hound.",
+            "Bright morning sunlight streamed through the tall kitchen windows.",
+            "The birch canoe slid smoothly across the glassy turquoise planks.",
+            "Thick spring fog drifted silently past the twisted cypress branches.",
+            "Freshly baked sourdough bread filled the quiet village bakery with warmth.",
+            "Purple wildflowers swayed gently along the jagged southern ridge.",
+            "A sharp splash of cold seawater stung the young sailor's cheeks.",
+            "The brass compass needle swung steadily north beneath the crystal dial.",
+            "Velvet theatre curtains shimmered softly as the brass orchestra tuned up.",
+            "Crisp autumn leaves crunched underfoot along the cobbled church path.",
+            "Golden sparks drifted upwards into the chilly midnight sky above camp.",
+            "She judged the azure brooch carefully against the plush beige cloth.",
+            "Strong gusts rattled the wooden shutters on the weathered lighthouse.",
+            "Three playful otters plunged swiftly into the clear glacial river.",
+            "A curious orange tabby watched raindrops zig-zag down the windowpane.",
+            "The bronze wristwatch ticked faithfully through forty stormy winters.",
+            "Early mist lifted above the quiet valley as hikers laced their boots.",
+            "Two silver express trains glided smoothly past the crowded platform.",
+            "Soft snowflakes settled quietly on the cedar fence posts at twilight.",
+            "Fresh lemon zest brightened the simmering broth with crisp citrus notes.",
+            "The old stone footbridge withstood three centuries of spring floods.",
+            "Amber streetlights flickered awake along the rain-slicked boulevard.",
+            "Bright emerald moss blanketed the fallen spruce beside the waterfall.",
+            "Dark roast espresso paired smoothly with crunchy toasted almonds.",
+            "A distant freight whistle echoed softly across the wide flat prairie.",
+            "Ripe peaches and sweet dark cherries filled the woven wicker basket.",
+            "The telescope revealed faint silver rings circling the distant planet.",
+            "Clear acoustic spaces keep room echoes from blurring subtle consonants.",
+        ),
+    ),
+    VoiceScriptCategory(
+        key="questions",
+        label="Questions & Rising Intonation",
+        short_label="Questions",
+        why_it_matters="Teaches natural rising pitch contours for yes/no questions and falling-rising inflection on wh-questions.",
+        sentences=(
+            "Could you double-check the rehearsal schedule before Friday afternoon?",
+            "How many minutes does it usually take to drive across town at noon?",
+            "Would you prefer a quick summary first, or the full technical walkthrough?",
+            "Can we compare the earlier checkpoint against the updated model today?",
+            "Did you hear the barred owl hooting softly from the oak tree last night?",
+            "Should we schedule a brief check-in tomorrow morning at nine thirty?",
+            "How far is the nearest coastal lighthouse from the sandy southern cove?",
+            "Could you repeat that final measurement one more time, just a bit slower?",
+            "Where did you leave the spare batteries for the wireless lapel microphone?",
+            "Would a shorter real-world example make this idea easier to grasp?",
+            "Can we export the finished weights and audition them right away?",
+            "What surprised you most when you trained your very first custom model?",
+            "Which color palette feels clearer and calmer for the main studio view?",
+            "Have you ever noticed how quickly your ear catches tiny room echoes?",
+        ),
+    ),
+    VoiceScriptCategory(
+        key="pauses_cadence",
+        label="Natural Pauses, Lists & Cadence",
+        short_label="Pauses & Lists",
+        why_it_matters="Builds natural breathing rhythm, comma pauses, em-dash breaks, and clear phrasing across multi-clause sentences.",
+        sentences=(
+            "Please remember to verify every number, proper name, and punctuation mark.",
+            "Good lighting, clean audio, and thoughtful preparation — those always pay off.",
+            "She paused near the harbor, listening closely to distant waves, gulls, and rigging.",
+            "First, check your microphone level; next, take a relaxed breath; then press record.",
+            "Rain tapped softly on the glass roof, while low thunder rolled far beyond the hills.",
+            "Keep your shoulders loose, speak at an easy pace, and pause naturally at commas.",
+            "On the workbench sat four essentials: sharp chisels, brass calipers, glue, and oak.",
+            "Whether you write fiction, record tutorials, or build apps — clarity wins every time.",
+            "He folded the paper blueprint neatly, slipped it into the tube, and sealed the cap.",
+            "Clear punctuation — commas, colons, and dashes — helps listeners follow complex ideas.",
+            "When tools feel calm, direct, and predictable, anyone can focus on creative work.",
+            "Pack a warm jacket, spare wool socks, a headlamp, and plenty of drinking water.",
+            "After a long winter, the first warm Saturday brings bicycles, kites, and picnics.",
+            "Step back for a moment, listen carefully to the playback, and adjust only what helps.",
+        ),
+    ),
+    VoiceScriptCategory(
+        key="numbers_acronyms",
+        label="Numbers, Dates, Prices & Acronyms",
+        short_label="Numbers & Dates",
+        why_it_matters="Prevents stumbling on digits, ordinals, clock times, currency, percentages, and technical acronyms.",
+        sentences=(
+            "Zero, one, two, three, four, five, six, seven, eight, and nine.",
+            "On October 14th, 2026, our studio shipped version 2.4 at exactly 9:15 AM.",
+            "The total came to $48.75 after a 15% discount and $3.20 local tax.",
+            "Twenty-four crisp apples and sixteen pears fit neatly inside crate number 7.",
+            "Plug the USB-C cable into port 2, then confirm the GPU shows 16 GB of VRAM.",
+            "Flight 409 departs Gate B12 at 6:40 PM and lands around 10:05 PM.",
+            "Export the final report as a PDF or CSV file via the REST API endpoint.",
+            "Twelve handwritten postcards arrived from 380 miles away in under 48 hours.",
+            "Our Wi-Fi router averages 650 Mbps over 5 GHz and 120 Mbps on 2.4 GHz.",
+            "Between 1969 and 1972, NASA launched six crewed missions to the lunar surface.",
+            "Forty-eight glass marbles weighed exactly 312 grams on the digital scale.",
+            "Set the sample rate to 16,000 Hz, 16-bit mono PCM, and peak normalize to -3 dB.",
+        ),
+    ),
+    VoiceScriptCategory(
+        key="expressive_tone",
+        label="Expressive & Conversational Tone",
+        short_label="Expressive Tone",
+        why_it_matters="Captures warm storytelling, genuine emphasis, calm reassurance, and conversational flow so your voice never sounds robotic.",
+        sentences=(
+            "A warm cup of coffee always makes an early Monday morning feel much friendlier.",
+            "That clever fix just saved the whole team nearly three hours of headaches!",
+            "Speak naturally, just as if you were explaining a favorite hobby to a good friend.",
+            "Thank you for slowing down, listening closely, and giving every phrase real care.",
+            "Honestly, unexpected detours often turn into the best stories of the entire trip.",
+            "Small, steady habits beat frantic last-minute sprints every single time.",
+            "Every tiny detail adds up — and you can genuinely hear the difference right away.",
+            "Wait until you hear how crisp and lifelike a clean studio recording sounds!",
+            "Take a slow breath, smile lightly, and let your voice settle into its natural range.",
+            "Patience and steady practice turn tricky crafts into comfortable second nature.",
+            "Simple tools that explain themselves clearly take all the guesswork out of creating.",
+            "Press record whenever you feel ready, and enjoy hearing your custom voice come alive.",
+        ),
+    ),
+)
+
+VOICE_SCRIPT_CATEGORY_MAP: Dict[str, VoiceScriptCategory] = {c.key: c for c in VOICE_SCRIPT_CATEGORIES}
+
+# Flattened 80-sentence bank preserved for backwards compatibility
+VOICE_SCRIPT_BANK: Tuple[str, ...] = tuple(
+    sentence for cat in VOICE_SCRIPT_CATEGORIES for sentence in cat.sentences
+)
+
+
+def _voice_shot_categories(targets: Dict[str, int]) -> Tuple[ShotCategorySpec, ...]:
+    """Build Stage 2 ShotCategorySpec cards from the 5 phonetic & prosody script categories."""
+    specs: List[ShotCategorySpec] = []
+    for cat in VOICE_SCRIPT_CATEGORIES:
+        target = targets.get(cat.key, 6)
+        preview = tuple(f'Sample {i + 1}: "{s}"' for i, s in enumerate(cat.sentences[:3]))
+        specs.append(
+            ShotCategorySpec(
+                key=cat.key,
+                label=cat.label,
+                target_count=target,
+                why_it_matters=cat.why_it_matters,
+                concrete_shots=preview,
+            )
+        )
+    return tuple(specs)
 
 
 GOAL_BLUEPRINTS: Dict[str, GoalBlueprint] = {
@@ -604,133 +845,82 @@ GOAL_BLUEPRINTS: Dict[str, GoalBlueprint] = {
         modality=Modality.VOICE,
         title="Voice & Accent Recognition (Whisper)",
         badge="30–80 clips",
-        summary="Adapt Whisper to transcribe your specific voice, accent, microphone, or specialized jargon accurately.",
-        ideal_count_label="30–80 short clips (3–12s each, max 30s)",
+        summary="Adapt Whisper to transcribe your specific voice, accent, microphone, or specialized jargon accurately using our built-in phonetic script and mic recorder.",
+        ideal_count_label="30–80 short clips across 5 phonetic & prosody categories (3–12s each, max 30s)",
         min_recommended=20,
-        ideal_recommended=40,
+        ideal_recommended=30,
         recommended_model=ModelFamily.WHISPER_SMALL,
         recommended_preset=QualityPreset.BEGINNER,
+        shot_categories=_voice_shot_categories(
+            {
+                "phonetic_core": 10,
+                "questions": 5,
+                "pauses_cadence": 5,
+                "numbers_acronyms": 5,
+                "expressive_tone": 5,
+            }
+        ),
         checklist=(
             ChecklistItem("Short 3–12 second sentences", "One complete sentence or phrase per .wav clip (never >30s)", "Whisper trains cleanest on complete sentence-level clips."),
-            ChecklistItem("Domain jargon & proper nouns included", "Read sentences containing names, acronyms, or technical terms", "Directly fixes the words Whisper normally mishears."),
-            ChecklistItem("Exact verbatim transcripts", "Match every spoken word, capitalization, and punctuation", "Even small transcript typos teach Whisper wrong spellings."),
+            ChecklistItem("Domain jargon & proper nouns included", "Add custom names, acronyms, or technical terms in Stage 3", "Directly fixes the words Whisper normally mishears."),
+            ChecklistItem("Exact verbatim transcripts", "Auto-saved matching .txt + metadata.csv for every recorded line", "Even small transcript typos teach Whisper wrong spellings."),
         ),
         golden_rules=(
-            "Keep every clip under 30 seconds (3–12s is ideal) — Whisper ignores audio past 30s and overlong clips are skipped.",
-            "Record on the exact microphone you actually dictate with, and match every spoken word verbatim.",
+            "A ready-to-read 80-line phonetically balanced script and 1-click microphone recorder are built right into Stage 3 — no Audacity required.",
+            "Aim for the green meter zone (-18 to -6 dBFS) while speaking; avoid red clipping and quiet background fans/AC if the amber room-noise indicator lights up.",
+            "Keep every clip under 15 seconds (max 30s for Whisper) and read each line verbatim so audio matches the auto-saved transcript 100%.",
+            "Add your tricky names, acronyms, or technical jargon into Stage 3's Custom Words box so the script weaves them directly into your takes.",
         ),
-        dos=("Use your real everyday mic and speaking pace.", "Weave custom names/jargon into the script generator."),
-        donts=("Never leave long 60-second unsplit recordings.", "Don't write words in the transcript that weren't spoken."),
+        dos=(
+            "Record directly in Stage 3 using your everyday dictation microphone (auto-saved as 16 kHz mono 16-bit WAV).",
+            "Keep auto-trim silence (>0.25s) and -3 dBFS normalization enabled for consistent clips.",
+        ),
+        donts=(
+            "Never leave long unsplit 60-second recordings — Whisper skips clips longer than 30s.",
+            "Don't ad-lib extra words that aren't on the teleprompter line.",
+        ),
     ),
     "voice_tts": GoalBlueprint(
         id="voice_tts",
         modality=Modality.VOICE,
         title="Custom Speaking Voice (SpeechT5 TTS)",
         badge="50–80 clips",
-        summary="Build a clean studio dataset to fine-tune a reusable neural speaking voice.",
-        ideal_count_label="50–80 studio clips (4–10s each, ~10–20 min total)",
+        summary="Build a clean studio dataset to fine-tune a reusable neural speaking voice using our built-in phonetic script, live level meter, and 1-click recorder.",
+        ideal_count_label="60–80 studio clips across all 5 phonetic categories (4–10s each, ~8–15 min total)",
         min_recommended=30,
         ideal_recommended=60,
         recommended_model=ModelFamily.SPEECHT5_TTS,
         recommended_preset=QualityPreset.BALANCED,
+        shot_categories=_voice_shot_categories(
+            {
+                "phonetic_core": 20,
+                "questions": 10,
+                "pauses_cadence": 10,
+                "numbers_acronyms": 10,
+                "expressive_tone": 10,
+            }
+        ),
         checklist=(
             ChecklistItem("Quiet, echo-free recording room", "Turn off fans/AC, record near soft furnishings, zero music", "TTS models learn room echo and hiss just as eagerly as your voice."),
-            ChecklistItem("Consistent mic distance & volume", "Keep 6–8 inches from mic across all clips", "Prevents sudden volume or tone jumps."),
-            ChecklistItem("Phonetically diverse script (50–80 lines)", "Statements, questions, numbers, and natural pauses", "Covers all English sounds so the voice generalizes cleanly."),
+            ChecklistItem("Consistent mic distance & green meter zone", "Keep 6–8 inches from mic aiming for -18 to -6 dBFS", "Prevents sudden volume or tone jumps across takes."),
+            ChecklistItem("All 5 phonetic & prosody categories covered", "Core phonemes, questions, pauses/lists, numbers, expressive tone", "Covers all 44 English sounds and natural pitch contours."),
         ),
         golden_rules=(
-            "Audio cleanliness beats everything: eliminate fans, echo, music, and mouth clicks before recording.",
-            "Install 'speechbrain' via Learn & Setup so SpeechT5 extracts your real speaker x-vector embedding.",
+            "A complete 80-line phonetically balanced script and built-in studio recorder are ready in Stage 3 — press Spacebar to record, play back, or re-record any line.",
+            "Audio cleanliness beats everything: watch the live meter before recording and eliminate fans, AC hum, echo, and desk bumps.",
+            "LoRA Studio automatically saves every take as 16 kHz mono 16-bit PCM WAV with optional leading/trailing silence trimming (>0.25s) and -3 dBFS peak normalization.",
+            "Install 'speechbrain' via Learn & Setup so SpeechT5 extracts your real speaker x-vector embedding alongside your trained LoRA.",
         ),
-        dos=("Trim long silences (>0.5s) at the start and end of each clip.", "Save as 16 kHz mono 16-bit WAV whenever possible."),
-        donts=("Never include background TV, music, coughs, or clipping.", "Never mix two different speakers in the same folder."),
+        dos=(
+            "Use Stage 3's Play Back button on your first 2 takes to check for echo or mouth clicks.",
+            "Re-record any line flagged with a yellow/red Clipping or Too Quiet warning.",
+        ),
+        donts=(
+            "Never include background TV, music, coughs, chair creaks, or red clipping.",
+            "Never mix two different speakers in the same voice dataset folder.",
+        ),
     ),
 }
-
-
-# 80 phonetically rich, natural English recording sentences for Voice LoRAs
-VOICE_SCRIPT_BANK: Tuple[str, ...] = (
-    "The quick brown fox jumps calmly over the sleeping garden hound.",
-    "Bright morning sunlight streamed through the tall kitchen windows.",
-    "Could you double-check the schedule before Friday afternoon?",
-    "Clear recordings without background noise make voice models sound remarkably natural.",
-    "Twenty-four crisp apples sat neatly inside the wooden crate.",
-    "She paused near the harbor, listening to distant waves and seabirds.",
-    "Please remember to verify every number, name, and punctuation mark.",
-    "A warm cup of coffee always helps start a productive Monday morning.",
-    "When technology feels simple and approachable, anyone can build something creative.",
-    "Rain tapped gently against the glass roof while thunder rolled far away.",
-    "How many minutes does it usually take to drive across town at noon?",
-    "Freshly baked sourdough bread filled the entire bakery with a rich aroma.",
-    "Keep a steady pace and speak naturally, just as you would to a friend.",
-    "Seven colorful kites soared high above the windy coastal meadow.",
-    "Good lighting, clean audio, and thoughtful preparation always pay off.",
-    "The telescope revealed faint silver rings circling the distant planet.",
-    "Would you prefer a short summary first, or the full technical walkthrough?",
-    "Quiet autumn leaves drifted slowly across the winding stone path.",
-    "Every small improvement adds up when you test your work carefully.",
-    "Golden sparks rose into the chilly evening sky above the campfire.",
-    "Zero, one, two, three, four, five, six, seven, eight, and nine.",
-    "January, April, July, October, and December each bring their own rhythm.",
-    "Check the microphone level once before recording the next batch of lines.",
-    "That unexpected solution saved the team nearly three hours of troubleshooting.",
-    "Thank you for listening closely and speaking each phrase clearly.",
-    "Soft jazz drifted from the corner café while cyclists rolled past.",
-    "Can we compare the earlier version against the updated model today?",
-    "Sharp details and balanced contrast make photographs stand out immediately.",
-    "A curious orange cat watched the raindrops race down the windowpane.",
-    "With a clean dataset ready to go, training becomes smooth and predictable.",
-    "Early fog lifted over the quiet valley as hikers laced up their boots.",
-    "Two silver trains glided smoothly past the crowded downtown platform.",
-    "Always back up your project folder before testing an experimental change.",
-    "Did you hear the owl hooting softly from the oak tree last night?",
-    "Crisp mountain air made the steep climb feel surprisingly refreshing.",
-    "Twelve handwritten postcards arrived safely from friends across Europe.",
-    "Careful listening reveals subtle rhythms in everyday conversation.",
-    "The brass compass needle swung steadily north against the glass dial.",
-    "Should we schedule a quick check-in tomorrow morning at nine thirty?",
-    "Warm cinnamon rolls cooled beside a pitcher of fresh orange juice.",
-    "Small consistent habits beat sporadic bursts of frantic effort every time.",
-    "Purple wildflowers swayed gently along the edge of the narrow dirt trail.",
-    "He folded the blueprint carefully and placed it back inside the tube.",
-    "How far is the nearest lighthouse from the sandy southern cove?",
-    "Velvet curtains framed the stage just before the orchestra tuned up.",
-    "Clear punctuation helps listeners follow complex ideas without stumbling.",
-    "Three playful otters tumbled happily into the clear blue river.",
-    "Please verify your spelling whenever you enter an unfamiliar technical term.",
-    "Sunlight glittered across the ripples while sailboats drifted toward shore.",
-    "A sturdy oak workbench makes woodworking both safer and more enjoyable.",
-    "Could you repeat that final figure one more time, just a bit slower?",
-    "Cool evening breezes carried the scent of pine needles through the cabin.",
-    "Every photograph tells a slightly different story depending on the light.",
-    "Forty-eight colorful marbles clinked together inside the heavy glass jar.",
-    "Simple tools that explain themselves clearly save hours of frustration.",
-    "The old stone bridge survived three centuries of winter floods.",
-    "Where did you put the spare batteries for the wireless microphone?",
-    "Fresh lemon zest brightened the pasta sauce with a clean citrus aroma.",
-    "Patience and steady practice turn tricky techniques into second nature.",
-    "Amber streetlights flickered on one by one along the wet boulevard.",
-    "Would a shorter example make this concept easier for newcomers to grasp?",
-    "Bright emerald moss covered the fallen log beside the rushing waterfall.",
-    "Remember to pause naturally at commas so your cadence stays relaxed.",
-    "Sixteen glossy photographs lay arranged neatly across the studio desk.",
-    "Unexpected detours often lead to the most memorable discoveries of a trip.",
-    "A gentle breeze rattled the wooden shutters on the second floor.",
-    "Can we export the finished weights and test them right away?",
-    "Dark roast espresso paired wonderfully with a crisp almond biscotti.",
-    "Clean acoustic spaces keep echoes from coloring your natural voice.",
-    "The silver wristwatch kept accurate time for more than forty years.",
-    "What surprised you most when you tried training your very first model?",
-    "Soft snowflakes settled quietly on the cedar fence posts at dusk.",
-    "Honest feedback early in a project prevents expensive mistakes later on.",
-    "Five red kayaks rested upside down along the sunny wooden dock.",
-    "Keep your shoulders relaxed and breathe comfortably between sentences.",
-    "A distant freight train echoed softly across the wide prairie midnight.",
-    "Which color palette feels more inviting for the main dashboard view?",
-    "Ripe peaches and sweet cherries filled the woven wicker basket.",
-    "Thoughtful design removes guesswork so creators can focus on their craft.",
-    "Press record whenever you feel ready, and enjoy hearing your custom model come to life.",
-)
 
 
 def get_blueprints_for_modality(modality: Modality) -> List[GoalBlueprint]:
@@ -1091,13 +1281,20 @@ def build_text_scaffold(
     return examples
 
 
-def generate_voice_recording_script(
+def _slugify_voice_prefix(speaker_name: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9]+", "_", speaker_name.strip().lower()).strip("_") or "clip"
+
+
+def generate_categorized_voice_script(
     num_lines: int = 30,
     custom_terms: List[str] | None = None,
-) -> List[str]:
-    """Generate up to 80 phonetically diverse recording lines incorporating optional custom vocabulary."""
+    filename_prefix: str = "clip",
+) -> List[VoiceScriptLine]:
+    """Generate up to 80 balanced recording lines across all 5 phonetic/prosody categories (+ optional jargon)."""
     count = max(5, min(len(VOICE_SCRIPT_BANK), num_lines))
-    lines: List[str] = []
+    slug = _slugify_voice_prefix(filename_prefix)
+
+    selected: List[Tuple[str, str, str]] = []  # (cat_key, cat_label, text)
 
     cleaned_terms = [t.strip() for t in (custom_terms or []) if t.strip()]
     if cleaned_terms:
@@ -1107,49 +1304,550 @@ def generate_voice_recording_script(
             "In our latest project, {term} played a central role from start to finish.",
             "Could you double-check the settings for {term} before continuing?",
         )
-        for idx, term in enumerate(cleaned_terms):
-            lines.append(templates[idx % len(templates)].format(term=term))
+        for idx, term in enumerate(cleaned_terms[:count]):
+            selected.append(
+                (
+                    "custom_terms",
+                    "Custom Vocabulary",
+                    templates[idx % len(templates)].format(term=term),
+                )
+            )
 
-    for sentence in VOICE_SCRIPT_BANK:
-        if len(lines) >= count:
-            break
-        lines.append(sentence)
+    remaining = count - len(selected)
+    if remaining > 0:
+        # Allocate proportionally: 2 parts phonetic_core, 1 part each for the 4 prosody/domain categories
+        weights = (2, 1, 1, 1, 1)
+        weight_sum = sum(weights)
+        alloc = [0] * len(VOICE_SCRIPT_CATEGORIES)
 
-    return lines[:count]
+        # Guarantee at least 1 line per category when remaining >= 5
+        if remaining >= len(VOICE_SCRIPT_CATEGORIES):
+            for i in range(len(VOICE_SCRIPT_CATEGORIES)):
+                alloc[i] = min(len(VOICE_SCRIPT_CATEGORIES[i].sentences), max(1, (remaining * weights[i]) // weight_sum))
+        else:
+            for i in range(remaining):
+                alloc[i] = 1
+
+        # Trim or top-up to hit exact `remaining`
+        while sum(alloc) > remaining:
+            # Reduce from the largest allocation first
+            idx_max = max(range(len(alloc)), key=lambda i: alloc[i])
+            if alloc[idx_max] > 0:
+                alloc[idx_max] -= 1
+            else:
+                break
+
+        rr = 0
+        while sum(alloc) < remaining:
+            cat_idx = rr % len(VOICE_SCRIPT_CATEGORIES)
+            if alloc[cat_idx] < len(VOICE_SCRIPT_CATEGORIES[cat_idx].sentences):
+                alloc[cat_idx] += 1
+            rr += 1
+            if rr > len(VOICE_SCRIPT_BANK) * 2:
+                break
+
+        for cat, take_n in zip(VOICE_SCRIPT_CATEGORIES, alloc):
+            for sentence in cat.sentences[:take_n]:
+                selected.append((cat.key, cat.label, sentence))
+
+    result: List[VoiceScriptLine] = []
+    for idx, (cat_key, cat_label, text) in enumerate(selected[:count], start=1):
+        result.append(
+            VoiceScriptLine(
+                index=idx,
+                clip_filename=f"{slug}_{idx:03d}.wav",
+                category_key=cat_key,
+                category_label=cat_label,
+                text=text,
+            )
+        )
+    return result
+
+
+def generate_voice_recording_script(
+    num_lines: int = 30,
+    custom_terms: List[str] | None = None,
+) -> List[str]:
+    """Generate up to 80 phonetically diverse recording lines incorporating optional custom vocabulary."""
+    return [
+        line.text
+        for line in generate_categorized_voice_script(num_lines=num_lines, custom_terms=custom_terms)
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python WAV Recording DSP, Metering, Silence Trim & Normalization
+# ---------------------------------------------------------------------------
+
+METER_IDEAL_MIN_DBFS = -18.0
+METER_IDEAL_MAX_DBFS = -6.0
+METER_CLIP_DBFS = -1.0
+METER_ROOM_NOISE_WARN_DBFS = -40.0
+
+
+def pcm_bytes_to_mono_floats(
+    raw_bytes: bytes,
+    sample_format: str = "int16",
+    channels: int = 1,
+) -> List[float]:
+    """Decode little-endian raw PCM bytes (int16/int32/float32/uint8) into mono floats in [-1.0, 1.0]."""
+    if not raw_bytes or channels <= 0:
+        return []
+
+    fmt = sample_format.lower().strip()
+    if fmt in ("int16", "s16", "pcm16"):
+        width = 2
+        usable = (len(raw_bytes) // (width * channels)) * (width * channels)
+        if usable == 0:
+            return []
+        arr = array.array("h")
+        arr.frombytes(raw_bytes[:usable])
+        if sys.byteorder != "little":
+            arr.byteswap()
+        scale = 1.0 / 32768.0
+        if channels == 1:
+            return [v * scale for v in arr]
+        inv = scale / float(channels)
+        return [sum(arr[i : i + channels]) * inv for i in range(0, len(arr), channels)]
+
+    if fmt in ("float", "float32", "f32"):
+        width = 4
+        usable = (len(raw_bytes) // (width * channels)) * (width * channels)
+        if usable == 0:
+            return []
+        arr_f = array.array("f")
+        arr_f.frombytes(raw_bytes[:usable])
+        if sys.byteorder != "little":
+            arr_f.byteswap()
+        if channels == 1:
+            return [max(-1.0, min(1.0, float(v))) for v in arr_f]
+        inv = 1.0 / float(channels)
+        return [max(-1.0, min(1.0, sum(arr_f[i : i + channels]) * inv)) for i in range(0, len(arr_f), channels)]
+
+    if fmt in ("int32", "s32"):
+        width = 4
+        usable = (len(raw_bytes) // (width * channels)) * (width * channels)
+        if usable == 0:
+            return []
+        arr_i = array.array("i")
+        arr_i.frombytes(raw_bytes[:usable])
+        if sys.byteorder != "little":
+            arr_i.byteswap()
+        scale = 1.0 / 2147483648.0
+        if channels == 1:
+            return [v * scale for v in arr_i]
+        inv = scale / float(channels)
+        return [sum(arr_i[i : i + channels]) * inv for i in range(0, len(arr_i), channels)]
+
+    if fmt in ("uint8", "u8"):
+        usable = (len(raw_bytes) // channels) * channels
+        if usable == 0:
+            return []
+        data = raw_bytes[:usable]
+        if channels == 1:
+            return [(b - 128) / 128.0 for b in data]
+        inv = 1.0 / (128.0 * channels)
+        return [(sum(data[i : i + channels]) - 128 * channels) * inv for i in range(0, len(data), channels)]
+
+    raise ValueError(f"Unsupported PCM sample format: {sample_format}")
+
+
+def mono_floats_to_pcm16_bytes(samples: Sequence[float]) -> bytes:
+    """Quantize mono float samples in [-1.0, 1.0] into little-endian signed 16-bit PCM bytes."""
+    arr = array.array(
+        "h",
+        (max(-32768, min(32767, int(round(s * 32767.0)))) for s in samples),
+    )
+    if sys.byteorder != "little":
+        arr.byteswap()
+    return arr.tobytes()
+
+
+def resample_mono_floats(samples: Sequence[float], src_rate: int, dst_rate: int = 16000) -> List[float]:
+    """Anti-aliased pure-Python mono resampling (fast integer decimation or windowed-sinc interpolation)."""
+    n = len(samples)
+    if n == 0 or src_rate <= 0 or dst_rate <= 0 or src_rate == dst_rate:
+        return list(samples)
+
+    # Fast anti-aliased path for exact integer downsampling (e.g. 48000 -> 16000, 32000 -> 16000)
+    if src_rate > dst_rate and src_rate % dst_rate == 0:
+        ratio = src_rate // dst_rate
+        half = ratio
+        # Symmetric Hann-like low-pass kernel of length (2*ratio + 1)
+        weights = [0.5 * (1.0 - math.cos(2.0 * math.pi * (k + 1) / (2 * half + 2))) for k in range(2 * half + 1)]
+        w_sum = sum(weights) or 1.0
+        weights = [w / w_sum for w in weights]
+        out: List[float] = []
+        for center in range(0, n, ratio):
+            acc = 0.0
+            for k, w in enumerate(weights):
+                idx = center + k - half
+                if idx < 0:
+                    idx = 0
+                elif idx >= n:
+                    idx = n - 1
+                acc += samples[idx] * w
+            out.append(acc)
+        return out
+
+    # General windowed-sinc resampling (cutoff at min(1, dst_rate/src_rate))
+    out_len = max(1, int(round(n * (dst_rate / float(src_rate)))))
+    ratio = src_rate / float(dst_rate)
+    cutoff = min(1.0, dst_rate / float(src_rate))
+    taps = 4 if cutoff < 1.0 else 2
+    out = []
+    for i in range(out_len):
+        src_pos = i * ratio
+        center = int(math.floor(src_pos))
+        acc = 0.0
+        w_total = 0.0
+        for k in range(center - taps + 1, center + taps + 1):
+            if 0 <= k < n:
+                dx = src_pos - k
+                if abs(dx) < 1e-9:
+                    sinc = 1.0
+                else:
+                    x = math.pi * dx * cutoff
+                    sinc = math.sin(x) / x
+                # Hann window over [-taps, taps]
+                win = 0.5 * (1.0 + math.cos(math.pi * dx / float(taps)))
+                w = sinc * win
+                acc += samples[k] * w
+                w_total += w
+        out.append(acc / w_total if abs(w_total) > 1e-9 else 0.0)
+    return out
+
+
+def compute_audio_levels_dbfs(samples: Sequence[float]) -> Tuple[float, float]:
+    """Return (rms_dbfs, peak_dbfs) clamped to [-96.0, 0.0]."""
+    if not samples:
+        return (-96.0, -96.0)
+    sum_sq = 0.0
+    peak = 0.0
+    for s in samples:
+        a = abs(s)
+        if a > peak:
+            peak = a
+        sum_sq += s * s
+    rms = math.sqrt(sum_sq / float(len(samples)))
+    rms_db = max(-96.0, min(0.0, 20.0 * math.log10(max(rms, 1e-5))))
+    peak_db = max(-96.0, min(0.0, 20.0 * math.log10(max(peak, 1e-5))))
+    return (round(rms_db, 1), round(peak_db, 1))
+
+
+def classify_mic_meter_zone(
+    rms_dbfs: float,
+    peak_dbfs: float,
+    is_recording: bool = False,
+) -> Tuple[str, str]:
+    """Classify live mic level into (zone_key, human_hint): clip / hot / ideal / noisy / quiet."""
+    if peak_dbfs >= METER_CLIP_DBFS:
+        return ("clip", "CLIPPING! Move back slightly or lower mic gain")
+    if METER_IDEAL_MIN_DBFS <= peak_dbfs <= METER_IDEAL_MAX_DBFS:
+        return ("ideal", "Ideal recording level (-18 to -6 dBFS)")
+    if METER_IDEAL_MAX_DBFS < peak_dbfs < METER_CLIP_DBFS:
+        return ("hot", "Slightly hot (-6 to -1 dBFS) — tiny step back avoids clipping")
+    if not is_recording and rms_dbfs > METER_ROOM_NOISE_WARN_DBFS:
+        return ("noisy", "Background room noise too loud — quiet fans, AC, or mic boost")
+    if is_recording:
+        return ("quiet", "Low level — speak clearly 6–8 inches from your mic")
+    return ("quiet", "Quiet room — ready to record")
+
+
+def trim_silence_mono(
+    samples: Sequence[float],
+    sample_rate: int = 16000,
+    threshold_dbfs: float = -40.0,
+    max_edge_silence_sec: float = 0.25,
+    keep_pad_sec: float = 0.12,
+) -> List[float]:
+    """Trim leading/trailing silence exceeding max_edge_silence_sec (>0.25s), keeping natural speech padding."""
+    n = len(samples)
+    if n == 0 or sample_rate <= 0:
+        return list(samples)
+
+    frame_len = max(1, int(round(sample_rate * 0.02)))  # 20 ms analysis windows
+    thresh = 10.0 ** (threshold_dbfs / 20.0)
+
+    first_active = -1
+    last_active = -1
+    num_frames = (n + frame_len - 1) // frame_len
+
+    for f_idx in range(num_frames):
+        start = f_idx * frame_len
+        end = min(n, start + frame_len)
+        chunk_len = end - start
+        if chunk_len <= 0:
+            continue
+        sq = 0.0
+        for s in samples[start:end]:
+            sq += s * s
+        rms = math.sqrt(sq / float(chunk_len))
+        if rms >= thresh:
+            if first_active < 0:
+                first_active = f_idx
+            last_active = f_idx
+
+    if first_active < 0:
+        # Pure silence / ultra-quiet clip — never wipe out samples
+        return list(samples)
+
+    active_start_sample = first_active * frame_len
+    active_end_sample = min(n, (last_active + 1) * frame_len)
+
+    leading_sec = active_start_sample / float(sample_rate)
+    trailing_sec = (n - active_end_sample) / float(sample_rate)
+    pad_samples = int(round(keep_pad_sec * sample_rate))
+
+    trim_start = max(0, active_start_sample - pad_samples) if leading_sec > max_edge_silence_sec else 0
+    trim_end = min(n, active_end_sample + pad_samples) if trailing_sec > max_edge_silence_sec else n
+
+    if trim_end <= trim_start:
+        return list(samples)
+    return list(samples[trim_start:trim_end])
+
+
+def normalize_peak_dbfs(
+    samples: Sequence[float],
+    target_dbfs: float = -3.0,
+    min_peak_dbfs: float = -55.0,
+) -> List[float]:
+    """Peak-normalize mono floats to target_dbfs (default -3.0 dBFS), skipping pure silence."""
+    if not samples:
+        return []
+    peak = max(abs(s) for s in samples)
+    if peak <= 0.0:
+        return list(samples)
+    peak_db = 20.0 * math.log10(peak)
+    if peak_db < min_peak_dbfs:
+        return list(samples)
+    target_amp = 10.0 ** (target_dbfs / 20.0)
+    gain = target_amp / peak
+    return [max(-1.0, min(1.0, s * gain)) for s in samples]
+
+
+def save_recorded_wav(
+    samples: Sequence[float],
+    src_sample_rate: int,
+    dest_path: Path,
+    *,
+    target_sample_rate: int = 16000,
+    auto_trim_silence: bool = True,
+    normalize_audio: bool = True,
+    target_peak_dbfs: float = -3.0,
+    max_duration_sec: float = 15.0,
+) -> VoiceRecordingMetrics:
+    """Process captured mono samples (resample -> optional silence trim -> optional -3 dBFS norm) and save 16kHz 16-bit PCM WAV."""
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    raw_rms_db, raw_peak_db = compute_audio_levels_dbfs(samples)
+    clipped = raw_peak_db >= -0.3
+    too_quiet = len(samples) > 0 and raw_peak_db < -24.0
+
+    processed = resample_mono_floats(samples, src_sample_rate, target_sample_rate)
+    if auto_trim_silence:
+        processed = trim_silence_mono(processed, sample_rate=target_sample_rate)
+    if normalize_audio:
+        processed = normalize_peak_dbfs(processed, target_dbfs=target_peak_dbfs)
+
+    final_rms_db, final_peak_db = compute_audio_levels_dbfs(processed)
+    pcm16 = mono_floats_to_pcm16_bytes(processed)
+
+    with wave.open(str(dest_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(target_sample_rate)
+        wf.writeframes(pcm16)
+
+    duration_sec = round(len(processed) / float(target_sample_rate), 2) if target_sample_rate > 0 else 0.0
+    return VoiceRecordingMetrics(
+        wav_path=dest_path,
+        duration_sec=duration_sec,
+        sample_rate=target_sample_rate,
+        channels=1,
+        raw_rms_dbfs=raw_rms_db,
+        raw_peak_dbfs=raw_peak_db,
+        final_rms_dbfs=final_rms_db,
+        final_peak_dbfs=final_peak_db,
+        clipped=clipped,
+        too_quiet=too_quiet,
+        too_long=duration_sec > max_duration_sec,
+        too_short=0.0 < duration_sec < 1.0,
+    )
+
+
+def inspect_voice_clip_wav(wav_path: Path, max_duration_sec: float = 15.0) -> Optional[VoiceRecordingMetrics]:
+    """Read an existing WAV file from disk and compute duration, levels, and recording warnings."""
+    if not wav_path.exists() or not wav_path.is_file():
+        return None
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            channels = wf.getnchannels() or 1
+            sampwidth = wf.getsampwidth()
+            rate = wf.getframerate() or 16000
+            nframes = wf.getnframes()
+            raw = wf.readframes(nframes)
+        fmt_map = {1: "uint8", 2: "int16", 4: "int32"}
+        sample_fmt = fmt_map.get(sampwidth)
+        duration = round(nframes / float(rate), 2) if rate > 0 else 0.0
+        if sample_fmt:
+            floats = pcm_bytes_to_mono_floats(raw, sample_format=sample_fmt, channels=channels)
+            rms_db, peak_db = compute_audio_levels_dbfs(floats)
+        else:
+            rms_db, peak_db = (-96.0, -96.0)
+        return VoiceRecordingMetrics(
+            wav_path=wav_path,
+            duration_sec=duration,
+            sample_rate=rate,
+            channels=channels,
+            raw_rms_dbfs=rms_db,
+            raw_peak_dbfs=peak_db,
+            final_rms_dbfs=rms_db,
+            final_peak_dbfs=peak_db,
+            clipped=peak_db >= -0.3,
+            too_quiet=(nframes > 0 and peak_db < -24.0),
+            too_long=duration > max_duration_sec,
+            too_short=(0.0 < duration < 1.0),
+        )
+    except Exception:
+        return None
+
+
+def build_voice_clip_drafts(
+    output_dir: Path,
+    categorized_lines: Sequence[VoiceScriptLine],
+) -> List[VoiceClipDraft]:
+    """Build per-line VoiceClipDraft objects pointing at their matching WAV paths inside output_dir."""
+    return [
+        VoiceClipDraft(line=line, wav_path=output_dir / line.clip_filename)
+        for line in categorized_lines
+    ]
+
+
+def apply_metrics_to_voice_draft(draft: VoiceClipDraft, metrics: VoiceRecordingMetrics) -> None:
+    """Update a VoiceClipDraft in-place from recorded or disk-inspected WAV metrics."""
+    draft.recorded = True
+    draft.duration_sec = metrics.duration_sec
+    draft.raw_rms_dbfs = metrics.raw_rms_dbfs
+    draft.raw_peak_dbfs = metrics.raw_peak_dbfs
+    draft.rms_dbfs = metrics.final_rms_dbfs
+    draft.peak_dbfs = metrics.final_peak_dbfs
+    draft.clipped = metrics.clipped
+    draft.too_quiet = metrics.too_quiet
+    draft.too_long = metrics.too_long
+    draft.too_short = metrics.too_short
+
+
+def scan_voice_drafts_from_disk(
+    drafts: Sequence[VoiceClipDraft],
+    max_duration_sec: float = 15.0,
+) -> int:
+    """Scan output folder for existing WAV files matching each draft line. Returns recorded clip count."""
+    recorded_count = 0
+    for draft in drafts:
+        metrics = inspect_voice_clip_wav(draft.wav_path, max_duration_sec=max_duration_sec)
+        if metrics is not None and metrics.duration_sec > 0:
+            apply_metrics_to_voice_draft(draft, metrics)
+            recorded_count += 1
+        else:
+            draft.recorded = False
+            draft.duration_sec = 0.0
+            draft.clipped = False
+            draft.too_quiet = False
+            draft.too_long = False
+            draft.too_short = False
+    return recorded_count
+
+
+def compute_voice_progress(drafts: Sequence[VoiceClipDraft]) -> VoiceProgressSummary:
+    """Compute per-category recorded progress (e.g. 'Phonetically Balanced Core: 12/20') and total duration."""
+    cat_order: List[str] = []
+    cat_labels: Dict[str, str] = {}
+    cat_targets: Dict[str, int] = {}
+    cat_done: Dict[str, int] = {}
+    recorded_total = 0
+    total_sec = 0.0
+
+    for draft in drafts:
+        key = draft.line.category_key
+        if key not in cat_targets:
+            cat_order.append(key)
+            cat_labels[key] = draft.line.category_label
+            cat_targets[key] = 0
+            cat_done[key] = 0
+        cat_targets[key] += 1
+        if draft.recorded:
+            cat_done[key] += 1
+            recorded_total += 1
+            total_sec += draft.duration_sec
+
+    cats = [
+        CoverageCategoryProgress(
+            key=k,
+            label=cat_labels[k],
+            current=cat_done[k],
+            target=cat_targets[k],
+        )
+        for k in cat_order
+    ]
+    return VoiceProgressSummary(
+        categories=cats,
+        recorded_count=recorded_total,
+        total_count=len(drafts),
+        total_duration_sec=round(total_sec, 2),
+    )
 
 
 def create_voice_workspace(
     output_dir: Path,
     script_lines: List[str],
     speaker_name: str = "custom_voice",
+    categorized_lines: Sequence[VoiceScriptLine] | None = None,
 ) -> Tuple[Path, int]:
-    """Create a ready-to-record voice dataset folder with RECORDING_SCRIPT.txt and matching clip_XX.txt files."""
+    """Create a ready-to-record voice dataset folder with RECORDING_SCRIPT.txt, metadata.csv, and clip .txt files."""
     output_dir.mkdir(parents=True, exist_ok=True)
-    slug = re.sub(r"[^a-zA-Z0-9]+", "_", speaker_name.strip().lower()).strip("_") or "clip"
+    slug = _slugify_voice_prefix(speaker_name)
 
+    lines_to_write: List[VoiceScriptLine]
+    if categorized_lines is not None:
+        lines_to_write = list(categorized_lines)
+    else:
+        lines_to_write = [
+            VoiceScriptLine(
+                index=idx,
+                clip_filename=f"{slug}_{idx:03d}.wav",
+                category_key="script",
+                category_label="Recording Script",
+                text=line,
+            )
+            for idx, line in enumerate(script_lines, start=1)
+        ]
+
+    sample_fname = lines_to_write[0].clip_filename if lines_to_write else f"{slug}_001.wav"
     script_doc = [
         f"LoRA Studio Guided Recording Script — Speaker: {speaker_name}",
         "=" * 64,
         "Instructions:",
-        "1. Record in a quiet room with consistent microphone distance (6-8 inches).",
-        "2. Save each line as its matching .wav filename (e.g. " + f"{slug}_001.wav" + ") in this folder.",
-        "3. Matching .txt transcripts are already created for you — no manual typing required!",
+        "1. Record directly inside LoRA Studio Stage 3, OR record in external software and save WAVs here.",
+        f"2. Format: 16 kHz mono 16-bit PCM WAV saved as each matching filename (e.g. {sample_fname}).",
+        "3. Matching .txt transcripts and metadata.csv are already created for you — no manual typing required!",
         "",
     ]
 
-    for idx, line in enumerate(script_lines, start=1):
-        clip_name = f"{slug}_{idx:03d}"
-        write_transcript(output_dir / f"{clip_name}.wav", line)
-        script_doc.append(f"[{idx:02d}] {clip_name}.wav")
-        script_doc.append(f"     {line}")
+    last_cat = ""
+    rows = ["file_name,transcription"]
+    for item in lines_to_write:
+        if item.category_label != last_cat:
+            script_doc.append(f"--- {item.category_label} ---")
+            last_cat = item.category_label
+        write_transcript(output_dir / item.clip_filename, item.text)
+        script_doc.append(f"[{item.index:02d}] {item.clip_filename}")
+        script_doc.append(f"     {item.text}")
         script_doc.append("")
+        safe = item.text.replace('"', '""')
+        rows.append(f'{item.clip_filename},"{safe}"')
 
     script_file = output_dir / "RECORDING_SCRIPT.txt"
     script_file.write_text("\n".join(script_doc), encoding="utf-8")
     meta_csv = output_dir / "metadata.csv"
-    rows = ["file_name,transcription"]
-    for idx, line in enumerate(script_lines, start=1):
-        safe = line.replace('"', '""')
-        rows.append(f'{slug}_{idx:03d}.wav,"{safe}"')
     meta_csv.write_text("\n".join(rows) + "\n", encoding="utf-8")
-    return script_file, len(script_lines)
+    return script_file, len(lines_to_write)

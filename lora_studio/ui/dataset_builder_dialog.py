@@ -1,16 +1,21 @@
-"""Interactive Guided Dataset Builder wizard add-on with Shot-by-Shot Coach, Per-Photo Studio & Crop Preview."""
+"""Interactive Guided Dataset Builder wizard with Shot-by-Shot Coach, Per-Photo Studio & Built-In Voice Recorder."""
 
 from __future__ import annotations
 
+import array
+import sys
+import wave
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from PySide6.QtCore import QRectF, QSize, Qt, QUrl
+from PySide6.QtCore import QBuffer, QByteArray, QEvent, QIODevice, QObject, QRectF, QSize, Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QImageReader, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QCheckBox,
+    QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
@@ -31,21 +36,41 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+try:
+    from PySide6.QtMultimedia import QAudio, QAudioFormat, QAudioSink, QAudioSource, QMediaDevices
+
+    HAS_QT_MULTIMEDIA = True
+except Exception:  # pragma: no cover - defensive fallback if QtMultimedia plugin absent
+    HAS_QT_MULTIMEDIA = False
+
 from lora_studio.core.dataset_builder import (
+    VOICE_SCRIPT_CATEGORY_MAP,
     GoalBlueprint,
     PhotoDraft,
+    VoiceClipDraft,
+    VoiceScriptLine,
     analyze_photo_drafts,
     apply_base_caption_to_unedited,
+    apply_metrics_to_voice_draft,
     build_text_scaffold,
+    build_voice_clip_drafts,
+    classify_mic_meter_zone,
     compose_guided_caption,
+    compute_audio_levels_dbfs,
     compute_coverage_progress,
     compute_square_crop_box,
+    compute_voice_progress,
     create_voice_workspace,
     default_datasets_dir,
-    generate_voice_recording_script,
+    generate_categorized_voice_script,
     get_blueprint,
     get_blueprints_for_modality,
+    mono_floats_to_pcm16_bytes,
+    pcm_bytes_to_mono_floats,
     prepare_image_dataset_from_drafts,
+    resample_mono_floats,
+    save_recorded_wav,
+    scan_voice_drafts_from_disk,
     suggest_trigger_word,
 )
 from lora_studio.core.presets import (
@@ -159,6 +184,390 @@ class CropPreviewWidget(QFrame):
         painter.drawLine(crop_rect.left(), crop_rect.top() + 2 * third_h, crop_rect.right(), crop_rect.top() + 2 * third_h)
 
 
+class AudioLevelMeterWidget(QFrame):
+    """Live horizontal dBFS volume & clipping meter (-60 to 0 dBFS) with ideal target band."""
+
+    MIN_DB = -60.0
+    MAX_DB = 0.0
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedHeight(34)
+        self.setMinimumWidth(220)
+        self.setStyleSheet("background-color: #0B1120; border: 1px solid #26344C; border-radius: 6px;")
+        self._rms_db: float = -60.0
+        self._peak_db: float = -60.0
+        self._hold_db: float = -60.0
+        self._zone: str = "quiet"
+        self._is_recording: bool = False
+
+    def set_level(self, rms_dbfs: float, peak_dbfs: float, zone: str, is_recording: bool = False) -> None:
+        self._rms_db = max(self.MIN_DB, min(self.MAX_DB, rms_dbfs))
+        self._peak_db = max(self.MIN_DB, min(self.MAX_DB, peak_dbfs))
+        if self._peak_db >= self._hold_db:
+            self._hold_db = self._peak_db
+        else:
+            self._hold_db = max(self._peak_db, self._hold_db - 1.4)
+        self._zone = zone
+        self._is_recording = is_recording
+        self.update()
+
+    def reset(self) -> None:
+        self._rms_db = self.MIN_DB
+        self._peak_db = self.MIN_DB
+        self._hold_db = self.MIN_DB
+        self._zone = "quiet"
+        self._is_recording = False
+        self.update()
+
+    def _db_to_x(self, db: float, pad: float, usable_w: float) -> float:
+        clamped = max(self.MIN_DB, min(self.MAX_DB, db))
+        frac = (clamped - self.MIN_DB) / (self.MAX_DB - self.MIN_DB)
+        return pad + frac * usable_w
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        pad_x = 6.0
+        pad_y = 4.0
+        w = max(10.0, self.width() - 2 * pad_x)
+        bar_h = 14.0
+
+        # Subtle dark trough for meter bar
+        painter.fillRect(QRectF(pad_x, pad_y, w, bar_h), QColor(15, 23, 42, 220))
+
+        # Ideal recording zone (-18 to -6 dBFS) highlighted softly in emerald
+        ideal_x1 = self._db_to_x(-18.0, pad_x, w)
+        ideal_x2 = self._db_to_x(-6.0, pad_x, w)
+        painter.fillRect(QRectF(ideal_x1, pad_y, ideal_x2 - ideal_x1, bar_h), QColor(16, 185, 129, 46))
+
+        # Red clipping zone (-1 to 0 dBFS)
+        clip_x1 = self._db_to_x(-1.0, pad_x, w)
+        painter.fillRect(QRectF(clip_x1, pad_y, (pad_x + w) - clip_x1, bar_h), QColor(239, 68, 68, 65))
+
+        # Active level bar
+        zone_colors = {
+            "clip": QColor("#EF4444"),
+            "hot": QColor("#F59E0B"),
+            "ideal": QColor("#10B981"),
+            "noisy": QColor("#F59E0B"),
+            "quiet": QColor("#38BDF8"),
+        }
+        bar_color = zone_colors.get(self._zone, QColor("#38BDF8"))
+        level_x = self._db_to_x(self._peak_db, pad_x, w)
+        if level_x > pad_x + 1.0:
+            painter.fillRect(QRectF(pad_x, pad_y + 2.0, level_x - pad_x, max(4.0, bar_h - 4.0)), bar_color)
+
+        # Peak-hold marker tick
+        if self._hold_db > self.MIN_DB + 1.0:
+            hold_x = self._db_to_x(self._hold_db, pad_x, w)
+            painter.setPen(QPen(QColor("#F8FAFC"), 2.0))
+            painter.drawLine(hold_x, pad_y + 1.0, hold_x, pad_y + bar_h - 1.0)
+
+        # Scale ticks + clean ruler labels below bar (never overlapping the meter!)
+        painter.setPen(QPen(QColor(148, 163, 184, 110), 1.0))
+        for tick_db in (-40.0, -18.0, -6.0, -1.0):
+            tx = self._db_to_x(tick_db, pad_x, w)
+            painter.drawLine(tx, pad_y, tx, pad_y + bar_h + 2.0)
+
+        font = painter.font()
+        font.setPointSize(7)
+        painter.setFont(font)
+        ruler_y = pad_y + bar_h + 1.0
+        ruler_h = max(10.0, self.height() - ruler_y - 2.0)
+        painter.setPen(QColor("#94A3B8"))
+        painter.drawText(QRectF(pad_x, ruler_y, 32, ruler_h), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "-60")
+        t40 = self._db_to_x(-40.0, pad_x, w)
+        painter.drawText(QRectF(t40 - 16, ruler_y, 32, ruler_h), Qt.AlignmentFlag.AlignCenter, "-40")
+        painter.setPen(QColor("#6EE7B7"))
+        painter.drawText(QRectF(ideal_x1, ruler_y, ideal_x2 - ideal_x1, ruler_h), Qt.AlignmentFlag.AlignCenter, "-18..-6 ideal")
+        painter.setPen(QColor("#FCA5A5"))
+        painter.drawText(QRectF(pad_x + w - 26, ruler_y, 26, ruler_h), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, "0 dB")
+
+
+class VoiceAudioController(QObject):
+    """Manages QtMultimedia microphone capture, live level monitoring, and non-locking WAV playback."""
+
+    level_updated = Signal(float, float, str, str)  # rms_dbfs, peak_dbfs, zone, hint
+    recording_elapsed = Signal(float)
+    playback_finished = Signal()
+    audio_error = Signal(str)
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._source: Any = None
+        self._io_dev: Any = None
+        self._sink: Any = None
+        self._play_buffer: Optional[QBuffer] = None
+        self._play_bytes: Optional[QByteArray] = None
+
+        self._active_sample_rate: int = 16000
+        self._active_channels: int = 1
+        self._active_sample_fmt: str = "int16"
+        self._monitoring: bool = False
+        self._recording: bool = False
+        self._playing: bool = False
+        self._recorded_samples: List[float] = []
+
+    @property
+    def is_recording(self) -> bool:
+        return self._recording
+
+    @property
+    def is_playing(self) -> bool:
+        return self._playing
+
+    @property
+    def is_monitoring(self) -> bool:
+        return self._monitoring
+
+    @staticmethod
+    def list_input_devices() -> List[Tuple[str, Any]]:
+        if not HAS_QT_MULTIMEDIA:
+            return []
+        try:
+            devices = list(QMediaDevices.audioInputs())
+            return [(d.description() or f"Microphone {i + 1}", d) for i, d in enumerate(devices)]
+        except Exception:
+            return []
+
+    @staticmethod
+    def _sample_format_to_str(sf: Any) -> str:
+        if not HAS_QT_MULTIMEDIA:
+            return "int16"
+        if sf == QAudioFormat.SampleFormat.Float:
+            return "float32"
+        if sf == QAudioFormat.SampleFormat.Int32:
+            return "int32"
+        if sf == QAudioFormat.SampleFormat.UInt8:
+            return "uint8"
+        return "int16"
+
+    def _choose_input_format(self, device: Any) -> Any:
+        fmt = QAudioFormat()
+        fmt.setSampleRate(16000)
+        fmt.setChannelCount(1)
+        fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+        try:
+            if device is not None and device.isFormatSupported(fmt):
+                return fmt
+            if device is not None:
+                return device.preferredFormat()
+        except Exception:
+            pass
+        return fmt
+
+    def start_monitoring(self, device: Any) -> bool:
+        if not HAS_QT_MULTIMEDIA or device is None:
+            return False
+        self.stop_monitoring()
+        try:
+            fmt = self._choose_input_format(device)
+            self._active_sample_rate = max(8000, int(fmt.sampleRate() or 16000))
+            self._active_channels = max(1, int(fmt.channelCount() or 1))
+            self._active_sample_fmt = self._sample_format_to_str(fmt.sampleFormat())
+
+            self._source = QAudioSource(device, fmt, self)
+            self._io_dev = self._source.start()
+            if self._io_dev is None:
+                self._source = None
+                return False
+            self._io_dev.readyRead.connect(self._on_audio_ready_read)
+            self._monitoring = True
+            return True
+        except Exception as exc:
+            self.stop_monitoring()
+            self.audio_error.emit(f"Could not open microphone: {exc}")
+            return False
+
+    def stop_monitoring(self) -> None:
+        self._monitoring = False
+        if self._io_dev is not None:
+            try:
+                self._io_dev.readyRead.disconnect(self._on_audio_ready_read)
+            except Exception:
+                pass
+            self._io_dev = None
+        if self._source is not None:
+            try:
+                self._source.stop()
+            except Exception:
+                pass
+            self._source.deleteLater()
+            self._source = None
+
+    def start_recording(self, device: Any) -> bool:
+        self.stop_playback()
+        self._recorded_samples = []
+        if not self._monitoring:
+            if device is not None and HAS_QT_MULTIMEDIA:
+                if not self.start_monitoring(device):
+                    return False
+            else:
+                self.audio_error.emit("No microphone selected or audio input unavailable.")
+                return False
+        self._recording = True
+        self.recording_elapsed.emit(0.0)
+        return True
+
+    def stop_recording(self, keep_monitoring: bool = True) -> Tuple[List[float], int]:
+        self._recording = False
+        captured = list(self._recorded_samples)
+        rate = self._active_sample_rate
+        self._recorded_samples = []
+        if not keep_monitoring:
+            self.stop_monitoring()
+        return captured, rate
+
+    def inject_test_audio_chunk(self, samples: Sequence[float], sample_rate: int = 16000) -> None:
+        """Feed synthetic mono float samples through metering & capture buffer (used in automated tests)."""
+        self._active_sample_rate = sample_rate
+        floats = list(samples)
+        if not floats:
+            return
+        rms_db, peak_db = compute_audio_levels_dbfs(floats)
+        zone, hint = classify_mic_meter_zone(rms_db, peak_db, is_recording=self._recording)
+        self.level_updated.emit(rms_db, peak_db, zone, hint)
+        if self._recording:
+            self._recorded_samples.extend(floats)
+            elapsed = len(self._recorded_samples) / float(max(1, self._active_sample_rate))
+            self.recording_elapsed.emit(elapsed)
+
+    def start_simulated_recording(self, sample_rate: int = 16000) -> None:
+        """Enter recording state without physical audio hardware (for headless/CI testing)."""
+        self.stop_playback()
+        self._active_sample_rate = sample_rate
+        self._recorded_samples = []
+        self._recording = True
+        self.recording_elapsed.emit(0.0)
+
+    def _on_audio_ready_read(self) -> None:
+        if self._io_dev is None:
+            return
+        try:
+            raw = bytes(self._io_dev.readAll())
+        except Exception:
+            return
+        if not raw:
+            return
+        floats = pcm_bytes_to_mono_floats(
+            raw,
+            sample_format=self._active_sample_fmt,
+            channels=self._active_channels,
+        )
+        if not floats:
+            return
+        rms_db, peak_db = compute_audio_levels_dbfs(floats)
+        zone, hint = classify_mic_meter_zone(rms_db, peak_db, is_recording=self._recording)
+        self.level_updated.emit(rms_db, peak_db, zone, hint)
+        if self._recording:
+            self._recorded_samples.extend(floats)
+            elapsed = len(self._recorded_samples) / float(max(1, self._active_sample_rate))
+            self.recording_elapsed.emit(elapsed)
+
+    def play_wav(self, wav_path: Path) -> bool:
+        """Read WAV into RAM and play through QAudioSink (never locks the file on Windows)."""
+        self.stop_playback()
+        if not HAS_QT_MULTIMEDIA or not wav_path.exists():
+            return False
+        try:
+            with wave.open(str(wav_path), "rb") as wf:
+                channels = wf.getnchannels() or 1
+                sampwidth = wf.getsampwidth()
+                rate = wf.getframerate() or 16000
+                raw = wf.readframes(wf.getnframes())
+
+            fmt_map = {1: "uint8", 2: "int16", 4: "int32"}
+            floats = pcm_bytes_to_mono_floats(raw, sample_format=fmt_map.get(sampwidth, "int16"), channels=channels)
+            if not floats:
+                return False
+
+            out_dev = QMediaDevices.defaultAudioOutput()
+            play_fmt = QAudioFormat()
+            play_fmt.setSampleRate(rate)
+            play_fmt.setChannelCount(1)
+            play_fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+
+            if not out_dev.isNull() and not out_dev.isFormatSupported(play_fmt):
+                pref = out_dev.preferredFormat()
+                target_rate = max(8000, int(pref.sampleRate() or 48000))
+                floats = resample_mono_floats(floats, rate, target_rate)
+                play_fmt = QAudioFormat()
+                play_fmt.setSampleRate(target_rate)
+                play_fmt.setChannelCount(1)
+                play_fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+                if not out_dev.isFormatSupported(play_fmt):
+                    play_fmt = pref
+
+            ch_out = max(1, int(play_fmt.channelCount() or 1))
+            if play_fmt.sampleFormat() == QAudioFormat.SampleFormat.Float:
+                if ch_out == 1:
+                    f_arr = array.array("f", floats)
+                else:
+                    f_arr = array.array("f", (s for s in floats for _ in range(ch_out)))
+                if sys.byteorder != "little":
+                    f_arr.byteswap()
+                pcm_out = f_arr.tobytes()
+            else:
+                pcm_out = mono_floats_to_pcm16_bytes(floats)
+                if ch_out > 1:
+                    pcm_out = b"".join(pcm_out[i : i + 2] * ch_out for i in range(0, len(pcm_out), 2))
+
+            self._play_bytes = QByteArray(pcm_out)
+            self._play_buffer = QBuffer(self)
+            self._play_buffer.setData(self._play_bytes)
+            self._play_buffer.open(QIODevice.OpenModeFlag.ReadOnly)
+
+            self._sink = QAudioSink(out_dev, play_fmt, self)
+            self._sink.stateChanged.connect(self._on_sink_state_changed)
+            self._playing = True
+            self._sink.start(self._play_buffer)
+            return True
+        except Exception as exc:
+            self.stop_playback()
+            self.audio_error.emit(f"Playback failed: {exc}")
+            return False
+
+    def _on_sink_state_changed(self, state: Any) -> None:
+        if not HAS_QT_MULTIMEDIA:
+            return
+        if state == QAudio.State.IdleState and self._playing:
+            self.stop_playback()
+
+    def stop_playback(self) -> None:
+        was_playing = self._playing
+        self._playing = False
+        if self._sink is not None:
+            try:
+                self._sink.stateChanged.disconnect(self._on_sink_state_changed)
+            except Exception:
+                pass
+            try:
+                self._sink.stop()
+            except Exception:
+                pass
+            self._sink.deleteLater()
+            self._sink = None
+        if self._play_buffer is not None:
+            try:
+                self._play_buffer.close()
+            except Exception:
+                pass
+            self._play_buffer.deleteLater()
+            self._play_buffer = None
+        self._play_bytes = None
+        if was_playing:
+            self.playback_finished.emit()
+
+    def stop_all(self) -> None:
+        self._recording = False
+        self._recorded_samples = []
+        self.stop_playback()
+        self.stop_monitoring()
+
+
 class DatasetBuilderDialog(QDialog):
     """3-stage Guided Dataset Builder helping novices go from an idea to a training-ready dataset."""
 
@@ -193,10 +602,19 @@ class DatasetBuilderDialog(QDialog):
         self._text_card_idx: int = 0
         self._built_text_file: Optional[Path] = None
 
-        # Voice teleprompter state
+        # Voice teleprompter & built-in recording studio state
         self._voice_script_lines: List[str] = []
+        self._voice_categorized_lines: List[VoiceScriptLine] = []
+        self._voice_drafts: List[VoiceClipDraft] = []
         self._voice_line_idx: int = 0
         self._built_voice_dir: Optional[Path] = None
+        self._voice_devices: List[Tuple[str, Any]] = []
+        self._syncing_voice_ui: bool = False
+        self._audio_ctrl = VoiceAudioController(self)
+        self._audio_ctrl.level_updated.connect(self._on_voice_level_updated)
+        self._audio_ctrl.recording_elapsed.connect(self._on_voice_recording_elapsed)
+        self._audio_ctrl.playback_finished.connect(self._on_voice_playback_finished)
+        self._audio_ctrl.audio_error.connect(self._on_voice_audio_error)
 
         mod_spec = get_modality_spec(modality)
         self.setWindowTitle(f"Guided Dataset Builder — {mod_spec.name}")
@@ -213,9 +631,12 @@ class DatasetBuilderDialog(QDialog):
         title.setObjectName("PageTitle")
         hdr_col.addWidget(title)
 
-        sub = QLabel(
-            "Tell LoRA Studio what you're trying to accomplish, follow the shot-by-shot blueprint, and prepare each training item interactively."
+        sub_txt = (
+            "Pick your voice goal, inspect the built-in 5-category phonetic script, and record studio-ready 16 kHz WAV clips right inside LoRA Studio."
+            if modality == Modality.VOICE
+            else "Tell LoRA Studio what you're trying to accomplish, follow the shot-by-shot blueprint, and prepare each training item interactively."
         )
+        sub = QLabel(sub_txt)
         sub.setObjectName("PageSubtitle")
         sub.setWordWrap(True)
         hdr_col.addWidget(sub)
@@ -224,9 +645,12 @@ class DatasetBuilderDialog(QDialog):
         step_bar = QHBoxLayout()
         step_bar.setSpacing(8)
         self._step_pills: List[QPushButton] = []
-        for idx, label in enumerate(
-            ("1. Choose Your Goal", "2. Shot-by-Shot Guide && Rules", "3. Interactive Dataset Coach")
-        ):
+        step_labels = (
+            ("1. Choose Your Goal", "2. Phonetic Script Plan", "3. Built-In Recording Coach")
+            if modality == Modality.VOICE
+            else ("1. Choose Your Goal", "2. Shot-by-Shot Guide && Rules", "3. Interactive Dataset Coach")
+        )
+        for idx, label in enumerate(step_labels):
             pill = QPushButton(label)
             pill.setObjectName("NavButton")
             pill.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -350,9 +774,9 @@ class DatasetBuilderDialog(QDialog):
         g_lay = QVBoxLayout(self.golden_card)
         g_lay.setContentsMargins(16, 14, 16, 14)
         g_lay.setSpacing(6)
-        g_hdr = QLabel("★  Golden Rules of Captioning & Variety")
-        g_hdr.setStyleSheet("font-size: 14px; font-weight: 700; color: #93C5FD; background: transparent;")
-        g_lay.addWidget(g_hdr)
+        self.golden_hdr = QLabel("★  Golden Rules of Captioning & Variety")
+        self.golden_hdr.setStyleSheet("font-size: 14px; font-weight: 700; color: #93C5FD; background: transparent;")
+        g_lay.addWidget(self.golden_hdr)
         self.golden_body = QLabel()
         self.golden_body.setWordWrap(True)
         self.golden_body.setStyleSheet("font-size: 12px; color: #E2E8F0; line-height: 1.45; background: transparent;")
@@ -802,73 +1226,191 @@ class DatasetBuilderDialog(QDialog):
     def _build_prepare_voice(self) -> QWidget:
         panel = QWidget()
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(2, 6, 2, 6)
-        layout.setSpacing(12)
+        layout.setContentsMargins(0, 4, 0, 0)
+        layout.setSpacing(8)
 
+        # Row 1: Compact Workspace, Script & Microphone Config Card
         cfg_card = QFrame()
         cfg_card.setObjectName("Card")
         grid = QGridLayout(cfg_card)
-        grid.setContentsMargins(16, 12, 16, 12)
-        grid.setSpacing(10)
+        grid.setContentsMargins(12, 10, 12, 10)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(6)
 
-        grid.addWidget(QLabel("Speaker / Voice Name:"), 0, 0)
-        self.v_speaker_edit = QLineEdit("my_voice")
+        grid.addWidget(QLabel("Clip Prefix / Speaker:"), 0, 0)
+        self.v_speaker_edit = QLineEdit("clip")
+        self.v_speaker_edit.setToolTip("Used for output filenames (e.g. clip_001.wav) and speaker metadata.")
         grid.addWidget(self.v_speaker_edit, 0, 1)
 
-        grid.addWidget(QLabel("Script Length (clips):"), 0, 2)
+        grid.addWidget(QLabel("Script Clips:"), 0, 2)
         self.v_count_spin = QSpinBox()
         self.v_count_spin.setRange(5, 80)
         self.v_count_spin.setValue(30)
+        self.v_count_spin.setFixedWidth(74)
         grid.addWidget(self.v_count_spin, 0, 3)
 
-        grid.addWidget(QLabel("Custom Words / Jargon (optional):"), 1, 0)
+        grid.addWidget(QLabel("Custom Words:"), 0, 4)
         self.v_terms_edit = QLineEdit()
-        self.v_terms_edit.setPlaceholderText("Comma-separated names or terms you want Whisper/TTS to master")
-        grid.addWidget(self.v_terms_edit, 1, 1, 1, 3)
+        self.v_terms_edit.setPlaceholderText("Optional comma-separated names or jargon")
+        grid.addWidget(self.v_terms_edit, 0, 5, 1, 2)
 
-        grid.addWidget(QLabel("Dataset Folder:"), 2, 0)
+        grid.addWidget(QLabel("Dataset Folder:"), 1, 0)
         self.v_out_edit = QLineEdit(str(default_datasets_dir() / "my_voice_dataset"))
-        grid.addWidget(self.v_out_edit, 2, 1, 1, 2)
+        grid.addWidget(self.v_out_edit, 1, 1, 1, 3)
 
-        gen_v_btn = QPushButton("Build Voice Workspace && Script")
-        gen_v_btn.setObjectName("PrimaryButton")
-        gen_v_btn.clicked.connect(self._run_voice_workspace_build)
-        grid.addWidget(gen_v_btn, 2, 3)
-        layout.addWidget(cfg_card)
+        v_browse_btn = QPushButton("Browse…")
+        v_browse_btn.setObjectName("SecondaryButton")
+        v_browse_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        v_browse_btn.clicked.connect(self._browse_voice_out)
+        grid.addWidget(v_browse_btn, 1, 4)
 
-        tp_card = QFrame()
-        tp_card.setObjectName("Card")
-        tp_lay = QVBoxLayout(tp_card)
-        tp_lay.setContentsMargins(18, 16, 18, 16)
-        tp_lay.setSpacing(12)
-
-        tp_top = QHBoxLayout()
-        self.tp_counter_lbl = QLabel("On-Screen Recording Teleprompter")
-        self.tp_counter_lbl.setObjectName("SectionTitle")
-        tp_top.addWidget(self.tp_counter_lbl, 1)
-
-        self.tp_prev_btn = QPushButton("← Prev Line")
-        self.tp_prev_btn.setObjectName("SecondaryButton")
-        self.tp_prev_btn.setEnabled(False)
-        self.tp_prev_btn.clicked.connect(lambda: self._step_voice_line(-1))
-        tp_top.addWidget(self.tp_prev_btn)
-
-        self.tp_next_btn = QPushButton("Next Line →")
-        self.tp_next_btn.setObjectName("SecondaryButton")
-        self.tp_next_btn.setEnabled(False)
-        self.tp_next_btn.clicked.connect(lambda: self._step_voice_line(1))
-        tp_top.addWidget(self.tp_next_btn)
+        self.v_build_btn = QPushButton("Build / Update Script")
+        self.v_build_btn.setObjectName("PrimaryButton")
+        self.v_build_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.v_build_btn.clicked.connect(self._run_voice_workspace_build)
+        grid.addWidget(self.v_build_btn, 1, 5)
 
         self.tp_open_btn = QPushButton("Open Recording Folder")
         self.tp_open_btn.setObjectName("SecondaryButton")
         self.tp_open_btn.setEnabled(False)
+        self.tp_open_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.tp_open_btn.clicked.connect(self._open_voice_folder)
-        tp_top.addWidget(self.tp_open_btn)
+        grid.addWidget(self.tp_open_btn, 1, 6)
+
+        # Row 2 inside config card: Microphone selector + audio processing checkboxes
+        grid.addWidget(QLabel("Microphone:"), 2, 0)
+        self.v_mic_combo = QComboBox()
+        self.v_mic_combo.setMinimumWidth(210)
+        self.v_mic_combo.currentIndexChanged.connect(self._on_mic_selection_changed)
+        grid.addWidget(self.v_mic_combo, 2, 1, 1, 2)
+
+        self.v_refresh_mics_btn = QPushButton("↻ Mics")
+        self.v_refresh_mics_btn.setObjectName("SecondaryButton")
+        self.v_refresh_mics_btn.setFixedWidth(74)
+        self.v_refresh_mics_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.v_refresh_mics_btn.clicked.connect(self._refresh_mic_devices)
+        grid.addWidget(self.v_refresh_mics_btn, 2, 3)
+
+        audio_opts = QHBoxLayout()
+        audio_opts.setSpacing(10)
+        self.v_monitor_check = QCheckBox("Live mic meter")
+        self.v_monitor_check.setChecked(True)
+        self.v_monitor_check.toggled.connect(self._on_monitor_toggled)
+        audio_opts.addWidget(self.v_monitor_check)
+
+        self.v_trim_check = QCheckBox("Auto-trim silence (>0.25s)")
+        self.v_trim_check.setChecked(True)
+        audio_opts.addWidget(self.v_trim_check)
+
+        self.v_norm_check = QCheckBox("Normalize -3 dBFS")
+        self.v_norm_check.setChecked(True)
+        audio_opts.addWidget(self.v_norm_check)
+        audio_opts.addStretch()
+        grid.addLayout(audio_opts, 2, 4, 1, 3)
+        layout.addWidget(cfg_card)
+
+        # Row 2: Live Per-Category Progress & Total Duration Banner
+        self.voice_progress_card = QFrame()
+        self.voice_progress_card.setObjectName("InfoBanner")
+        vp_col = QVBoxLayout(self.voice_progress_card)
+        vp_col.setContentsMargins(12, 8, 12, 8)
+        vp_col.setSpacing(4)
+        self.voice_progress_pills_row = QHBoxLayout()
+        self.voice_progress_pills_row.setSpacing(6)
+        vp_col.addLayout(self.voice_progress_pills_row)
+        self.voice_progress_summary_lbl = QLabel(
+            "Recorded: 0 clips  •  Total audio: 0:00 (0.0 min)  •  Press Spacebar or click Record to capture your first take."
+        )
+        self.voice_progress_summary_lbl.setStyleSheet("font-size: 11px; color: #CBD5E1; background: transparent;")
+        self.voice_progress_summary_lbl.setWordWrap(True)
+        vp_col.addWidget(self.voice_progress_summary_lbl)
+        layout.addWidget(self.voice_progress_card)
+
+        # Row 3: Split Recording Studio (Left: Live Clip List | Right: Teleprompter + VU Meter + Transport)
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+
+        # Left panel: Clip list with green checkmarks, durations & audio warnings
+        left_card = QFrame()
+        left_card.setObjectName("Card")
+        left_col = QVBoxLayout(left_card)
+        left_col.setContentsMargins(10, 10, 10, 10)
+        left_col.setSpacing(6)
+
+        list_hdr_row = QHBoxLayout()
+        self.voice_clip_hdr = QLabel("Script Clips (0/0 recorded)")
+        self.voice_clip_hdr.setObjectName("SectionTitle")
+        list_hdr_row.addWidget(self.voice_clip_hdr, 1)
+
+        self.v_scan_btn = QPushButton("↻ Scan WAVs")
+        self.v_scan_btn.setObjectName("SecondaryButton")
+        self.v_scan_btn.setToolTip("Scan the dataset folder for .wav files recorded in external software like Audacity")
+        self.v_scan_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.v_scan_btn.clicked.connect(self._scan_existing_voice_wavs)
+        list_hdr_row.addWidget(self.v_scan_btn)
+        left_col.addLayout(list_hdr_row)
+
+        self.voice_clip_list = QListWidget()
+        self.voice_clip_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.voice_clip_list.currentRowChanged.connect(self._on_voice_clip_selected)
+        self.voice_clip_list.installEventFilter(self)
+        left_col.addWidget(self.voice_clip_list, 1)
+
+        nav_row = QHBoxLayout()
+        nav_row.setSpacing(6)
+        self.tp_prev_btn = QPushButton("← Prev")
+        self.tp_prev_btn.setObjectName("SecondaryButton")
+        self.tp_prev_btn.setEnabled(False)
+        self.tp_prev_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.tp_prev_btn.clicked.connect(lambda: self._step_voice_line(-1))
+        nav_row.addWidget(self.tp_prev_btn)
+
+        self.tp_next_btn = QPushButton("Next →")
+        self.tp_next_btn.setObjectName("SecondaryButton")
+        self.tp_next_btn.setEnabled(False)
+        self.tp_next_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.tp_next_btn.clicked.connect(lambda: self._step_voice_line(1))
+        nav_row.addWidget(self.tp_next_btn)
+
+        self.tp_next_unrec_btn = QPushButton("Next Missing →")
+        self.tp_next_unrec_btn.setObjectName("SecondaryButton")
+        self.tp_next_unrec_btn.setEnabled(False)
+        self.tp_next_unrec_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.tp_next_unrec_btn.clicked.connect(self._jump_to_next_unrecorded)
+        nav_row.addWidget(self.tp_next_unrec_btn)
+        left_col.addLayout(nav_row)
+        splitter.addWidget(left_card)
+
+        # Right panel: Teleprompter + Live Meter + Record/Playback/Re-Record Transport
+        tp_card = QFrame()
+        tp_card.setObjectName("Card")
+        tp_lay = QVBoxLayout(tp_card)
+        tp_lay.setContentsMargins(16, 14, 16, 14)
+        tp_lay.setSpacing(10)
+
+        tp_top = QHBoxLayout()
+        tp_top.setSpacing(8)
+        self.tp_counter_lbl = QLabel("Teleprompter — Line 1")
+        self.tp_counter_lbl.setObjectName("SectionTitle")
+        tp_top.addWidget(self.tp_counter_lbl)
+
+        self.tp_category_badge = QLabel("Phonetically Balanced Core")
+        self.tp_category_badge.setStyleSheet(
+            "background-color: rgba(139, 92, 246, 45); color: #DDD6FE; border: 1px solid #8B5CF6; "
+            "border-radius: 9px; padding: 2px 10px; font-size: 11px; font-weight: 700;"
+        )
+        tp_top.addWidget(self.tp_category_badge)
+        tp_top.addStretch()
+
+        self.tp_state_badge = QLabel("Ready")
+        self.tp_state_badge.setStyleSheet(
+            "background-color: rgba(51, 65, 85, 110); color: #CBD5E1; border: 1px solid #475569; "
+            "border-radius: 9px; padding: 2px 10px; font-size: 11px; font-weight: 700;"
+        )
+        tp_top.addWidget(self.tp_state_badge)
         tp_lay.addLayout(tp_top)
 
-        self.tp_filename_lbl = QLabel(
-            "Click 'Build Voice Workspace & Script' above to generate your ready-to-record script and pre-matched .txt transcripts."
-        )
+        self.tp_filename_lbl = QLabel("Target clip: clip_001.wav (16 kHz mono 16-bit PCM WAV • transcript auto-saved)")
         self.tp_filename_lbl.setStyleSheet("font-size: 12px; color: #C4B5FD; font-weight: 600; background: transparent;")
         self.tp_filename_lbl.setWordWrap(True)
         tp_lay.addWidget(self.tp_filename_lbl)
@@ -876,19 +1418,81 @@ class DatasetBuilderDialog(QDialog):
         self.tp_sentence_lbl = QLabel("Your teleprompter lines will appear here in large clear text.")
         self.tp_sentence_lbl.setWordWrap(True)
         self.tp_sentence_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.tp_sentence_lbl.setMinimumHeight(130)
+        self.tp_sentence_lbl.setMinimumHeight(115)
         self.tp_sentence_lbl.setStyleSheet(
             "background-color: #0B1120; border: 1px solid #26344C; border-radius: 10px; "
-            "padding: 20px; font-size: 19px; font-weight: 600; color: #F8FAFC;"
+            "padding: 18px; font-size: 19px; font-weight: 600; color: #F8FAFC;"
         )
         tp_lay.addWidget(self.tp_sentence_lbl, 1)
 
+        # Live Input Volume / Clipping Meter section
+        meter_box = QVBoxLayout()
+        meter_box.setSpacing(4)
+        meter_hdr = QHBoxLayout()
+        m_title = QLabel("Live Input Level & Clipping Meter:")
+        m_title.setStyleSheet("font-size: 11px; font-weight: 700; color: #94A3B8; background: transparent;")
+        meter_hdr.addWidget(m_title)
+        self.mic_meter_lbl = QLabel("Peak: -60.0 dBFS  •  Quiet room — ready to record")
+        self.mic_meter_lbl.setStyleSheet("font-size: 11px; color: #94A3B8; background: transparent;")
+        meter_hdr.addWidget(self.mic_meter_lbl, 1, Qt.AlignmentFlag.AlignRight)
+        meter_box.addLayout(meter_hdr)
+
+        self.mic_meter = AudioLevelMeterWidget()
+        meter_box.addWidget(self.mic_meter)
+        tp_lay.addLayout(meter_box)
+
+        # Transport Controls: Record / Stop (Spacebar), Play Back, Re-Record
+        transport_row = QHBoxLayout()
+        transport_row.setSpacing(8)
+
+        self.v_record_btn = QPushButton("● Record (Space)")
+        self.v_record_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.v_record_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.v_record_btn.setStyleSheet(
+            "QPushButton { background-color: #DC2626; color: #FFFFFF; border: 1px solid #EF4444; "
+            "border-radius: 8px; padding: 8px 16px; font-size: 13px; font-weight: 700; }"
+            "QPushButton:hover { background-color: #B91C1C; }"
+            "QPushButton:disabled { background-color: #334155; color: #94A3B8; border-color: #475569; }"
+        )
+        self.v_record_btn.clicked.connect(self._toggle_recording)
+        transport_row.addWidget(self.v_record_btn)
+
+        self.v_play_btn = QPushButton("▶ Play Back")
+        self.v_play_btn.setObjectName("SecondaryButton")
+        self.v_play_btn.setEnabled(False)
+        self.v_play_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.v_play_btn.clicked.connect(self._toggle_playback)
+        transport_row.addWidget(self.v_play_btn)
+
+        self.v_rerecord_btn = QPushButton("↺ Re-Record")
+        self.v_rerecord_btn.setObjectName("SecondaryButton")
+        self.v_rerecord_btn.setEnabled(False)
+        self.v_rerecord_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.v_rerecord_btn.clicked.connect(self._rerecord_current_line)
+        transport_row.addWidget(self.v_rerecord_btn)
+
+        self.v_auto_advance_check = QCheckBox("Auto-advance after save")
+        self.v_auto_advance_check.setChecked(False)
+        transport_row.addWidget(self.v_auto_advance_check)
+        transport_row.addStretch()
+        tp_lay.addLayout(transport_row)
+
+        self.v_clip_diag_lbl = QLabel("Not recorded yet — press Spacebar or click ● Record when ready.")
+        self.v_clip_diag_lbl.setWordWrap(True)
+        self.v_clip_diag_lbl.setStyleSheet("font-size: 11px; color: #94A3B8; background: transparent;")
+        tp_lay.addWidget(self.v_clip_diag_lbl)
+
         self.v_status_lbl = QLabel("")
         self.v_status_lbl.setWordWrap(True)
-        self.v_status_lbl.setStyleSheet("font-size: 12px; color: #6EE7B7; background: transparent;")
+        self.v_status_lbl.setStyleSheet("font-size: 11px; color: #6EE7B7; background: transparent;")
         tp_lay.addWidget(self.v_status_lbl)
 
-        layout.addWidget(tp_card, 1)
+        splitter.addWidget(tp_card)
+        splitter.setStretchFactor(0, 2)
+        splitter.setStretchFactor(1, 5)
+        layout.addWidget(splitter, 1)
+
+        self._refresh_mic_devices()
         return panel
 
     # ------------------------------------------------------------------
@@ -906,7 +1510,15 @@ class DatasetBuilderDialog(QDialog):
         mspec = get_model_spec(bp.recommended_model)
         pspec = get_preset_spec(bp.recommended_preset)
 
-        self.coach_title.setText(f"Shot-by-Shot Plan: {bp.title} ({bp.ideal_count_label})")
+        if self.modality == Modality.VOICE:
+            self.coach_title.setText(f"Built-In Phonetic Script Plan: {bp.title} ({bp.ideal_count_label})")
+            self.golden_hdr.setText("★  Golden Rules of Clean Voice Recording")
+        elif self.modality == Modality.TEXT:
+            self.coach_title.setText(f"Dataset Plan: {bp.title} ({bp.ideal_count_label})")
+            self.golden_hdr.setText("★  Golden Rules of High-Quality Text Examples")
+        else:
+            self.coach_title.setText(f"Shot-by-Shot Plan: {bp.title} ({bp.ideal_count_label})")
+            self.golden_hdr.setText("★  Golden Rules of Captioning & Variety")
         self.coach_summary.setText(bp.summary)
 
         # Do NOT overwrite an already-selected compatible model by default (e.g. user picked Flux.1!)
@@ -925,7 +1537,7 @@ class DatasetBuilderDialog(QDialog):
                 f"Also apply suggested recipe ({mspec.short_name} — {pspec.name}) when loading this dataset".replace("&", "&&")
             )
 
-        # Rebuild Stage 2 Shot-by-Shot Guide (concrete numbered shots for Image, checklist for Text/Voice)
+        # Rebuild Stage 2 Shot-by-Shot Guide (concrete shots for Image, built-in 5-category phonetic script plan for Voice, checklist for Text)
         while self.checklist_layout.count():
             child = self.checklist_layout.takeAt(0)
             if child.widget():
@@ -933,7 +1545,38 @@ class DatasetBuilderDialog(QDialog):
                 w.setParent(None)
                 w.deleteLater()
 
-        if bp.shot_categories:
+        if bp.shot_categories and self.modality == Modality.VOICE:
+            hdr = QLabel("Built-In 5-Category Phonetic & Prosody Script (Ready to Read & Record in Stage 3)")
+            hdr.setObjectName("SectionTitle")
+            self.checklist_layout.addWidget(hdr)
+
+            ready_note = QLabel(
+                "✓  You don't need to write a script or install Audacity — Stage 3 includes all 80 phonetically balanced lines, "
+                "a live dBFS volume & clipping meter, 1-click recording + playback, automatic silence trim, and -3 dBFS WAV normalization."
+            )
+            ready_note.setWordWrap(True)
+            ready_note.setStyleSheet(
+                "font-size: 12px; color: #A7F3D0; background-color: rgba(16, 185, 129, 24); "
+                "border: 1px solid #059669; border-radius: 8px; padding: 8px 10px;"
+            )
+            self.checklist_layout.addWidget(ready_note)
+
+            for cat in bp.shot_categories:
+                cat_hdr = QLabel(f"{cat.label} — Target: {cat.target_count} clips")
+                cat_hdr.setStyleSheet("font-size: 13px; font-weight: 700; color: #C4B5FD; padding-top: 6px;")
+                self.checklist_layout.addWidget(cat_hdr)
+
+                why = QLabel(f"Why it matters: {cat.why_it_matters}")
+                why.setWordWrap(True)
+                why.setStyleSheet("font-size: 11px; color: #94A3B8; padding-bottom: 2px;")
+                self.checklist_layout.addWidget(why)
+
+                for sample in cat.concrete_shots:
+                    s_lbl = QLabel(f"   •  {sample}")
+                    s_lbl.setWordWrap(True)
+                    s_lbl.setStyleSheet("font-size: 12px; color: #E2E8F0;")
+                    self.checklist_layout.addWidget(s_lbl)
+        elif bp.shot_categories:
             hdr = QLabel("Concrete Shot-by-Shot Guide (check off shots as you capture or gather them)")
             hdr.setObjectName("SectionTitle")
             self.checklist_layout.addWidget(hdr)
@@ -994,6 +1637,7 @@ class DatasetBuilderDialog(QDialog):
             self._refresh_coverage_bar()
         elif self.modality == Modality.VOICE and hasattr(self, "v_count_spin"):
             self.v_count_spin.setValue(60 if bp.id == "voice_tts" else 30)
+            self._preview_voice_script_without_disk_write()
 
     def _rebuild_shot_category_buttons(self, bp: GoalBlueprint) -> None:
         while self.shot_cat_layout.count():
@@ -1078,9 +1722,63 @@ class DatasetBuilderDialog(QDialog):
         self.next_btn.setVisible(idx < 2)
         self.finish_btn.setVisible(idx == 2)
         if idx == 0:
-            self.next_btn.setText("Next: View Shot-by-Shot Guide →")
+            self.next_btn.setText(
+                "Next: View Phonetic Script Plan →" if self.modality == Modality.VOICE else "Next: View Shot-by-Shot Guide →"
+            )
         elif idx == 1:
-            self.next_btn.setText("Next: Interactive Dataset Coach →")
+            self.next_btn.setText(
+                "Next: Built-In Recording Coach →" if self.modality == Modality.VOICE else "Next: Interactive Dataset Coach →"
+            )
+
+        # Manage live microphone monitoring only while actively on Voice Stage 3 (and never steal mic in offscreen tests)
+        if self.modality == Modality.VOICE:
+            if idx == 2:
+                if not self._voice_drafts:
+                    self._preview_voice_script_without_disk_write()
+                if self.v_monitor_check.isChecked() and self._should_open_real_mic():
+                    self._start_mic_monitoring_if_available()
+            else:
+                self._audio_ctrl.stop_all()
+                self._update_recording_ui_state()
+
+    def _should_open_real_mic(self) -> bool:
+        app = QApplication.instance()
+        if app is None:
+            return False
+        return app.platformName().lower() != "offscreen"
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+        if (
+            self.modality == Modality.VOICE
+            and hasattr(self, "voice_clip_list")
+            and watched is self.voice_clip_list
+            and event.type() == QEvent.Type.KeyPress
+        ):
+            if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat() and self.stage_stack.currentIndex() == 2:
+                self._toggle_recording()
+                return True
+        return super().eventFilter(watched, event)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if (
+            self.modality == Modality.VOICE
+            and self.stage_stack.currentIndex() == 2
+            and event.key() == Qt.Key.Key_Space
+            and not event.isAutoRepeat()
+            and not isinstance(self.focusWidget(), (QLineEdit, QPlainTextEdit, QSpinBox))
+        ):
+            self._toggle_recording()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._audio_ctrl.stop_all()
+        super().closeEvent(event)
+
+    def done(self, result: int) -> None:
+        self._audio_ctrl.stop_all()
+        super().done(result)
 
     def _on_back(self) -> None:
         cur = self.stage_stack.currentIndex()
@@ -1463,43 +2161,497 @@ class DatasetBuilderDialog(QDialog):
         self.finish_btn.setEnabled(True)
 
     # ------------------------------------------------------------------
-    # VOICE TELEPROMPTER & WORKSPACE ACTIONS
+    # VOICE RECORDING COACH, TELEPROMPTER & WORKSPACE ACTIONS
     # ------------------------------------------------------------------
-    def _run_voice_workspace_build(self) -> None:
+    def _browse_voice_out(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Choose Voice Dataset Folder", str(default_datasets_dir()))
+        if folder:
+            self.v_out_edit.setText(folder)
+
+    def _refresh_mic_devices(self) -> None:
+        if not hasattr(self, "v_mic_combo"):
+            return
+        self._syncing_voice_ui = True
+        try:
+            self.v_mic_combo.clear()
+            self._voice_devices = VoiceAudioController.list_input_devices()
+            if not self._voice_devices:
+                self.v_mic_combo.addItem("No microphone detected")
+                self.v_mic_combo.setEnabled(False)
+            else:
+                self.v_mic_combo.setEnabled(True)
+                for desc, _dev in self._voice_devices:
+                    self.v_mic_combo.addItem(desc)
+        finally:
+            self._syncing_voice_ui = False
+
+        if (
+            self.modality == Modality.VOICE
+            and hasattr(self, "stage_stack")
+            and self.stage_stack.currentIndex() == 2
+            and self.v_monitor_check.isChecked()
+            and self._should_open_real_mic()
+        ):
+            self._start_mic_monitoring_if_available()
+
+    def _selected_mic_device(self) -> Any:
+        if not self._voice_devices or not hasattr(self, "v_mic_combo"):
+            return None
+        idx = self.v_mic_combo.currentIndex()
+        if 0 <= idx < len(self._voice_devices):
+            return self._voice_devices[idx][1]
+        return self._voice_devices[0][1]
+
+    def _on_mic_selection_changed(self, _idx: int) -> None:
+        if self._syncing_voice_ui or self.modality != Modality.VOICE:
+            return
+        if self._audio_ctrl.is_recording:
+            return
+        if (
+            hasattr(self, "stage_stack")
+            and self.stage_stack.currentIndex() == 2
+            and self.v_monitor_check.isChecked()
+            and self._should_open_real_mic()
+        ):
+            self._start_mic_monitoring_if_available()
+
+    def _on_monitor_toggled(self, checked: bool) -> None:
+        if self._audio_ctrl.is_recording:
+            return
+        if checked and self.stage_stack.currentIndex() == 2 and self._should_open_real_mic():
+            self._start_mic_monitoring_if_available()
+        elif not checked:
+            self._audio_ctrl.stop_monitoring()
+            self.mic_meter.reset()
+            self.mic_meter_lbl.setStyleSheet("font-size: 11px; color: #94A3B8; background: transparent;")
+            self.mic_meter_lbl.setText("Live meter paused — click ● Record or enable Live mic meter.")
+
+    def _start_mic_monitoring_if_available(self) -> None:
+        dev = self._selected_mic_device()
+        if dev is not None:
+            self._audio_ctrl.start_monitoring(dev)
+
+    def _preview_voice_script_without_disk_write(self) -> None:
+        """Populate Stage 3 with categorized script lines & progress pills immediately on entry."""
         terms = [t.strip() for t in self.v_terms_edit.text().split(",") if t.strip()]
-        self._voice_script_lines = generate_voice_recording_script(
+        prefix = self.v_speaker_edit.text().strip() or "clip"
+        out_dir = Path(self.v_out_edit.text().strip() or str(default_datasets_dir() / "my_voice_dataset"))
+        self._voice_categorized_lines = generate_categorized_voice_script(
             num_lines=self.v_count_spin.value(),
             custom_terms=terms,
+            filename_prefix=prefix,
         )
+        self._voice_script_lines = [ln.text for ln in self._voice_categorized_lines]
+        self._voice_drafts = build_voice_clip_drafts(out_dir, self._voice_categorized_lines)
+        if out_dir.exists():
+            scan_voice_drafts_from_disk(self._voice_drafts)
+        self._voice_line_idx = 0
+        self._rebuild_voice_clip_list()
+        self.tp_prev_btn.setEnabled(bool(self._voice_drafts))
+        self.tp_next_btn.setEnabled(bool(self._voice_drafts))
+        self.tp_next_unrec_btn.setEnabled(bool(self._voice_drafts))
+        if self._voice_drafts:
+            self._show_voice_line(0)
+        self._refresh_voice_progress_bar()
+
+    def _run_voice_workspace_build(self) -> None:
+        if self._audio_ctrl.is_recording:
+            self._stop_and_save_recording()
+        self._audio_ctrl.stop_playback()
+
+        terms = [t.strip() for t in self.v_terms_edit.text().split(",") if t.strip()]
         out_dir = Path(self.v_out_edit.text().strip() or str(default_datasets_dir() / "my_voice_dataset"))
-        speaker = self.v_speaker_edit.text().strip() or "my_voice"
-        script_file, count = create_voice_workspace(out_dir, self._voice_script_lines, speaker_name=speaker)
+        speaker = self.v_speaker_edit.text().strip() or "clip"
+
+        self._voice_categorized_lines = generate_categorized_voice_script(
+            num_lines=self.v_count_spin.value(),
+            custom_terms=terms,
+            filename_prefix=speaker,
+        )
+        self._voice_script_lines = [ln.text for ln in self._voice_categorized_lines]
+        script_file, count = create_voice_workspace(
+            out_dir,
+            self._voice_script_lines,
+            speaker_name=speaker,
+            categorized_lines=self._voice_categorized_lines,
+        )
         self._built_voice_dir = out_dir
+        self._voice_drafts = build_voice_clip_drafts(out_dir, self._voice_categorized_lines)
+        found_wavs = scan_voice_drafts_from_disk(self._voice_drafts)
         self._voice_line_idx = 0
 
-        self.tp_prev_btn.setEnabled(True)
-        self.tp_next_btn.setEnabled(True)
+        self._rebuild_voice_clip_list()
+        self.tp_prev_btn.setEnabled(bool(self._voice_drafts))
+        self.tp_next_btn.setEnabled(bool(self._voice_drafts))
+        self.tp_next_unrec_btn.setEnabled(bool(self._voice_drafts))
         self.tp_open_btn.setEnabled(True)
         self.finish_btn.setEnabled(True)
-        self._show_voice_line(0)
+
+        if self._voice_drafts:
+            self._show_voice_line(0)
+        self._refresh_voice_progress_bar()
+
+        extra = f" Found {found_wavs} existing .wav take(s) in folder." if found_wavs else ""
         self.v_status_lbl.setText(
-            f"Created voice workspace at {out_dir} with {count} pre-matched .txt transcripts, metadata.csv, and {script_file.name}."
+            f"Workspace ready at {out_dir} ({count} pre-matched .txt transcripts, metadata.csv, and {script_file.name}).{extra}"
         )
 
-    def _show_voice_line(self, idx: int) -> None:
-        if not self._voice_script_lines:
+    def _ensure_voice_workspace_initialized(self) -> None:
+        out_dir = Path(self.v_out_edit.text().strip() or str(default_datasets_dir() / "my_voice_dataset"))
+        if self._built_voice_dir != out_dir or not (out_dir / "metadata.csv").exists() or not self._voice_drafts:
+            speaker = self.v_speaker_edit.text().strip() or "clip"
+            if not self._voice_categorized_lines:
+                terms = [t.strip() for t in self.v_terms_edit.text().split(",") if t.strip()]
+                self._voice_categorized_lines = generate_categorized_voice_script(
+                    num_lines=self.v_count_spin.value(),
+                    custom_terms=terms,
+                    filename_prefix=speaker,
+                )
+                self._voice_script_lines = [ln.text for ln in self._voice_categorized_lines]
+            script_file, count = create_voice_workspace(
+                out_dir,
+                self._voice_script_lines,
+                speaker_name=speaker,
+                categorized_lines=self._voice_categorized_lines,
+            )
+            self._built_voice_dir = out_dir
+            if not self._voice_drafts or self._voice_drafts[0].wav_path.parent != out_dir:
+                self._voice_drafts = build_voice_clip_drafts(out_dir, self._voice_categorized_lines)
+                scan_voice_drafts_from_disk(self._voice_drafts)
+                self._rebuild_voice_clip_list()
+            self.tp_open_btn.setEnabled(True)
+            self.finish_btn.setEnabled(True)
+            self.v_status_lbl.setText(
+                f"Workspace ready at {out_dir} ({count} transcripts, metadata.csv, {script_file.name})."
+            )
+
+    def _scan_existing_voice_wavs(self) -> None:
+        self._ensure_voice_workspace_initialized()
+        found = scan_voice_drafts_from_disk(self._voice_drafts)
+        self._rebuild_voice_clip_list(preserve_row=self._voice_line_idx)
+        self._refresh_voice_progress_bar()
+        if 0 <= self._voice_line_idx < len(self._voice_drafts):
+            self._update_recording_ui_state()
+        self.v_status_lbl.setText(f"Scanned folder — detected {found} recorded .wav clip(s).")
+
+    def _format_voice_clip_row(self, draft: VoiceClipDraft) -> str:
+        if draft.recorded:
+            prefix = "⚠" if draft.warnings else "✓"
+            dur_str = f"  [{draft.duration_sec:.1f}s]"
+        else:
+            prefix = "○"
+            dur_str = ""
+        cat_spec = VOICE_SCRIPT_CATEGORY_MAP.get(draft.line.category_key)
+        cat_short = cat_spec.short_label if cat_spec else draft.line.category_label
+        snippet = draft.line.text if len(draft.line.text) <= 26 else draft.line.text[:24] + "…"
+        return f"{prefix} {draft.line.clip_filename}{dur_str}\n   [{cat_short}] {snippet}"
+
+    def _rebuild_voice_clip_list(self, preserve_row: int = -1) -> None:
+        self._syncing_voice_ui = True
+        try:
+            self.voice_clip_list.clear()
+            for draft in self._voice_drafts:
+                li = QListWidgetItem(self._format_voice_clip_row(draft))
+                if draft.recorded:
+                    li.setForeground(QColor("#FDE68A" if draft.warnings else "#6EE7B7"))
+                self.voice_clip_list.addItem(li)
+            if 0 <= preserve_row < self.voice_clip_list.count():
+                self.voice_clip_list.setCurrentRow(preserve_row)
+            elif self.voice_clip_list.count() > 0:
+                self.voice_clip_list.setCurrentRow(0)
+        finally:
+            self._syncing_voice_ui = False
+        self._update_voice_clip_header()
+
+    def _refresh_single_voice_clip_row(self, idx: int) -> None:
+        if 0 <= idx < len(self._voice_drafts) and idx < self.voice_clip_list.count():
+            li = self.voice_clip_list.item(idx)
+            draft = self._voice_drafts[idx]
+            if li is not None:
+                li.setText(self._format_voice_clip_row(draft))
+                if draft.recorded:
+                    li.setForeground(QColor("#FDE68A" if draft.warnings else "#6EE7B7"))
+                else:
+                    li.setForeground(QColor("#E2E8F0"))
+        self._update_voice_clip_header()
+
+    def _update_voice_clip_header(self) -> None:
+        rec = sum(1 for d in self._voice_drafts if d.recorded)
+        self.voice_clip_hdr.setText(f"Script Clips ({rec}/{len(self._voice_drafts)} recorded)")
+
+    def _refresh_voice_progress_bar(self) -> None:
+        while self.voice_progress_pills_row.count():
+            child = self.voice_progress_pills_row.takeAt(0)
+            if child.widget():
+                w = child.widget()
+                w.setParent(None)
+                w.deleteLater()
+
+        summary = compute_voice_progress(self._voice_drafts)
+        for item in summary.categories:
+            met = item.target > 0 and item.current >= item.target
+            cat_spec = VOICE_SCRIPT_CATEGORY_MAP.get(item.key)
+            short_lbl = cat_spec.short_label if cat_spec else item.label
+            bg = "rgba(16, 185, 129, 45)" if met else "rgba(139, 92, 246, 38)"
+            fg = "#6EE7B7" if met else "#DDD6FE"
+            border = "#10B981" if met else "#8B5CF6"
+            pill = QLabel(f"{short_lbl}: {item.current}/{item.target}")
+            pill.setToolTip(f"{item.label}: {item.current} of {item.target} clips recorded")
+            pill.setStyleSheet(
+                f"background-color: {bg}; color: {fg}; border: 1px solid {border}; "
+                "border-radius: 9px; padding: 3px 9px; font-size: 11px; font-weight: 700;"
+            )
+            self.voice_progress_pills_row.addWidget(pill)
+        self.voice_progress_pills_row.addStretch()
+
+        if summary.recorded_count == 0:
+            self.voice_progress_summary_lbl.setText(
+                f"Recorded: 0 / {summary.total_count} clips  •  Total recorded: 0:00 (0.0 min)  •  "
+                "Press Spacebar or click ● Record to start."
+            )
+        else:
+            warn_cnt = sum(1 for d in self._voice_drafts if d.warnings)
+            warn_note = f"  •  ⚠ {warn_cnt} clip(s) have audio warnings" if warn_cnt else "  •  ✓ All takes clean"
+            self.voice_progress_summary_lbl.setText(
+                f"Recorded: {summary.recorded_count} / {summary.total_count} clips  •  "
+                f"Total recorded: {summary.formatted_duration} ({summary.total_minutes:.1f} min){warn_note}"
+            )
+
+    def _on_voice_clip_selected(self, row: int) -> None:
+        if self._syncing_voice_ui or row < 0 or row >= len(self._voice_drafts):
             return
-        self._voice_line_idx = max(0, min(len(self._voice_script_lines) - 1, idx))
-        slug = (self.v_speaker_edit.text().strip().lower().replace(" ", "_")) or "my_voice"
-        clip_fname = f"{slug}_{self._voice_line_idx + 1:03d}.wav"
-        self.tp_counter_lbl.setText(f"Teleprompter — Line {self._voice_line_idx + 1} of {len(self._voice_script_lines)}")
-        self.tp_filename_lbl.setText(f"Record & save as:  {clip_fname}  (transcript already created!)")
-        self.tp_sentence_lbl.setText(self._voice_script_lines[self._voice_line_idx])
+        if self._audio_ctrl.is_recording and row != self._voice_line_idx:
+            self._stop_and_save_recording()
+        self._audio_ctrl.stop_playback()
+        self._show_voice_line(row)
+
+    def _show_voice_line(self, idx: int) -> None:
+        if not self._voice_drafts:
+            return
+        self._voice_line_idx = max(0, min(len(self._voice_drafts) - 1, idx))
+        if self.voice_clip_list.currentRow() != self._voice_line_idx:
+            self._syncing_voice_ui = True
+            self.voice_clip_list.setCurrentRow(self._voice_line_idx)
+            self._syncing_voice_ui = False
+
+        draft = self._voice_drafts[self._voice_line_idx]
+        self.tp_counter_lbl.setText(f"Line {self._voice_line_idx + 1} of {len(self._voice_drafts)}")
+        self.tp_category_badge.setText(draft.line.category_label)
+        self.tp_filename_lbl.setText(
+            f"Clip: {draft.line.clip_filename}   •   16 kHz mono 16-bit PCM WAV (auto-saved with .txt & metadata.csv)"
+        )
+        self.tp_sentence_lbl.setText(draft.line.text)
+        self._update_recording_ui_state()
 
     def _step_voice_line(self, delta: int) -> None:
+        if not self._voice_drafts:
+            return
+        if self._audio_ctrl.is_recording:
+            self._stop_and_save_recording()
+        self._audio_ctrl.stop_playback()
         self._show_voice_line(self._voice_line_idx + delta)
 
+    def _jump_to_next_unrecorded(self) -> None:
+        if not self._voice_drafts:
+            return
+        if self._audio_ctrl.is_recording:
+            self._stop_and_save_recording()
+        self._audio_ctrl.stop_playback()
+        n = len(self._voice_drafts)
+        for offset in range(1, n + 1):
+            cand = (self._voice_line_idx + offset) % n
+            if not self._voice_drafts[cand].recorded:
+                self._show_voice_line(cand)
+                return
+        self.v_status_lbl.setText("All script lines are recorded! Review any warnings or click 'Use This Dataset'.")
+
+    def _toggle_recording(self) -> None:
+        if not self._voice_drafts:
+            self._preview_voice_script_without_disk_write()
+        if not self._voice_drafts:
+            return
+        if self._audio_ctrl.is_recording:
+            self._stop_and_save_recording()
+        else:
+            self._start_recording_current_line()
+
+    def _start_recording_current_line(self) -> None:
+        self._ensure_voice_workspace_initialized()
+        dev = self._selected_mic_device()
+        if self._should_open_real_mic():
+            started = self._audio_ctrl.start_recording(dev)
+            if not started:
+                return
+        else:
+            self._audio_ctrl.start_simulated_recording(sample_rate=16000)
+        self._update_recording_ui_state()
+
+    def _stop_and_save_recording(self) -> None:
+        keep_mon = self.v_monitor_check.isChecked() and self._should_open_real_mic()
+        samples, src_rate = self._audio_ctrl.stop_recording(keep_monitoring=keep_mon)
+        if not (0 <= self._voice_line_idx < len(self._voice_drafts)):
+            self._update_recording_ui_state()
+            return
+
+        draft = self._voice_drafts[self._voice_line_idx]
+        if not samples:
+            self.v_clip_diag_lbl.setStyleSheet("font-size: 11px; color: #FDE68A; background: transparent;")
+            self.v_clip_diag_lbl.setText("No audio samples were captured — check microphone selection and permissions.")
+            self._update_recording_ui_state()
+            return
+
+        metrics = save_recorded_wav(
+            samples,
+            src_rate,
+            draft.wav_path,
+            target_sample_rate=16000,
+            auto_trim_silence=self.v_trim_check.isChecked(),
+            normalize_audio=self.v_norm_check.isChecked(),
+            target_peak_dbfs=-3.0,
+            max_duration_sec=15.0,
+        )
+        apply_metrics_to_voice_draft(draft, metrics)
+        self._refresh_single_voice_clip_row(self._voice_line_idx)
+        self._refresh_voice_progress_bar()
+        self.finish_btn.setEnabled(True)
+        self._update_recording_ui_state()
+
+        if self.v_auto_advance_check.isChecked() and self._voice_line_idx + 1 < len(self._voice_drafts):
+            self._show_voice_line(self._voice_line_idx + 1)
+
+    def _rerecord_current_line(self) -> None:
+        if not (0 <= self._voice_line_idx < len(self._voice_drafts)):
+            return
+        self._audio_ctrl.stop_playback()
+        if self._audio_ctrl.is_recording:
+            self._audio_ctrl.stop_recording(keep_monitoring=self.v_monitor_check.isChecked() and self._should_open_real_mic())
+        self._start_recording_current_line()
+
+    def _toggle_playback(self) -> None:
+        if self._audio_ctrl.is_playing:
+            self._audio_ctrl.stop_playback()
+            self._update_recording_ui_state()
+            return
+        if not (0 <= self._voice_line_idx < len(self._voice_drafts)):
+            return
+        draft = self._voice_drafts[self._voice_line_idx]
+        if not draft.wav_path.exists():
+            return
+        if self._audio_ctrl.is_recording:
+            self._stop_and_save_recording()
+        if self._should_open_real_mic():
+            self._audio_ctrl.play_wav(draft.wav_path)
+        self._update_recording_ui_state()
+
+    def _on_voice_level_updated(self, rms_db: float, peak_db: float, zone: str, hint: str) -> None:
+        self.mic_meter.set_level(rms_db, peak_db, zone, is_recording=self._audio_ctrl.is_recording)
+        color_map = {
+            "clip": "#FCA5A5",
+            "hot": "#FDE68A",
+            "ideal": "#6EE7B7",
+            "noisy": "#FDE68A",
+            "quiet": "#94A3B8",
+        }
+        col = color_map.get(zone, "#94A3B8")
+        self.mic_meter_lbl.setStyleSheet(f"font-size: 11px; font-weight: 600; color: {col}; background: transparent;")
+        self.mic_meter_lbl.setText(f"Peak: {peak_db:.1f} dBFS (RMS {rms_db:.1f})  •  {hint}")
+
+    def _on_voice_recording_elapsed(self, elapsed_sec: float) -> None:
+        mins, secs = divmod(max(0.0, elapsed_sec), 60.0)
+        self.tp_state_badge.setText(f"● REC  {int(mins)}:{secs:04.1f}")
+        self.tp_state_badge.setStyleSheet(
+            "background-color: rgba(239, 68, 68, 65); color: #FCA5A5; border: 1px solid #EF4444; "
+            "border-radius: 9px; padding: 2px 10px; font-size: 11px; font-weight: 700;"
+        )
+
+    def _on_voice_playback_finished(self) -> None:
+        self._update_recording_ui_state()
+
+    def _on_voice_audio_error(self, message: str) -> None:
+        self.v_clip_diag_lbl.setStyleSheet("font-size: 11px; color: #FCA5A5; background: transparent;")
+        self.v_clip_diag_lbl.setText(f"⚠ {message}")
+        self._update_recording_ui_state()
+
+    def _update_recording_ui_state(self) -> None:
+        if not hasattr(self, "v_record_btn"):
+            return
+        recording = self._audio_ctrl.is_recording
+        playing = self._audio_ctrl.is_playing
+        draft = self._voice_drafts[self._voice_line_idx] if 0 <= self._voice_line_idx < len(self._voice_drafts) else None
+        has_take = draft is not None and draft.recorded and draft.wav_path.exists()
+
+        if recording:
+            self.v_record_btn.setText("■ Stop && Save (Space)")
+            self.v_record_btn.setStyleSheet(
+                "QPushButton { background-color: #991B1B; color: #FFFFFF; border: 2px solid #F87171; "
+                "border-radius: 8px; padding: 8px 16px; font-size: 13px; font-weight: 700; }"
+                "QPushButton:hover { background-color: #7F1D1D; }"
+            )
+            self.tp_sentence_lbl.setStyleSheet(
+                "background-color: #0B1120; border: 2px solid #EF4444; border-radius: 10px; "
+                "padding: 18px; font-size: 19px; font-weight: 600; color: #F8FAFC;"
+            )
+            self.v_play_btn.setEnabled(False)
+            self.v_rerecord_btn.setEnabled(False)
+        else:
+            self.v_record_btn.setText("● Record (Space)")
+            self.v_record_btn.setStyleSheet(
+                "QPushButton { background-color: #DC2626; color: #FFFFFF; border: 1px solid #EF4444; "
+                "border-radius: 8px; padding: 8px 16px; font-size: 13px; font-weight: 700; }"
+                "QPushButton:hover { background-color: #B91C1C; }"
+                "QPushButton:disabled { background-color: #334155; color: #94A3B8; border-color: #475569; }"
+            )
+            self.tp_sentence_lbl.setStyleSheet(
+                "background-color: #0B1120; border: 1px solid #26344C; border-radius: 10px; "
+                "padding: 18px; font-size: 19px; font-weight: 600; color: #F8FAFC;"
+            )
+            self.v_play_btn.setEnabled(has_take)
+            self.v_play_btn.setText("■ Stop Playback" if playing else "▶ Play Back")
+            self.v_rerecord_btn.setEnabled(has_take)
+
+            if playing:
+                self.tp_state_badge.setText("▶ PLAYING")
+                self.tp_state_badge.setStyleSheet(
+                    "background-color: rgba(59, 130, 246, 55); color: #93C5FD; border: 1px solid #3B82F6; "
+                    "border-radius: 9px; padding: 2px 10px; font-size: 11px; font-weight: 700;"
+                )
+            elif draft is not None and draft.recorded:
+                if draft.warnings:
+                    self.tp_state_badge.setText(f"⚠ Recorded ({draft.duration_sec:.1f}s)")
+                    self.tp_state_badge.setStyleSheet(
+                        "background-color: rgba(245, 158, 11, 50); color: #FDE68A; border: 1px solid #F59E0B; "
+                        "border-radius: 9px; padding: 2px 10px; font-size: 11px; font-weight: 700;"
+                    )
+                else:
+                    self.tp_state_badge.setText(f"✓ Recorded ({draft.duration_sec:.1f}s)")
+                    self.tp_state_badge.setStyleSheet(
+                        "background-color: rgba(16, 185, 129, 45); color: #6EE7B7; border: 1px solid #10B981; "
+                        "border-radius: 9px; padding: 2px 10px; font-size: 11px; font-weight: 700;"
+                    )
+            else:
+                self.tp_state_badge.setText("Ready")
+                self.tp_state_badge.setStyleSheet(
+                    "background-color: rgba(51, 65, 85, 110); color: #CBD5E1; border: 1px solid #475569; "
+                    "border-radius: 9px; padding: 2px 10px; font-size: 11px; font-weight: 700;"
+                )
+
+        if not recording:
+            if draft is not None and draft.recorded:
+                if draft.warnings:
+                    self.v_clip_diag_lbl.setStyleSheet("font-size: 11px; color: #FDE68A; background: transparent;")
+                    self.v_clip_diag_lbl.setText("⚠ " + "  |  ".join(draft.warnings))
+                else:
+                    self.v_clip_diag_lbl.setStyleSheet("font-size: 11px; color: #6EE7B7; background: transparent;")
+                    self.v_clip_diag_lbl.setText(
+                        f"✓ Saved {draft.line.clip_filename} (16 kHz mono 16-bit WAV • {draft.duration_sec:.2f}s • "
+                        f"final peak {draft.peak_dbfs:.1f} dBFS)"
+                    )
+            else:
+                self.v_clip_diag_lbl.setStyleSheet("font-size: 11px; color: #94A3B8; background: transparent;")
+                self.v_clip_diag_lbl.setText("Not recorded yet — press Spacebar or click ● Record when ready.")
+
     def _open_voice_folder(self) -> None:
+        self._ensure_voice_workspace_initialized()
         if self._built_voice_dir and self._built_voice_dir.exists():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._built_voice_dir.resolve())))
 

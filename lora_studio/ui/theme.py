@@ -253,6 +253,13 @@ QListWidget::item {{
 
 QListWidget::item:selected {{
     background-color: #1D3557;
+    color: {PALETTE['text_primary']};
+    border: 1px solid {PALETTE['accent']};
+}}
+
+QListWidget::item:selected:!active {{
+    background-color: #1E293B;
+    color: {PALETTE['text_primary']};
     border: 1px solid {PALETTE['accent']};
 }}
 
