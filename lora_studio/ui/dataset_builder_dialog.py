@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import array
+import re
 import sys
 import wave
 from dataclasses import dataclass
@@ -625,6 +626,9 @@ class DatasetBuilderDialog(QDialog):
         modality: Modality,
         current_model: Optional[ModelFamily] = None,
         current_preset: Optional[QualityPreset] = None,
+        project_name: str = "",
+        initial_trigger_word: str = "",
+        initial_speaker_name: str = "",
         resume_session_path: Optional[Path] = None,
         parent: QWidget | None = None,
     ) -> None:
@@ -632,6 +636,9 @@ class DatasetBuilderDialog(QDialog):
         self.modality = modality
         self.current_model = current_model
         self.current_preset = current_preset
+        self.project_name = project_name.strip()
+        self._initial_trigger_word = initial_trigger_word.strip()
+        self._initial_speaker_name = initial_speaker_name.strip()
         self.result_data: Optional[DatasetBuilderResult] = None
 
         self._blueprints = get_blueprints_for_modality(modality)
@@ -745,10 +752,40 @@ class DatasetBuilderDialog(QDialog):
         root.addLayout(footer)
 
         self._select_goal(self._selected_bp.id)
+        self._apply_project_name_defaults()
         if resume_session_path is not None and self.resume_session(Path(resume_session_path)):
             self.go_to_stage(2)
         else:
             self.go_to_stage(0)
+
+    def _apply_project_name_defaults(self) -> None:
+        """Seed Stage 3 folder, trigger word, and speaker defaults from Step 1's LoRA Name."""
+        slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", self.project_name).strip("_")
+        if not slug:
+            return
+        ds_base = default_datasets_dir()
+        if self.modality == Modality.IMAGE:
+            self.img_subject_edit.blockSignals(True)
+            self.img_subject_edit.setText(self.project_name)
+            self.img_subject_edit.blockSignals(False)
+            tw = (
+                self._initial_trigger_word
+                if (self._initial_trigger_word and self._initial_trigger_word != "ohwx_subject")
+                else suggest_trigger_word(self.project_name, self._selected_bp.default_class_word)
+            )
+            self.img_trigger_edit.setText(tw)
+            self.img_out_edit.setText(str(ds_base / slug))
+        elif self.modality == Modality.TEXT:
+            self.txt_out_edit.setText(str(ds_base / slug / f"{slug}.jsonl"))
+        elif self.modality == Modality.VOICE:
+            spk = (
+                self._initial_speaker_name
+                if (self._initial_speaker_name and self._initial_speaker_name != "custom_voice")
+                else slug
+            )
+            self.v_speaker_edit.setText(spk)
+            self.v_out_edit.setText(str(ds_base / slug))
+            self._preview_voice_script_without_disk_write()
 
     # ------------------------------------------------------------------
     # STAGE 1: PICK YOUR GOAL

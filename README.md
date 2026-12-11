@@ -2,9 +2,20 @@
 
 **A native, beginner-friendly desktop application for training Image, Text (LLM), and Voice / Audio LoRAs.**
 
-LoRA Studio replaces cryptic command-line scripts and scattered config files with a guided 4-step native desktop workflow, hardware-aware presets, plain-English explanations for every setting, dedicated dataset studios for each modality, and a live training monitor.
+LoRA Studio replaces cryptic command-line scripts and scattered config files with a **project-based native desktop studio** — opening directly into your **`Projects & Stats`** hub, followed by a guided 5-step workflow (**Project & Preset** → **Dataset & Labels** → **Tuning & Advanced** → **Train & Monitor** → **Try Your LoRA**) with hardware-aware presets and plain-English explanations for every setting.
 
-![Step 1 — Choose Modality, Base Model & Guided Preset](docs/screenshots/01_model_and_preset.png)
+![Projects & Stats — Default Landing Hub](docs/screenshots/08_projects_and_stats.png)
+
+---
+
+## Project-Based Workflow
+
+1. **`Projects & Stats` (Default Landing Hub):** Launch into an overview of all your projects, completed runs, saved dataset/voice recording sessions, and local disk storage. Click **`+ New LoRA Project`** to start fresh, **`Resume in Builder →`** on any in-progress recording/captioning session, or **`Resume / Edit`** / **`Try LoRA →`** directly on any past run card.
+2. **`1. Project & Preset`:** Name your **LoRA Project** right at the top — automatically syncing that name as the default folder, trigger word (`ohwx_<name>`), speaker label, and JSONL filename in Step 2's Guided Dataset Builder and Step 4 outputs — then pick Image, Text (LLM), or Voice/Audio, your base model, and a hardware-checked preset.
+3. **`2. Dataset & Labels`:** Drop in photos, text pairs, or voice clips — or launch the **✨ Guided Dataset Builder** (Per-Photo Coach, Text Flashcards, or Built-In Voice Recording Coach) pre-configured with your project name.
+4. **`3. Tuning & Advanced`:** Optionally customize your Base Model checkpoint, Output Folder, Hugging Face token, Checkpoint Preview Prompts, Save/Load Profile, or expand **Advanced Hyperparameters**.
+5. **`4. Train & Monitor`:** Watch live loss charts, VRAM telemetry, progress & ETA in an isolated worker (`Stop & Save` supported, 100% VRAM released on exit).
+6. **`5. Try Your LoRA`:** Compare **Base Model vs With Your LoRA** side-by-side with a strength slider right inside the app.
 
 ---
 
@@ -33,12 +44,16 @@ LoRA Studio replaces cryptic command-line scripts and scattered config files wit
   - **Voice / Audio:** Audio clip inspector (duration, sample rate, channels), inline transcript editor, `metadata.csv` import & export, clip-length checks.
 - **Plain-English Explanations Everywhere** — Every setting includes a clear subtitle and `?` tooltip; Advanced Settings stay collapsed until needed and automatically show only controls relevant to your active modality.
 - **Step 5 — Try Your LoRA Playground** — Test your trained Image (SD 1.5, SDXL, 4-bit NF4 Flux.1), Text (including 4-bit QLoRA 7B), or Voice (multi-language Whisper, SpeechT5) LoRA right inside LoRA Studio with auto-detected run `config.json` settings, deterministic **Base Model vs With Your LoRA** comparison, a **LoRA Strength slider**, **Cancel**, and GPU mutual-exclusion protection against concurrent training runs.
-- **Resumable Builder Sessions & `Projects & Stats` Dashboard** — Auto-saves Voice (`voice_session.json`), Image, and Text (`builder_session.json`) prep progress so long sessions can be paused and resumed right where you left off. Track all projects, real vs. dry-run history, best-loss scores, local disk storage (Outputs / Datasets / Hugging Face cache), compare runs side-by-side with sample previews, and reload configs or launch **Try This LoRA** in 1 click.
+- **Project-First `Projects & Stats` Landing Hub & Resumable Builder Sessions** — Opens directly to your workspace hub with a prominent **`+ New LoRA Project`** action, 1-click **`Resume in Builder →`** cards for auto-saved Voice (`voice_session.json`), Image, and Text (`builder_session.json`) prep sessions, 1-click **`Resume / Edit`** & **`Try LoRA →`** buttons on side-by-side run comparison cards, best-loss highlights, and local disk storage breakdown (Outputs / Datasets / Hugging Face cache).
 - **Isolated Packaged Worker (`python -m lora_studio.worker`) + Live Loss Curve** — Training runs in an isolated worker so stopping or finishing releases **100% of GPU VRAM**. Supports **Stop & Save**, live `tqdm` download progress streaming, Hugging Face tokens for gated models, and **Practice / Dry-Run Mode** for all three modalities.
 
 ---
 
 ## Screenshots
+
+| Step 1 — Project Name, Model & Guided Preset | Step 3 — Tuning & Advanced Settings |
+| :---: | :---: |
+| ![Step 1 Project and Preset](docs/screenshots/01_model_and_preset.png) | ![Step 3 Tuning and Advanced](docs/screenshots/03_project_settings.png) |
 
 | Step 2 (Image) — Images & Captions | Step 2 (Text / LLM) — Prompt → Response Studio |
 | :---: | :---: |
@@ -56,13 +71,9 @@ LoRA Studio replaces cryptic command-line scripts and scattered config files wit
 | :---: | :---: |
 | ![Voice Phonetic Script Plan](docs/screenshots/06e_builder_voice_plan.png) | ![Built-In Voice Recording Coach](docs/screenshots/06d_builder_voice_teleprompter.png) |
 
-| Step 3 — Context-Aware Settings | Step 5 — Try Your LoRA (Base vs LoRA) |
+| Step 5 — Try Your LoRA (Base vs LoRA) | Learn & Environment Setup |
 | :---: | :---: |
-| ![Project Settings](docs/screenshots/03_project_settings.png) | ![Try Your LoRA](docs/screenshots/07_try_your_lora.png) |
-
-| Projects & Runs Stats Dashboard | Learn & Environment Setup |
-| :---: | :---: |
-| ![Projects and Stats Dashboard](docs/screenshots/08_projects_and_stats.png) | ![Learn and Setup](docs/screenshots/05_learn_and_setup.png) |
+| ![Try Your LoRA](docs/screenshots/07_try_your_lora.png) | ![Learn and Setup](docs/screenshots/05_learn_and_setup.png) |
 
 ---
 

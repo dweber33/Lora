@@ -44,9 +44,9 @@ def test_gui_clicking_start_launches_packaged_worker_and_completes(tmp_path: Pat
         (ds_dir / f"sample_{i}.txt").write_text(f"ohwx_gui sample {i}", encoding="utf-8")
 
     win.config.output_dir = str(tmp_path / "outputs")
-    win.select_page(1)
+    win.select_page(2)
     win.dataset_page._set_folder(str(ds_dir))
-    win.select_page(3)
+    win.select_page(4)
     win.train_page.dry_run_check.setChecked(True)
     app.processEvents()
 
@@ -137,7 +137,7 @@ def test_try_your_lora_tab_dry_run_comparison():
     app = _get_app()
     win = MainWindow()
     win.show()
-    win.select_page(4)
+    win.select_page(5)
     win.test_page.dry_run_check.setChecked(True)
     win.test_page.prompt_edit.setText("ohwx_test sunny portrait")
     win.test_page.run_btn.click()
@@ -160,29 +160,33 @@ def test_main_window_multimodal_navigation_and_sync(tmp_path: Path):
     win.show()
     app.processEvents()
 
+    # Default landing screen is Projects & Stats (index 0)
+    assert win.stack.currentIndex() == 0
+
     for idx in range(7):
         win.select_page(idx)
         assert win.stack.currentIndex() == idx
 
-    # Text mode
-    win.select_page(0)
+    # Text mode (Step 1 is index 1, Step 2 is index 2, Step 3 is index 3)
+    win.select_page(1)
     win.setup_page._on_modality_clicked(Modality.TEXT.value)
     assert win.config.modality == Modality.TEXT.value
     txt_file = create_starter_text_dataset(tmp_path / "train.jsonl")
-    win.select_page(1)
+    win.select_page(2)
     win.dataset_page._set_text_file(str(txt_file))
     assert win.dataset_page.mode_stack.currentIndex() == 1
     assert win.dataset_page.text_summary.example_count == 5
 
-    # Step 3 shows Text controls + HF token field
-    win.select_page(2)
+    # Step 3 (Tuning & Advanced) shows Text controls + HF token field without duplicating LoRA Name
+    win.select_page(3)
+    assert not hasattr(win.settings_page, "project_name_edit")
     assert win.settings_page.system_prompt_block.isVisible()
     assert not win.settings_page.trigger_block.isVisible()
     win.settings_page.hf_token_edit.setText("hf_test_secret_token")
     assert win.train_page._hf_token == "hf_test_secret_token"
 
     # Voice mode
-    win.select_page(0)
+    win.select_page(1)
     win.setup_page._on_modality_clicked(Modality.VOICE.value)
     voice_dir = tmp_path / "voice"
     voice_dir.mkdir()
@@ -194,7 +198,7 @@ def test_main_window_multimodal_navigation_and_sync(tmp_path: Path):
         wf.writeframes(struct.pack("<16000h", *([0] * 16000)))
     write_transcript(wav_p, "Testing voice mode.")
 
-    win.select_page(1)
+    win.select_page(2)
     win.dataset_page._set_voice_folder(str(voice_dir))
     assert win.dataset_page.mode_stack.currentIndex() == 2
     assert win.dataset_page.voice_summary.clip_count == 1
@@ -238,7 +242,7 @@ def test_try_it_flux_kwargs_run_config_autodetect_4bit_and_gpu_lock(tmp_path: Pa
     win.setup_page._on_model_clicked(ModelFamily.SD15.value)
     assert win.config.model_family == ModelFamily.SD15.value
 
-    win.select_page(4)
+    win.select_page(5)
     win.test_page.set_lora_path(str(flux_file))
     req_flux = win.test_page.build_inference_request(tmp_path / "out1")
     assert req_flux.model_family == ModelFamily.FLUX.value

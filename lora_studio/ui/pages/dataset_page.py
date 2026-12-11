@@ -36,6 +36,7 @@ from lora_studio.core.dataset import (
     scan_dataset,
     write_caption,
 )
+from lora_studio.core.dataset_builder import default_datasets_dir
 from lora_studio.core.presets import Modality
 from lora_studio.core.text_dataset import (
     TextDatasetSummary,
@@ -150,7 +151,7 @@ class DatasetPage(QWidget):
 
         footer = QHBoxLayout()
         footer.addStretch()
-        next_btn = QPushButton("Next: Review Settings →")
+        next_btn = QPushButton("Next: Tuning && Advanced →")
         next_btn.setObjectName("PrimaryButton")
         next_btn.clicked.connect(self.next_requested.emit)
         footer.addWidget(next_btn)
@@ -544,12 +545,22 @@ class DatasetPage(QWidget):
             self.config.get_modality(),
             current_model=self.config.get_model_family(),
             current_preset=self.config.get_preset(),
+            project_name=self.config.project_name,
+            initial_trigger_word=self.config.trigger_word,
+            initial_speaker_name=self.config.speaker_name,
             resume_session_path=resume_session_path,
             parent=self,
         )
         if dlg.exec() != DatasetBuilderDialog.DialogCode.Accepted or dlg.result_data is None:
             return
         self.apply_builder_result(dlg.result_data)
+
+    def sync_trigger_display(self) -> None:
+        """Lightweight UI sync when Step 1 updates LoRA Name / trigger without re-scanning images on disk."""
+        if self.trigger_edit.text() != self.config.trigger_word:
+            self.trigger_edit.blockSignals(True)
+            self.trigger_edit.setText(self.config.trigger_word)
+            self.trigger_edit.blockSignals(False)
 
     def apply_builder_result(self, res) -> None:
         if res.apply_recommended_preset and res.recommended_model and res.recommended_preset:
@@ -764,7 +775,8 @@ class DatasetPage(QWidget):
             self._set_text_file(path)
 
     def _create_starter_text(self) -> None:
-        default_file = Path.cwd() / "datasets" / "my_text_dataset.jsonl"
+        slug = self.config.safe_project_slug()
+        default_file = default_datasets_dir() / slug / f"{slug}.jsonl"
         path, _ = QFileDialog.getSaveFileName(
             self, "Create Starter JSONL Dataset", str(default_file), "JSON Lines (*.jsonl)"
         )

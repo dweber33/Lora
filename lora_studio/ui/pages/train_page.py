@@ -300,12 +300,15 @@ class TrainPage(QWidget):
                 f"<span style='color:#FCA5A5;'><b>Action needed:</b> {first.message} {first.suggestion}</span>"
             )
             self.fix_btn.setVisible(True)
-            if first.field == "dataset_dir":
-                self.fix_btn.setText("Go to Step 2 (Dataset)")
+            if first.field == "project_name":
+                self.fix_btn.setText("Go to Step 1 (Project Name)")
                 self._fix_target_page = 1
-            else:
-                self.fix_btn.setText("Go to Step 3 (Settings)")
+            elif first.field == "dataset_dir":
+                self.fix_btn.setText("Go to Step 2 (Dataset)")
                 self._fix_target_page = 2
+            else:
+                self.fix_btn.setText("Go to Step 3 (Tuning)")
+                self._fix_target_page = 3
             self.start_btn.setEnabled(False)
         elif missing_pkgs:
             self._set_banner_style("WarningBanner")
@@ -324,11 +327,11 @@ class TrainPage(QWidget):
             self.preflight_text.setText(
                 f"{summary_line}<br/>"
                 f"<span style='color:#FDE68A;'><b>Gated model notice:</b> {mspec.short_name} requires a Hugging Face token. "
-                "Enter one on Step 3 (Project Settings) or run <code>hf auth login</code>.</span>"
+                "Enter one on Step 3 (Tuning & Advanced) or run <code>hf auth login</code>.</span>"
             )
             self.fix_btn.setVisible(True)
             self.fix_btn.setText("Enter HF Token")
-            self._fix_target_page = 2
+            self._fix_target_page = 3
             self.start_btn.setEnabled(not self.is_running())
         elif warnings:
             self._set_banner_style("WarningBanner")

@@ -446,7 +446,7 @@ def test_projects_dashboard_gui_filter_comparison_load_config_and_try_lora(tmp_p
 
     # Patch default roots inside project_tracker via ProjectsPage._collect_roots for clean isolation
     win.projects_page._collect_roots = lambda: ([out_root], [ds_root])  # type: ignore[method-assign]
-    win.select_page(5)
+    assert win.stack.currentIndex() == 0  # Opens directly on Projects & Stats
     snap = win.projects_page.refresh_sync()
     app.processEvents()
 
@@ -465,32 +465,120 @@ def test_projects_dashboard_gui_filter_comparison_load_config_and_try_lora(tmp_p
     win.projects_page.runs_table.selectRow(0)
     win.projects_page.load_cfg_btn.click()
     app.processEvents()
-    assert win.stack.currentIndex() == 2  # Jumped to Step 3 Settings!
+    assert win.stack.currentIndex() == 3  # Jumped to Step 3 Tuning & Advanced!
     assert win.config.project_name == "flux_portrait"
     assert win.config.model_family == ModelFamily.FLUX.value
     assert win.config.lora_rank == 16
 
-    # Go back to Projects & Stats, filter to Text, click 'Try This LoRA ->' -> preloads Qwen 7B adapter in Step 5!
-    win.select_page(5)
+    # Go back to Projects & Stats (index 0), filter to Text, click 'Try This LoRA ->' -> preloads Qwen 7B adapter in Step 5!
+    win.select_page(0)
     win.projects_page.refresh_sync()
     win.projects_page.set_modality_filter("text")
     assert win.projects_page.runs_table.rowCount() == 1
     win.projects_page.runs_table.selectRow(0)
     win.projects_page.try_lora_btn.click()
     app.processEvents()
-    assert win.stack.currentIndex() == 4  # Jumped to Step 5 Try Your LoRA!
+    assert win.stack.currentIndex() == 5  # Jumped to Step 5 Try Your LoRA!
     assert "espresso_llm" in win.test_page.lora_path_edit.text()
     req = win.test_page.build_inference_request(tmp_path / "infer_check")
     assert req.model_family == ModelFamily.QWEN25_7B.value
     assert req.use_4bit is True
 
     # Test Delete Run with mocked confirmation
-    win.select_page(5)
+    win.select_page(0)
     win.projects_page.refresh_sync()
     win.projects_page.set_modality_filter("voice")
     assert win.projects_page.runs_table.rowCount() == 1
     monkeypatch.setattr(QMessageBox, "question", lambda *args, **kwargs: QMessageBox.StandardButton.Yes)
     win.projects_page.delete_run_btn.click()
     assert not (out_root / "narrator_voice" / "run_20261211_020000").exists()
+
+    win.close()
+
+
+def test_startup_landing_new_project_and_project_name_sync(tmp_path: Path):
+    """Verify v0.10.0 studio flow: Projects landing -> + New LoRA Project -> Step 1 name sync -> Builder & Outputs."""
+    app = _get_app()
+    win = MainWindow()
+    win.show()
+    app.processEvents()
+
+    # 1. Opens directly on Projects & Stats (top of sidebar, stack index 0)
+    assert win.stack.currentIndex() == 0
+    assert win.projects_page.new_project_btn.isEnabled()
+
+    # Dirty existing state first, then click "+ New LoRA Project" -> clean reset & jump to Step 1 (index 1)
+    custom_out = str(tmp_path / "my_outputs")
+    win.config.output_dir = custom_out
+    win.config.dataset_dir = str(tmp_path / "old_dataset")
+    win.config.project_name = "old_experiment"
+    win.projects_page.new_project_btn.click()
+    app.processEvents()
+
+    assert win.stack.currentIndex() == 1
+    assert win.config.dataset_dir == ""
+    assert win.config.output_dir == custom_out
+    assert win.config.project_name == "new_lora_project"
+
+    # 2. Naming the project on Step 1 auto-syncs trigger, speaker, Step 2/3/4, and Dataset Builder defaults
+    win.setup_page.project_name_edit.setText("daniel_portrait")
+    app.processEvents()
+    assert win.config.project_name == "daniel_portrait"
+    assert win.config.trigger_word == "ohwx_daniel_portrait"
+    assert win.config.speaker_name == "daniel_portrait"
+    assert win.dataset_page.trigger_edit.text() == "ohwx_daniel_portrait"
+    assert win.settings_page.trigger_word_edit.text() == "ohwx_daniel_portrait"
+    assert "daniel_portrait" in win.settings_page.preset_summary_label.text()
+    assert win.config.project_output_path().name == "daniel_portrait"
+
+    # Guided Dataset Builder inherits project name as default folder / trigger / speaker across all 3 modalities
+    dlg_img = DatasetBuilderDialog(
+        Modality.IMAGE,
+        current_model=ModelFamily.FLUX,
+        project_name=win.config.project_name,
+        initial_trigger_word=win.config.trigger_word,
+    )
+    assert dlg_img.img_subject_edit.text() == "daniel_portrait"
+    assert dlg_img.img_trigger_edit.text() == "ohwx_daniel_portrait"
+    assert Path(dlg_img.img_out_edit.text()).name == "daniel_portrait"
+    dlg_img.close()
+
+    dlg_txt = DatasetBuilderDialog(
+        Modality.TEXT,
+        current_model=ModelFamily.QWEN25_3B,
+        project_name="espresso_coach",
+    )
+    txt_out = Path(dlg_txt.txt_out_edit.text())
+    assert txt_out.name == "espresso_coach.jsonl"
+    assert txt_out.parent.name == "espresso_coach"
+    dlg_txt.close()
+
+    dlg_voice = DatasetBuilderDialog(
+        Modality.VOICE,
+        current_model=ModelFamily.SPEECHT5_TTS,
+        project_name="narrator_voice",
+        initial_speaker_name="narrator_voice",
+    )
+    assert dlg_voice.v_speaker_edit.text() == "narrator_voice"
+    assert Path(dlg_voice.v_out_edit.text()).name == "narrator_voice"
+    assert "narrator_voice_001.wav" in dlg_voice.tp_filename_lbl.text()
+    dlg_voice.close()
+
+    # 3. Custom trigger edited on Step 3 is preserved if user later renames project on Step 1
+    win.select_page(3)
+    win.settings_page.trigger_word_edit.setText("sks_custom_face")
+    app.processEvents()
+    win.select_page(1)
+    win.setup_page.project_name_edit.setText("daniel_portrait_v2")
+    app.processEvents()
+    assert win.config.project_name == "daniel_portrait_v2"
+    assert win.config.trigger_word == "sks_custom_face"
+
+    # 4. Empty project name on Step 4 preflight directs Fix button straight back to Step 1
+    win.setup_page.project_name_edit.setText("")
+    win.select_page(4)
+    app.processEvents()
+    assert win.train_page._fix_target_page == 1
+    assert "Step 1" in win.train_page.fix_btn.text()
 
     win.close()

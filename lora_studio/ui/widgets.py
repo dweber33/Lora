@@ -50,9 +50,10 @@ class SelectableCard(QFrame):
         self._selected = False
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.setMinimumWidth(240)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setContentsMargins(15, 12, 15, 12)
         layout.setSpacing(6)
 
         header = QVBoxLayout()
@@ -85,15 +86,19 @@ class SelectableCard(QFrame):
 
         self.body_label = QLabel(body)
         self.body_label.setWordWrap(True)
+        self.body_label.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        self.body_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.MinimumExpanding)
         self.body_label.setStyleSheet(f"font-size: 12px; color: {PALETTE['text_secondary']}; background: transparent;")
-        layout.addWidget(self.body_label)
+        wrapped_h = self.body_label.heightForWidth(250)
+        if wrapped_h > 0:
+            self.body_label.setMinimumHeight(wrapped_h)
+        layout.addWidget(self.body_label, 1)
 
         if footer:
-            layout.addStretch()
             self.footer_label = QLabel(footer)
             self.footer_label.setWordWrap(True)
             self.footer_label.setStyleSheet(
-                "font-size: 11px; color: #93C5FD; background: transparent; padding-top: 4px;"
+                "font-size: 11px; color: #93C5FD; background: transparent; padding-top: 6px;"
             )
             layout.addWidget(self.footer_label)
         else:
@@ -133,8 +138,9 @@ class MetricCard(QFrame):
     def __init__(self, label: str, value: str = "—", subtext: str = "", parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("Card")
+        self.setMinimumHeight(88)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setContentsMargins(14, 10, 14, 12)
         layout.setSpacing(3)
 
         self.caption_label = QLabel(label)

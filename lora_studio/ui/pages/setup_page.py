@@ -1,4 +1,4 @@
-"""Step 1: Choose Modality (Image / Text / Voice), Base Model, and Guided Preset."""
+"""Step 1: Project Name, Modality (Image / Text / Voice), Base Model, and Guided Preset."""
 
 from __future__ import annotations
 
@@ -9,13 +9,15 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
     QWidget,
 )
 
-from lora_studio.core.config import TrainingConfig
+from lora_studio.core.config import FIELD_EXPLANATIONS, TrainingConfig
+from lora_studio.core.dataset_builder import default_datasets_dir, suggest_trigger_word
 from lora_studio.core.presets import (
     MODALITY_SPECS,
     PRESET_SPECS,
@@ -35,8 +37,9 @@ from lora_studio.ui.widgets import SelectableCard
 
 
 class SetupPage(QWidget):
-    """Step 1: Multi-modal selector (Image / Text / Voice), model picker, and guided presets."""
+    """Step 1: Project name, multi-modal selector (Image / Text / Voice), model picker, and guided presets."""
 
+    project_name_changed = Signal()
     preset_applied = Signal()
     next_requested = Signal()
 
@@ -48,6 +51,9 @@ class SetupPage(QWidget):
         self._model_cards: Dict[ModelFamily, SelectableCard] = {}
         self._preset_cards: Dict[QualityPreset, SelectableCard] = {}
         self._rendered_modality: Modality | None = None
+        self._syncing_name: bool = False
+        self._last_auto_trigger: str = config.trigger_word
+        self._last_auto_speaker: str = config.speaker_name
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -61,23 +67,66 @@ class SetupPage(QWidget):
         scroll.setWidget(container)
         layout = QVBoxLayout(container)
         layout.setContentsMargins(28, 22, 28, 28)
-        layout.setSpacing(16)
+        layout.setSpacing(14)
 
         # Header
-        title = QLabel("Step 1 — Choose What to Train & Guided Preset")
+        title = QLabel("Step 1 — Project Name, Model & Guided Preset")
         title.setObjectName("PageTitle")
         layout.addWidget(title)
 
         subtitle = QLabel(
-            "Pick whether you're training an Image, Text (LLM), or Voice/Audio LoRA, select a base model, "
-            "and choose a preset. LoRA Studio adapts every step and setting automatically."
+            "Name your LoRA project upfront, choose Image, Text (LLM), or Voice/Audio, select a base model, "
+            "and pick a preset. Your project name automatically syncs to Step 2's Dataset Builder and Step 4 outputs."
         )
         subtitle.setObjectName("PageSubtitle")
         subtitle.setWordWrap(True)
         layout.addWidget(subtitle)
 
-        # 1. Modality selector
-        mod_heading = QLabel("1. What Kind of LoRA Are You Training?")
+        # 1. Project Name Card (upfront naming synced to Builder + Outputs)
+        name_heading = QLabel("1. Name Your LoRA Project")
+        name_heading.setObjectName("SectionTitle")
+        layout.addWidget(name_heading)
+
+        name_card = QFrame()
+        name_card.setObjectName("Card")
+        name_lay = QVBoxLayout(name_card)
+        name_lay.setContentsMargins(16, 12, 16, 12)
+        name_lay.setSpacing(6)
+
+        exp = FIELD_EXPLANATIONS["project_name"]
+        name_row = QHBoxLayout()
+        name_row.setSpacing(10)
+
+        name_lbl = QLabel("LoRA Name:")
+        name_lbl.setStyleSheet("font-size: 13px; font-weight: 700; color: #F1F5F9; background: transparent;")
+        name_row.addWidget(name_lbl)
+
+        info_badge = QLabel("?")
+        info_badge.setFixedSize(18, 18)
+        info_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        info_badge.setStyleSheet(
+            "background-color: #1E3A5F; color: #93C5FD; border-radius: 9px; "
+            "font-size: 11px; font-weight: 700;"
+        )
+        info_badge.setToolTip(f"{exp.plain_english}\n\nTip: {exp.tip}")
+        name_row.addWidget(info_badge)
+
+        self.project_name_edit = QLineEdit()
+        self.project_name_edit.setPlaceholderText("e.g. daniel_portrait, espresso_coach, narrator_voice")
+        self.project_name_edit.setToolTip(f"{exp.plain_english}\n\nTip: {exp.tip}")
+        self.project_name_edit.textChanged.connect(self._on_project_name_edited)
+        name_row.addWidget(self.project_name_edit, 1)
+        name_lay.addLayout(name_row)
+
+        self.project_sync_preview = QLabel()
+        self.project_sync_preview.setWordWrap(True)
+        self.project_sync_preview.setStyleSheet("font-size: 11px; color: #93C5FD; background: transparent;")
+        name_lay.addWidget(self.project_sync_preview)
+
+        layout.addWidget(name_card)
+
+        # 2. Modality selector
+        mod_heading = QLabel("2. What Kind of LoRA Are You Training?")
         mod_heading.setObjectName("SectionTitle")
         layout.addWidget(mod_heading)
 
@@ -98,8 +147,8 @@ class SetupPage(QWidget):
             mod_row.addWidget(card, 1)
         layout.addLayout(mod_row)
 
-        # 2. Model family section (dynamically populated per modality)
-        self.model_heading = QLabel("2. Choose Your Base Model")
+        # 3. Model family section (dynamically populated per modality)
+        self.model_heading = QLabel("3. Choose Your Base Model")
         self.model_heading.setObjectName("SectionTitle")
         layout.addWidget(self.model_heading)
 
@@ -107,8 +156,8 @@ class SetupPage(QWidget):
         self.model_row.setSpacing(12)
         layout.addLayout(self.model_row)
 
-        # 3. Preset section
-        preset_heading = QLabel("3. Choose Your Guided Preset")
+        # 4. Preset section
+        preset_heading = QLabel("4. Choose Your Guided Preset")
         preset_heading.setObjectName("SectionTitle")
         layout.addWidget(preset_heading)
 
@@ -165,15 +214,69 @@ class SetupPage(QWidget):
 
         self.refresh_from_config()
 
+    def focus_project_name(self) -> None:
+        self.project_name_edit.setFocus()
+        self.project_name_edit.selectAll()
+
+    def reset_auto_sync_tracking(self) -> None:
+        self._last_auto_trigger = self.config.trigger_word
+        self._last_auto_speaker = self.config.speaker_name
+
+    def _on_project_name_edited(self, raw_text: str) -> None:
+        if self._syncing_name:
+            return
+        cleaned = raw_text.strip()
+        self.config.project_name = cleaned
+        slug = self.config.safe_project_slug()
+        auto_trigger = suggest_trigger_word(cleaned, "subject") if cleaned else "ohwx_subject"
+        auto_speaker = slug if cleaned else "custom_voice"
+
+        if self.config.trigger_word in ("", "ohwx_subject", "ohwx_new_lora_project", self._last_auto_trigger):
+            self.config.trigger_word = auto_trigger
+            self._last_auto_trigger = auto_trigger
+        if self.config.speaker_name in ("", "custom_voice", "new_lora_project", self._last_auto_speaker):
+            self.config.speaker_name = auto_speaker
+            self._last_auto_speaker = auto_speaker
+
+        self._update_project_sync_preview()
+        self.project_name_changed.emit()
+
+    def _update_project_sync_preview(self) -> None:
+        if not self.config.project_name.strip():
+            self.project_sync_preview.setStyleSheet("font-size: 11px; color: #FDE68A; background: transparent;")
+            self.project_sync_preview.setText(
+                "Enter a short LoRA Name — used as the default Dataset Builder folder, trigger/speaker name, and Step 4 output folder."
+            )
+            return
+        slug = self.config.safe_project_slug()
+        ds_base = default_datasets_dir()
+        out_path = self.config.project_output_path()
+        mod = self.config.get_modality()
+        self.project_sync_preview.setStyleSheet("font-size: 11px; color: #93C5FD; background: transparent;")
+        if mod == Modality.IMAGE:
+            self.project_sync_preview.setText(
+                f"Auto-synced → Trigger: {self.config.trigger_word}  •  Builder Folder: {ds_base / slug}  •  Outputs: {out_path}"
+            )
+        elif mod == Modality.TEXT:
+            self.project_sync_preview.setText(
+                f"Auto-synced → Builder File: {ds_base / slug / (slug + '.jsonl')}  •  Outputs: {out_path}"
+            )
+        else:
+            self.project_sync_preview.setText(
+                f"Auto-synced → Speaker: {self.config.speaker_name}  •  Builder Folder: {ds_base / slug}  •  Outputs: {out_path}"
+            )
+
     def _rebuild_model_cards(self, modality: Modality) -> None:
         while self.model_row.count():
             child = self.model_row.takeAt(0)
             if child.widget():
-                child.widget().deleteLater()
+                w = child.widget()
+                w.setParent(None)
+                w.deleteLater()
         self._model_cards.clear()
 
         mod_spec = get_modality_spec(modality)
-        self.model_heading.setText(f"2. Choose Your {mod_spec.short_name} Base Model")
+        self.model_heading.setText(f"3. Choose Your {mod_spec.short_name} Base Model")
         for spec in get_models_for_modality(modality):
             card = SelectableCard(
                 key=spec.id.value,
@@ -216,6 +319,12 @@ class SetupPage(QWidget):
         current_mod = self.config.get_modality()
         current_model = self.config.get_model_family()
         current_preset = self.config.get_preset()
+
+        if self.project_name_edit.text() != self.config.project_name:
+            self._syncing_name = True
+            self.project_name_edit.setText(self.config.project_name)
+            self._syncing_name = False
+        self._update_project_sync_preview()
 
         if self._rendered_modality != current_mod:
             self._rebuild_model_cards(current_mod)

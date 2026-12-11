@@ -2,6 +2,24 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.10.0] — 2026-12-11
+
+### Changed
+- **Project-Based Desktop Startup Flow (`lora_studio/ui/main_window.py`, `lora_studio/ui/pages/projects_page.py`):**
+  - Promoted **`Projects & Stats`** to the top of the sidebar under **`WORKSPACE`** as the default landing screen when LoRA Studio opens (stack index `0`, aligning Steps 1–5 cleanly with indices `1..5`).
+  - Added a prominent **`+ New LoRA Project`** primary action in the header (plus an empty-state quick-start CTA) that resets to a clean new project while preserving your Output Folder, jumps straight to Step 1, and focuses `LoRA Name`.
+  - Added 1-click **`Resume / Edit`** and **`Try LoRA →`** buttons directly on each run card inside the side-by-side comparison panel, alongside the 1-click **`Resume in Builder →`** cards for in-progress Voice, Image, and Text dataset sessions.
+  - Hardened background dashboard scanner shutdown (`_retired_workers`) so rapid sync/async transitions never leave orphaned QThreads.
+- **Upfront Project Naming & Auto-Sync on Step 1 (`lora_studio/ui/pages/setup_page.py`, `lora_studio/ui/pages/dataset_page.py`, `lora_studio/ui/dataset_builder_dialog.py`):**
+  - Moved **`LoRA Name`** right to the top of **Step 1 (`1. Project & Preset`)** with a live auto-sync preview showing derived trigger word (`ohwx_<slug>`), speaker label, Guided Dataset Builder folder/JSONL path, and Step 4 output folder.
+  - Automatically propagates Step 1's `LoRA Name` into Step 2's Guided Dataset Builder across all three modalities (Image subject/trigger/folder, Text JSONL path, Voice speaker/folder/teleprompter clip prefix) while preserving any manually customized trigger or speaker values.
+- **Streamlined Step 3 (`3. Tuning & Advanced`) & Preflight Fix Targets (`lora_studio/ui/pages/settings_page.py`, `lora_studio/ui/pages/train_page.py`):**
+  - Focused Step 3 on Base Model override, Output Folder, Hugging Face Token, Checkpoint Preview Prompts, Save/Load Profile, and collapsible Advanced Hyperparameters (removing duplicate `LoRA Name`).
+  - Updated Step 4 preflight quick-fix buttons to route missing `LoRA Name` straight to Step 1, missing dataset to Step 2, and tuning/HF token issues to Step 3.
+- **UI Polish (`lora_studio/ui/widgets.py`, `lora_studio/ui/pages/dataset_page.py`, `lora_studio/ui/pages/settings_page.py`):**
+  - Fixed Qt mnemonic ampersands (`&` → `&&`) on Next buttons, improved wrapped body height calculation on `SelectableCard` (preventing text clipping on long model notes like Flux.1), and refined compact `MetricCard` / side-by-side comparison card layouts.
+- **Tests & Docs:** Updated navigation indices across `tests/test_gui_smoke.py` and `tests/test_projects_and_sessions.py`, added `test_startup_landing_new_project_and_project_name_sync` (**56 total tests**: 53 passing locally + 3 real CPU ML tests running in CI), refreshed screenshots, and updated `README.md`.
+
 ## [0.9.0] — 2026-12-11
 
 ### Added

@@ -1,4 +1,4 @@
-"""Step 3: Context-aware Project & Advanced Settings with plain-English explanations."""
+"""Step 3: Tuning & Advanced Settings — Base Model override, Output Folder, HF Token, Previews, Profiles & Hyperparameters."""
 
 from __future__ import annotations
 
@@ -67,7 +67,7 @@ def _explained_block(field_key: str, widget: QWidget) -> QWidget:
 
 
 class SettingsPage(QWidget):
-    """Step 3: Friendly project settings that adapt cleanly to Image, Text, and Voice."""
+    """Step 3: Tuning & Advanced settings adapting cleanly to Image, Text, and Voice."""
 
     config_changed = Signal()
     config_loaded = Signal()
@@ -96,13 +96,13 @@ class SettingsPage(QWidget):
         # Header + Save/Load project buttons
         header_row = QHBoxLayout()
         header_col = QVBoxLayout()
-        title = QLabel("Step 3 — Project & Training Settings")
+        title = QLabel("Step 3 — Tuning & Advanced Settings")
         title.setObjectName("PageTitle")
         header_col.addWidget(title)
 
         subtitle = QLabel(
-            "Name your LoRA and confirm where it will be saved. Settings automatically match your chosen modality; "
-            "hover any '?' icon for a plain-English explanation."
+            "Customize your base checkpoint, output folder, Hugging Face token, preview prompts, and hyperparameters. "
+            "Your LoRA Name is configured on Step 1; hover any '?' icon for a plain-English explanation."
         )
         subtitle.setObjectName("PageSubtitle")
         subtitle.setWordWrap(True)
@@ -120,7 +120,7 @@ class SettingsPage(QWidget):
         header_row.addWidget(save_btn)
         layout.addLayout(header_row)
 
-        # Card 1: Project Basics
+        # Card 1: Core Overrides & Modality Tuning
         basics_card = QFrame()
         basics_card.setObjectName("Card")
         basics_layout = QGridLayout(basics_card)
@@ -128,25 +128,21 @@ class SettingsPage(QWidget):
         basics_layout.setHorizontalSpacing(18)
         basics_layout.setVerticalSpacing(10)
 
-        self.project_name_edit = QLineEdit()
-        self.project_name_edit.textChanged.connect(self._write_back)
-        basics_layout.addWidget(_explained_block("project_name", self.project_name_edit), 0, 0)
-
-        # Modality-specific companion field in slot (0, 1)
+        # Row 0: Modality-specific companion tuning field (full width)
         self.trigger_word_edit = QLineEdit()
         self.trigger_word_edit.textChanged.connect(self._write_back)
         self.trigger_block = _explained_block("trigger_word", self.trigger_word_edit)
-        basics_layout.addWidget(self.trigger_block, 0, 1)
+        basics_layout.addWidget(self.trigger_block, 0, 0, 1, 2)
 
         self.system_prompt_edit = QLineEdit()
         self.system_prompt_edit.textChanged.connect(self._write_back)
         self.system_prompt_block = _explained_block("system_prompt", self.system_prompt_edit)
-        basics_layout.addWidget(self.system_prompt_block, 0, 1)
+        basics_layout.addWidget(self.system_prompt_block, 0, 0, 1, 2)
 
         self.speaker_name_edit = QLineEdit()
         self.speaker_name_edit.textChanged.connect(self._write_back)
         self.speaker_block = _explained_block("speaker_name", self.speaker_name_edit)
-        basics_layout.addWidget(self.speaker_block, 0, 1)
+        basics_layout.addWidget(self.speaker_block, 0, 0, 1, 2)
 
         # Base model row with local checkpoint picker
         base_wrap = QWidget()
@@ -384,7 +380,7 @@ class SettingsPage(QWidget):
         # Footer action
         footer = QHBoxLayout()
         footer.addStretch()
-        next_btn = QPushButton("Next: Train & Monitor →")
+        next_btn = QPushButton("Next: Train && Monitor →")
         next_btn.setObjectName("PrimaryButton")
         next_btn.clicked.connect(self.next_requested.emit)
         footer.addWidget(next_btn)
@@ -422,7 +418,6 @@ class SettingsPage(QWidget):
             self.flip_check.setVisible(is_img)
             self.qlora_check.setVisible(is_txt or get_model_spec(self.config.get_model_family()).supports_qlora)
 
-            self.project_name_edit.setText(self.config.project_name)
             self.trigger_word_edit.setText(self.config.trigger_word)
             self.system_prompt_edit.setText(self.config.system_prompt)
             self.speaker_name_edit.setText(self.config.speaker_name)
@@ -473,7 +468,8 @@ class SettingsPage(QWidget):
         else:
             extra = f"{self.config.sample_rate} Hz • max {self.config.max_audio_seconds}s"
         self.preset_summary_label.setText(
-            f"<b>Preset Active ({mod_spec.name}):</b> {mspec.short_name} — {pspec.name}<br/>"
+            f"<b>Project:</b> {self.config.project_name or '(unnamed)'}  •  "
+            f"<b>Preset ({mod_spec.name}):</b> {mspec.short_name} — {pspec.name}<br/>"
             f"Rank {self.config.lora_rank} • Alpha {self.config.lora_alpha} • "
             f"LR {self.config.learning_rate:.1e} • {self.config.epochs} Epochs • "
             f"{extra} • {self.config.mixed_precision.upper()}"
@@ -482,7 +478,6 @@ class SettingsPage(QWidget):
     def _write_back(self) -> None:
         if self._syncing:
             return
-        self.config.project_name = self.project_name_edit.text().strip()
         self.config.trigger_word = self.trigger_word_edit.text().strip()
         self.config.system_prompt = self.system_prompt_edit.text().strip()
         self.config.speaker_name = self.speaker_name_edit.text().strip()
