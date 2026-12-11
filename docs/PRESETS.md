@@ -24,16 +24,16 @@ LoRA Studio includes **27 curated recipes** across **3 modalities** (Image, Text
 | Epochs | 8 | 12 | 16 |
 | Precision / Est. VRAM | `bf16` / ~10.5 GB | `bf16` / ~12.0 GB | `bf16` / ~13.5 GB |
 
-### Flux.1 (`flux`) — `black-forest-labs/FLUX.1-dev` *(24+ GB GPU & HF Token)*
+### Flux.1 (`flux`) — `black-forest-labs/FLUX.1-dev` *(12–16 GB GPU with 4-Bit NF4 • HF Token)*
 | Setting | Beginner | Balanced | High Quality |
 | :--- | :---: | :---: | :---: |
 | Resolution | 768px | 1024px | 1024px |
 | Rank / Alpha | 8 / 8 | 16 / 16 | 32 / 16 |
 | Learning Rate | `1.0e-4` | `1.0e-4` | `8.0e-5` |
 | Epochs | 6 | 10 | 14 |
-| Precision / Est. VRAM | `bf16` / ~24.0 GB | `bf16` / ~26.0 GB | `bf16` / ~28.0 GB |
+| 4-Bit NF4 / Est. VRAM | **ON** / ~11.5 GB | **ON** / ~13.5 GB | **ON** / ~14.8 GB |
 
-> Text embeddings are pre-cached and T5-XXL is unloaded before placing the Flux transformer on GPU, but full bf16 Flux training still requires a 24 GB+ GPU.
+> LoRA Studio trains Flux in 3 low-VRAM stages: (1) pre-cache VAE image latents & unload VAE, (2) pre-cache CLIP + 4-bit T5-XXL text embeddings & unload encoders, (3) train LoRA adapters on a **4-bit NF4 quantized Flux transformer** (`bitsandbytes`). Unchecking 4-Bit NF4 in Step 3 switches to full `bf16` (~24–28 GB VRAM). Finished LoRAs are saved as standard full-precision `.safetensors` files.
 
 ---
 

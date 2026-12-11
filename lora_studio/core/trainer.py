@@ -702,30 +702,107 @@ def _run_image_training(
             sample_fn = _sample_sdxl
 
     elif model_family == ModelFamily.FLUX:
-        from diffusers import FluxPipeline
+        from diffusers import AutoencoderKL, FluxPipeline, FluxTransformer2DModel
+        from transformers import CLIPTextModel, CLIPTokenizer, T5EncoderModel, T5TokenizerFast
 
-        pipe = FluxPipeline.from_pretrained(base_source, torch_dtype=weight_dtype)
-        # Pre-cache text embeddings and unload T5-XXL + CLIP before placing Flux Transformer on GPU!
-        emit_event("stage", stage="Pre-caching Flux text embeddings & unloading T5-XXL...")
-        pipe.text_encoder.to(device, dtype=weight_dtype)
-        pipe.text_encoder_2.to(device, dtype=weight_dtype)
-        cached_prompts: Dict[int, Tuple[Any, Any, Any]] = {}
+        if config.use_4bit_qlora and device.type != "cuda":
+            emit_event(
+                "error",
+                message="4-Bit NF4 Flux quantization requires an NVIDIA CUDA GPU.",
+            )
+            return 2
+
+        # --- Stage 1/3: Pre-cache VAE latents, then unload VAE completely ---
+        emit_event("stage", stage="Flux Stage 1/3: Pre-caching VAE image latents...")
+        vae = AutoencoderKL.from_pretrained(base_source, subfolder="vae", torch_dtype=weight_dtype).to(device)
+        vae.requires_grad_(False)
+        scaling = getattr(vae.config, "scaling_factor", 0.3611)
+        shift = getattr(vae.config, "shift_factor", 0.1159) or 0.0
+        cached_latents: Dict[int, Any] = {}
+        cached_latents_flipped: Dict[int, Any] = {}
         with torch.no_grad():
-            for idx, item in enumerate(ds_summary.items):
-                cap = item.caption.strip() or config.trigger_word or "photo"
-                p_emb, pool_emb, t_ids = pipe.encode_prompt(prompt=[cap], prompt_2=[cap], device=device)
-                cached_prompts[idx] = (p_emb.cpu(), pool_emb.cpu(), t_ids.cpu())
-
-        pipe.text_encoder.to("cpu")
-        pipe.text_encoder_2.to("cpu")
-        del pipe.text_encoder, pipe.text_encoder_2
+            for idx in range(len(dataset)):
+                pv = dataset[idx]["pixel_values"].unsqueeze(0).to(device, dtype=vae.dtype)
+                lat = ((vae.encode(pv).latent_dist.sample() - shift) * scaling).to(dtype=weight_dtype).cpu()
+                cached_latents[idx] = lat
+                if config.random_flip:
+                    pv_f = torch.flip(pv, dims=[-1])
+                    lat_f = ((vae.encode(pv_f).latent_dist.sample() - shift) * scaling).to(dtype=weight_dtype).cpu()
+                    cached_latents_flipped[idx] = lat_f
+        del vae
         gc.collect()
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
-        vae = pipe.vae.to(device, dtype=weight_dtype)
-        transformer = pipe.transformer.to(device, dtype=weight_dtype)
-        vae.requires_grad_(False)
+        # --- Stage 2/3: Pre-cache CLIP + T5-XXL embeddings (4-bit T5 when QLoRA ON), then unload ---
+        emit_event("stage", stage="Flux Stage 2/3: Pre-caching CLIP & T5-XXL text embeddings...")
+        clip_tok = CLIPTokenizer.from_pretrained(base_source, subfolder="tokenizer")
+        clip_enc = CLIPTextModel.from_pretrained(base_source, subfolder="text_encoder", torch_dtype=weight_dtype).to(device)
+        clip_enc.requires_grad_(False)
+
+        t5_tok = T5TokenizerFast.from_pretrained(base_source, subfolder="tokenizer_2")
+        t5_kwargs: Dict[str, Any] = {"torch_dtype": weight_dtype}
+        if config.use_4bit_qlora:
+            from transformers import BitsAndBytesConfig as TransformersBnBConfig
+
+            __import__("bitsandbytes")
+            t5_kwargs["quantization_config"] = TransformersBnBConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_compute_dtype=weight_dtype,
+            )
+            t5_kwargs["device_map"] = "auto"
+        t5_enc = T5EncoderModel.from_pretrained(base_source, subfolder="text_encoder_2", **t5_kwargs)
+        if not config.use_4bit_qlora:
+            t5_enc = t5_enc.to(device)
+        t5_enc.requires_grad_(False)
+
+        t5_max_len = min(512, max(128, config.max_seq_length or 256))
+        cached_prompts: Dict[int, Tuple[Any, Any, Any]] = {}
+        with torch.no_grad():
+            for idx, item in enumerate(ds_summary.items):
+                cap = item.caption.strip() or config.trigger_word or "photo"
+                c_ids = clip_tok(
+                    [cap], padding="max_length", truncation=True, max_length=clip_tok.model_max_length, return_tensors="pt"
+                ).input_ids.to(device)
+                pooled = clip_enc(c_ids, output_hidden_states=False).pooler_output.to(dtype=weight_dtype).cpu()
+
+                t_ids_in = t5_tok(
+                    [cap], padding="max_length", truncation=True, max_length=t5_max_len, return_tensors="pt"
+                ).input_ids.to(t5_enc.device)
+                p_emb = t5_enc(t_ids_in)[0].to(dtype=weight_dtype).cpu()
+                txt_ids = torch.zeros(p_emb.shape[1], 3, dtype=weight_dtype)
+                cached_prompts[idx] = (p_emb, pooled, txt_ids)
+
+        del clip_enc, clip_tok, t5_enc, t5_tok
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+        # --- Stage 3/3: Load Flux Transformer (4-bit NF4 when QLoRA ON -> ~7 GB VRAM!) ---
+        if config.use_4bit_qlora:
+            from diffusers import BitsAndBytesConfig as DiffusersBnBConfig
+
+            emit_event("stage", stage="Flux Stage 3/3: Loading 4-bit NF4 quantized Flux transformer...")
+            flux_qcfg = DiffusersBnBConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_use_double_quant=True,
+                bnb_4bit_compute_dtype=weight_dtype,
+            )
+            transformer = FluxTransformer2DModel.from_pretrained(
+                base_source,
+                subfolder="transformer",
+                quantization_config=flux_qcfg,
+                torch_dtype=weight_dtype,
+            )
+            emit_event("log", message="4-bit NF4 Flux transformer loaded via bitsandbytes (~7 GB weights).")
+        else:
+            emit_event("stage", stage="Flux Stage 3/3: Loading full bf16 Flux transformer (24+ GB VRAM)...")
+            transformer = FluxTransformer2DModel.from_pretrained(
+                base_source, subfolder="transformer", torch_dtype=weight_dtype
+            ).to(device)
+
         transformer.requires_grad_(False)
         if config.gradient_checkpointing:
             transformer.enable_gradient_checkpointing()
@@ -740,6 +817,16 @@ def _run_image_training(
         )
         trainable_model = transformer
 
+        # Lightweight index-only dataloader since latents & text embeddings are already pre-cached!
+        class _CachedIndexDataset(Dataset):
+            def __len__(self) -> int:
+                return len(ds_summary.items)
+
+            def __getitem__(self, idx: int) -> Dict[str, int]:
+                return {"idx": idx}
+
+        dataloader = DataLoader(_CachedIndexDataset(), batch_size=config.batch_size, shuffle=True, drop_last=False)
+
         def save_fn(path: Path) -> None:
             FluxPipeline.save_lora_weights(
                 save_directory=str(path),
@@ -748,13 +835,14 @@ def _run_image_training(
             )
 
         def forward_step(batch: Dict[str, Any]):
-            pixel_values = batch["pixel_values"].to(device, dtype=vae.dtype)
             idxs = [int(i) for i in batch["idx"]]
-            with torch.no_grad():
-                latents = vae.encode(pixel_values).latent_dist.sample()
-                scaling = getattr(vae.config, "scaling_factor", 0.3611)
-                shift = getattr(vae.config, "shift_factor", 0.1159) or 0.0
-                latents = ((latents - shift) * scaling).to(dtype=weight_dtype)
+            lat_list = []
+            for i in idxs:
+                if config.random_flip and cached_latents_flipped and random.random() < 0.5:
+                    lat_list.append(cached_latents_flipped[i])
+                else:
+                    lat_list.append(cached_latents[i])
+            latents = torch.cat(lat_list, dim=0).to(device, dtype=weight_dtype)
             prompt_embeds = torch.cat([cached_prompts[i][0] for i in idxs], dim=0).to(device, dtype=weight_dtype)
             pooled_embeds = torch.cat([cached_prompts[i][1] for i in idxs], dim=0).to(device, dtype=weight_dtype)
             text_ids = cached_prompts[idxs[0]][2].to(device, dtype=weight_dtype)

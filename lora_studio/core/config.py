@@ -152,13 +152,14 @@ FIELD_EXPLANATIONS: Dict[str, FieldExplanation] = {
         tip="Start with 512 or 1024 unless your examples are long essays or full code files.",
     ),
     "use_4bit_qlora": FieldExplanation(
-        label="4-Bit QLoRA (Required for 7B+ LLMs on 16 GB GPUs)",
-        short_help="Loads the frozen base LLM in 4-bit NF4 precision via bitsandbytes to halve VRAM usage.",
+        label="4-Bit NF4 Quantization / QLoRA (VRAM Saver)",
+        short_help="Loads frozen Flux.1 or 7B+ LLM base weights in 4-bit NF4 via bitsandbytes (~60% less VRAM).",
         plain_english=(
-            "Lets a 12–16 GB GPU (like an RTX 5070 Ti) fine-tune 7B language models safely. "
-            "When enabled, bitsandbytes is strictly required so training never silently falls back to bf16 and OOMs."
+            "Shrinks the 12B Flux transformer from ~24 GB down to ~7 GB and 7B LLMs from ~15 GB down to ~6 GB "
+            "so they fit comfortably on 12–16 GB GPUs (like an RTX 5070 Ti). Your trained LoRA is still saved as "
+            "a standard full-precision .safetensors adapter. Requires bitsandbytes."
         ),
-        tip="Keep ON for 7B+ language models; optional for 3B models.",
+        tip="Keep ON for Flux.1 and 7B+ LLMs on 12–16 GB GPUs.",
     ),
     "sample_rate": FieldExplanation(
         label="Audio Sample Rate (Hz)",

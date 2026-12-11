@@ -175,20 +175,22 @@ MODEL_SPECS: Dict[ModelFamily, ModelSpec] = {
         name="Flux.1 (Dev / Schnell)",
         short_name="Flux.1",
         default_repo_id="black-forest-labs/FLUX.1-dev",
-        badge_meta="1024px • 24+ GB VRAM",
+        badge_meta="1024px • 12+ GB VRAM • 4-Bit NF4",
         resolution=1024,
         max_seq_length=256,
         sample_rate=0,
-        min_vram_gb=24.0,
-        recommended_vram_gb=24.0,
-        summary="Next-generation photorealism, anatomy, and prompt following (requires 24+ GB GPU).",
-        best_for="Photorealistic subjects, text rendering, and natural-language captions on 24 GB+ GPUs.",
+        min_vram_gb=12.0,
+        recommended_vram_gb=16.0,
+        summary="Next-generation photorealism, anatomy, and prompt following — quantized to fit 12–16 GB GPUs.",
+        best_for="Photorealistic subjects, text rendering, and natural-language captions.",
         beginner_note=(
-            "LoRA Studio pre-caches text embeddings and unloads T5-XXL before training, but the full bf16 "
-            "Flux transformer still needs ~24 GB+ VRAM. Requires a Hugging Face token for FLUX.1-dev."
+            "Uses 4-bit NF4 quantization (bitsandbytes) plus pre-cached VAE latents & text embeddings so it fits "
+            "cleanly on 12–16 GB GPUs while exporting standard full-precision .safetensors LoRAs. "
+            "Requires a Hugging Face token for FLUX.1-dev."
         ),
         default_precision="bf16",
         lora_target_modules=("to_k", "to_q", "to_v", "to_out.0"),
+        supports_qlora=True,
         requires_hf_token=True,
     ),
     # --- TEXT / LLM MODELS ---
@@ -368,7 +370,7 @@ PRESET_SPECS: Dict[QualityPreset, PresetSpec] = {
             # Image (SD 1.5 uses bf16 by default for stability; fp16 auto-uses GradScaler)
             ModelFamily.SD15: _hp(rank=8, alpha=8, lr=1e-4, epochs=8, batch=1, accum=2, sched="cosine", warmup=20, prec="bf16", grad_ckpt=True, res=512, save_every=4, vram=5.5, time_hint="~3-6 min (15 imgs)"),
             ModelFamily.SDXL: _hp(rank=8, alpha=8, lr=8e-5, epochs=8, batch=1, accum=2, sched="cosine", warmup=20, prec="bf16", grad_ckpt=True, res=1024, save_every=4, vram=10.5, time_hint="~8-15 min (15 imgs)"),
-            ModelFamily.FLUX: _hp(rank=8, alpha=8, lr=1e-4, epochs=6, batch=1, accum=4, sched="constant_with_warmup", warmup=20, prec="bf16", grad_ckpt=True, res=768, save_every=3, vram=24.0, time_hint="~15-25 min (24 GB+ GPU)"),
+            ModelFamily.FLUX: _hp(rank=8, alpha=8, lr=1e-4, epochs=6, batch=1, accum=4, sched="constant_with_warmup", warmup=20, prec="bf16", grad_ckpt=True, res=768, qlora=True, save_every=3, vram=11.5, time_hint="~15-25 min (4-bit NF4)"),
             # Text / LLM
             ModelFamily.QWEN25_3B: _hp(rank=8, alpha=16, lr=2e-4, epochs=3, batch=1, accum=4, sched="cosine", warmup=15, prec="bf16", grad_ckpt=True, seq=512, qlora=False, save_every=1, vram=9.5, time_hint="~3-8 min (200 rows)"),
             ModelFamily.LLAMA32_3B: _hp(rank=8, alpha=16, lr=2e-4, epochs=3, batch=1, accum=4, sched="cosine", warmup=15, prec="bf16", grad_ckpt=True, seq=512, qlora=False, save_every=1, vram=9.5, time_hint="~3-8 min (200 rows)"),
@@ -394,7 +396,7 @@ PRESET_SPECS: Dict[QualityPreset, PresetSpec] = {
             # Image
             ModelFamily.SD15: _hp(rank=16, alpha=16, lr=1e-4, epochs=12, batch=1, accum=4, sched="cosine", warmup=40, prec="bf16", grad_ckpt=True, res=512, save_every=3, vram=6.5, time_hint="~6-12 min (20 imgs)"),
             ModelFamily.SDXL: _hp(rank=16, alpha=16, lr=1e-4, epochs=12, batch=1, accum=4, sched="cosine", warmup=40, prec="bf16", grad_ckpt=True, res=1024, save_every=3, vram=12.0, time_hint="~15-25 min (20 imgs)"),
-            ModelFamily.FLUX: _hp(rank=16, alpha=16, lr=1e-4, epochs=10, batch=1, accum=4, sched="cosine", warmup=40, prec="bf16", grad_ckpt=True, res=1024, save_every=2, vram=26.0, time_hint="~25-45 min (24 GB+ GPU)"),
+            ModelFamily.FLUX: _hp(rank=16, alpha=16, lr=1e-4, epochs=10, batch=1, accum=4, sched="cosine", warmup=40, prec="bf16", grad_ckpt=True, res=1024, qlora=True, save_every=2, vram=13.5, time_hint="~25-45 min (4-bit NF4)"),
             # Text / LLM
             ModelFamily.QWEN25_3B: _hp(rank=16, alpha=32, lr=1.5e-4, epochs=4, batch=1, accum=8, sched="cosine", warmup=30, prec="bf16", grad_ckpt=True, seq=1024, qlora=False, save_every=1, vram=11.0, time_hint="~8-18 min (500 rows)"),
             ModelFamily.LLAMA32_3B: _hp(rank=16, alpha=32, lr=1.5e-4, epochs=4, batch=1, accum=8, sched="cosine", warmup=30, prec="bf16", grad_ckpt=True, seq=1024, qlora=False, save_every=1, vram=11.0, time_hint="~8-18 min (500 rows)"),
@@ -420,7 +422,7 @@ PRESET_SPECS: Dict[QualityPreset, PresetSpec] = {
             # Image
             ModelFamily.SD15: _hp(rank=32, alpha=16, lr=6e-5, epochs=16, batch=1, accum=4, sched="cosine", warmup=60, prec="bf16", grad_ckpt=True, res=512, save_every=4, vram=7.5, time_hint="~12-20 min (30 imgs)"),
             ModelFamily.SDXL: _hp(rank=32, alpha=16, lr=6e-5, epochs=16, batch=1, accum=4, sched="cosine", warmup=60, prec="bf16", grad_ckpt=True, res=1024, save_every=4, vram=13.5, time_hint="~25-45 min (30 imgs)"),
-            ModelFamily.FLUX: _hp(rank=32, alpha=16, lr=8e-5, epochs=14, batch=1, accum=4, sched="cosine", warmup=60, prec="bf16", grad_ckpt=True, res=1024, save_every=2, vram=28.0, time_hint="~45-80 min (24 GB+ GPU)"),
+            ModelFamily.FLUX: _hp(rank=32, alpha=16, lr=8e-5, epochs=14, batch=1, accum=4, sched="cosine", warmup=60, prec="bf16", grad_ckpt=True, res=1024, qlora=True, save_every=2, vram=14.8, time_hint="~45-80 min (4-bit NF4)"),
             # Text / LLM
             ModelFamily.QWEN25_3B: _hp(rank=32, alpha=64, lr=8e-5, epochs=5, batch=1, accum=8, sched="cosine", warmup=50, prec="bf16", grad_ckpt=True, seq=2048, qlora=False, save_every=1, vram=13.5, time_hint="~20-40 min (1k rows)"),
             ModelFamily.LLAMA32_3B: _hp(rank=32, alpha=64, lr=8e-5, epochs=5, batch=1, accum=8, sched="cosine", warmup=50, prec="bf16", grad_ckpt=True, seq=2048, qlora=False, save_every=1, vram=13.5, time_hint="~20-40 min (1k rows)"),
@@ -460,6 +462,23 @@ def get_preset_spec(preset: QualityPreset) -> PresetSpec:
 
 def get_preset_params(model: ModelFamily, preset: QualityPreset) -> PresetHyperparams:
     return PRESET_SPECS[preset].per_model[model]
+
+
+def estimate_effective_vram_gb(
+    model: ModelFamily,
+    preset: QualityPreset,
+    use_4bit_qlora: bool,
+) -> float:
+    """Return honest VRAM estimate accounting for whether 4-bit NF4 quantization is enabled."""
+    hp = get_preset_params(model, preset)
+    if model == ModelFamily.FLUX and not use_4bit_qlora:
+        # Unquantized bf16 Flux 12B transformer alone takes ~23.8 GB + activations
+        return max(24.0, hp.estimated_vram_gb + 12.5)
+    if model == ModelFamily.QWEN25_7B and not use_4bit_qlora:
+        return max(18.0, hp.estimated_vram_gb + 7.5)
+    if model in (ModelFamily.QWEN25_3B, ModelFamily.LLAMA32_3B) and use_4bit_qlora:
+        return max(6.0, hp.estimated_vram_gb - 3.0)
+    return hp.estimated_vram_gb
 
 
 def evaluate_vram_fit(

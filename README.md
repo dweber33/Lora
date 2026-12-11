@@ -69,6 +69,8 @@ python -m venv .venv
 - **One-click script:** Double-click **`Setup_Training_Engine.bat`** (installs PyTorch with NVIDIA CUDA `cu130` + `diffusers`, `peft`, `transformers`, `accelerate`, `safetensors`, `soundfile`).
 - **Optional 4-bit QLoRA for 7B+ Text LLMs:** `.\.venv\Scripts\pip.exe install bitsandbytes`
 
+> **How base models work (Download Once, Cached Locally):** Base models are **not** bundled with LoRA Studio. The first time you train with a Hugging Face model ID, it downloads automatically and caches locally in `%USERPROFILE%\.cache\huggingface\hub\`. Every run after that loads straight from disk with no re-download. You can also click **Local File…** on Step 3 to point directly to any `.safetensors` checkpoint you already have on disk.
+
 > **Want to test all 3 modalities immediately?** Enable **Practice / Dry-Run Mode** on Step 4 to run a fast end-to-end simulation without downloading model weights.
 
 ---

@@ -2,6 +2,13 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.3.1] — 2026-12-10
+
+### Added
+- **4-Bit NF4 Quantized Flux.1 LoRA Training for 12–16 GB GPUs:**
+  - Implemented 3-stage low-VRAM Flux pipeline in `lora_studio/core/trainer.py`: (1) pre-cache VAE image latents and unload VAE, (2) pre-cache CLIP + 4-bit NF4 T5-XXL text embeddings and unload both encoders, (3) load `FluxTransformer2DModel` in 4-bit NF4 via `diffusers.BitsAndBytesConfig` (~7 GB weights vs ~24 GB in bf16) and export standard full-precision `.safetensors` LoRAs.
+  - Enabled 4-Bit NF4 by default on Flux presets (~11.5–14.8 GB VRAM, fitting comfortably on 16 GB GPUs like the RTX 5070 Ti), with dynamic VRAM recalculation (`estimate_effective_vram_gb`) that accurately jumps back to 24–28 GB if 4-Bit NF4 is unchecked.
+
 ## [0.3.0] — 2026-12-10
 
 ### Fixed

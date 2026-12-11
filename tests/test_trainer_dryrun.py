@@ -9,9 +9,15 @@ from pathlib import Path
 from PIL import Image
 
 from lora_studio.core.config import TrainingConfig
-from lora_studio.core.presets import ModelFamily, QualityPreset, evaluate_vram_fit, get_preset_params
+from lora_studio.core.presets import (
+    ModelFamily,
+    QualityPreset,
+    estimate_effective_vram_gb,
+    evaluate_vram_fit,
+    get_preset_params,
+)
 from lora_studio.core.text_dataset import create_starter_text_dataset
-from lora_studio.core.trainer import parse_event_line
+from lora_studio.core.trainer import _check_ml_imports, parse_event_line
 from lora_studio.core.voice_dataset import write_transcript
 
 
@@ -129,8 +135,22 @@ def test_worker_stop_and_stop_and_save_flags(tmp_path: Path):
     assert (Path(comp["output_dir"]) / "training_summary.json").exists()
 
 
-def test_flux_vram_estimate_is_honest_for_16gb_gpu():
+def test_flux_vram_estimate_quantized_vs_unquantized_on_16gb_gpu():
     hp = get_preset_params(ModelFamily.FLUX, QualityPreset.BEGINNER)
-    assert hp.estimated_vram_gb >= 24.0
-    status, _, _ = evaluate_vram_fit(16.0, hp.estimated_vram_gb)
-    assert status == "too_low"
+    assert hp.use_4bit_qlora is True
+    # 4-bit NF4 + cached VAE/T5 fits comfortably on 16 GB RTX 5070 Ti
+    q_vram = estimate_effective_vram_gb(ModelFamily.FLUX, QualityPreset.BEGINNER, use_4bit_qlora=True)
+    assert q_vram <= 12.5
+    assert evaluate_vram_fit(16.0, q_vram)[0] == "great"
+
+    # Unchecking 4-bit NF4 jumps honestly back to 24+ GB (too_low on 16 GB GPU)
+    full_vram = estimate_effective_vram_gb(ModelFamily.FLUX, QualityPreset.BEGINNER, use_4bit_qlora=False)
+    assert full_vram >= 24.0
+    assert evaluate_vram_fit(16.0, full_vram)[0] == "too_low"
+
+    # Preflight / import checker enforces bitsandbytes when Flux 4-bit NF4 is enabled
+    cfg = TrainingConfig.from_preset(ModelFamily.FLUX, QualityPreset.BEGINNER)
+    assert cfg.use_4bit_qlora is True
+    ok, missing = _check_ml_imports(cfg)
+    if not ok:
+        assert "bitsandbytes" in missing or "torch" in missing

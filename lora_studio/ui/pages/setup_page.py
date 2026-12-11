@@ -23,6 +23,7 @@ from lora_studio.core.presets import (
     ModelFamily,
     QualityPreset,
     default_model_for_modality,
+    estimate_effective_vram_gb,
     evaluate_vram_fit,
     get_modality_spec,
     get_model_spec,
@@ -229,7 +230,7 @@ class SetupPage(QWidget):
             hp = get_preset_params(current_model, pid)
             card.set_selected(pid == current_preset)
             if current_mod == Modality.IMAGE:
-                extra = f"{hp.resolution}px"
+                extra = f"{hp.resolution}px" + (" • 4-bit NF4" if hp.use_4bit_qlora else "")
             elif current_mod == Modality.TEXT:
                 extra = f"{hp.max_seq_length} tok" + (" • QLoRA" if hp.use_4bit_qlora else "")
             else:
@@ -239,10 +240,10 @@ class SetupPage(QWidget):
                 f"~{hp.estimated_vram_gb:.1f} GB VRAM • {hp.estimated_time_hint}"
             )
 
-        hp = get_preset_params(current_model, current_preset)
         mspec = get_model_spec(current_model)
+        eff_vram = estimate_effective_vram_gb(current_model, current_preset, self.config.use_4bit_qlora)
         gpu_gb = self.gpu_info.vram_total_gb if self.gpu_info.available else None
-        status, headline, advice = evaluate_vram_fit(gpu_gb, hp.estimated_vram_gb)
+        status, headline, advice = evaluate_vram_fit(gpu_gb, eff_vram)
 
         banner_name = {
             "great": "SuccessBanner",
@@ -259,7 +260,8 @@ class SetupPage(QWidget):
         self.vram_advice.setText(advice)
 
         if current_mod == Modality.IMAGE:
-            detail_part = f"Resolution {self.config.resolution}px"
+            q_note = ", 4-Bit NF4 Quantization ON" if self.config.use_4bit_qlora else ""
+            detail_part = f"Resolution {self.config.resolution}px{q_note}"
             self.next_btn.setText("Next: Add Your Training Images →")
         elif current_mod == Modality.TEXT:
             qlora_lbl = "4-Bit QLoRA ON" if self.config.use_4bit_qlora else "Standard LoRA"

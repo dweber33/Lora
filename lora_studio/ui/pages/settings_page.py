@@ -331,7 +331,7 @@ class SettingsPage(QWidget):
         self.flip_check.toggled.connect(self._write_back)
         toggles_col.addWidget(self.flip_check)
 
-        self.qlora_check = QCheckBox("Use 4-Bit QLoRA (cuts LLM VRAM usage in half)")
+        self.qlora_check = QCheckBox("Use 4-Bit NF4 Quantization / QLoRA (fits Flux.1 & 7B+ LLMs in 12–16 GB VRAM)")
         self.qlora_check.setToolTip(FIELD_EXPLANATIONS["use_4bit_qlora"].plain_english)
         self.qlora_check.toggled.connect(self._write_back)
         toggles_col.addWidget(self.qlora_check)
@@ -420,7 +420,7 @@ class SettingsPage(QWidget):
         pspec = get_preset_spec(self.config.get_preset())
         modality = self.config.get_modality()
         if modality == Modality.IMAGE:
-            extra = f"{self.config.resolution}px"
+            extra = f"{self.config.resolution}px" + (" • 4-Bit NF4" if self.config.use_4bit_qlora else "")
         elif modality == Modality.TEXT:
             extra = f"{self.config.max_seq_length} tokens • {'4-Bit QLoRA' if self.config.use_4bit_qlora else 'LoRA'}"
         else:
