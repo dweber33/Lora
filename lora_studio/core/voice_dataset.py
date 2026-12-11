@@ -70,23 +70,33 @@ def write_transcript(audio_path: Path, text: str) -> Path:
     return txt
 
 
+def _is_standard_csv_header(first_line: str) -> bool:
+    """Return True if line 1 is an explicit comma-separated metadata.csv header."""
+    cols = [c.strip().lower() for c in first_line.split(",")]
+    known_file_cols = {"file_name", "filename", "audio", "path"}
+    known_text_cols = {"transcription", "transcript", "text"}
+    return any(c in known_file_cols for c in cols) and any(c in known_text_cols for c in cols)
+
+
 def _load_metadata_csv_map(folder: Path) -> Dict[str, str]:
-    """Load optional metadata.csv (supports `file_name,transcription` or LJSpeech `id|text`)."""
+    """Load optional metadata.csv (supports `file_name,transcription` OR LJSpeech `id|text` even with commas)."""
     meta_file = folder / "metadata.csv"
     if not meta_file.exists():
         return {}
     mapping: Dict[str, str] = {}
     try:
-        lines = meta_file.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+        lines = [ln for ln in meta_file.read_text(encoding="utf-8-sig", errors="replace").splitlines() if ln.strip()]
         if not lines:
             return {}
-        if "|" in lines[0] and "," not in lines[0]:
+        if "|" in lines[0] and not _is_standard_csv_header(lines[0]):
             for line in lines:
                 parts = line.split("|")
                 if len(parts) >= 2:
-                    key = Path(parts[0].strip()).stem
-                    mapping[key] = parts[-1].strip()
-                    mapping[parts[0].strip()] = parts[-1].strip()
+                    raw_id = parts[0].strip()
+                    text = parts[-1].strip()
+                    if raw_id and text:
+                        mapping[Path(raw_id).stem] = text
+                        mapping[raw_id] = text
         else:
             reader = csv.DictReader(lines)
             for row in reader:

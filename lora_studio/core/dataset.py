@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 SUPPORTED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 
@@ -125,7 +125,8 @@ def scan_dataset(
     for img_path in image_paths:
         try:
             with Image.open(img_path) as im:
-                width, height = im.size
+                transposed = ImageOps.exif_transpose(im)
+                width, height = transposed.size
         except Exception:
             unreadable += 1
             continue

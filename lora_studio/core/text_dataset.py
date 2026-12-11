@@ -1,4 +1,4 @@
-"""Text / LLM dataset loader, editor, starter template creator, and readiness checker."""
+"""Text / LLM dataset loader, multi-turn chat preserver, editor, and readiness checker."""
 
 from __future__ import annotations
 
@@ -15,18 +15,58 @@ SUPPORTED_TEXT_EXTENSIONS = {".jsonl", ".json", ".csv"}
 
 @dataclass
 class TextExample:
-    prompt: str
-    response: str
+    prompt: str = ""
+    response: str = ""
     system: str = ""
+    messages: List[Dict[str, str]] = field(default_factory=list)
+
+    def to_messages(self, default_system: str = "") -> List[Dict[str, str]]:
+        """Return canonical multi-turn message list preserving every turn intact."""
+        if self.messages:
+            has_sys = any(m.get("role") == "system" for m in self.messages)
+            if not has_sys and default_system.strip():
+                return [{"role": "system", "content": default_system.strip()}] + list(self.messages)
+            return list(self.messages)
+
+        msgs: List[Dict[str, str]] = []
+        sys_txt = self.system.strip() or default_system.strip()
+        if sys_txt:
+            msgs.append({"role": "system", "content": sys_txt})
+        if self.prompt.strip():
+            msgs.append({"role": "user", "content": self.prompt.strip()})
+        if self.response.strip():
+            msgs.append({"role": "assistant", "content": self.response.strip()})
+        return msgs
+
+    @property
+    def is_multi_turn(self) -> bool:
+        if not self.messages:
+            return False
+        asst_turns = sum(1 for m in self.messages if m.get("role") == "assistant")
+        return asst_turns > 1
+
+    @property
+    def estimated_prompt_tokens(self) -> int:
+        if self.messages:
+            first_asst = next((i for i, m in enumerate(self.messages) if m.get("role") == "assistant"), len(self.messages))
+            chars = sum(len(m.get("content", "")) for m in self.messages[:first_asst])
+            return max(1, chars // 4)
+        return max(1, (len(self.system) + len(self.prompt)) // 4)
 
     @property
     def estimated_tokens(self) -> int:
-        # Rough rule of thumb: ~4 chars per token
+        if self.messages:
+            chars = sum(len(m.get("content", "")) for m in self.messages)
+            return max(1, chars // 4)
         total_chars = len(self.system) + len(self.prompt) + len(self.response)
         return max(1, total_chars // 4)
 
     @property
     def is_valid(self) -> bool:
+        if self.messages:
+            has_user = any(m.get("role") == "user" and m.get("content", "").strip() for m in self.messages)
+            has_asst = any(m.get("role") == "assistant" and m.get("content", "").strip() for m in self.messages)
+            return has_user and has_asst
         return bool(self.prompt.strip() and self.response.strip())
 
 
@@ -57,28 +97,32 @@ class TextDatasetSummary:
 
 
 def _row_to_example(row: Dict[str, Any]) -> TextExample | None:
-    """Parse common LLM dataset row formats (Alpaca, prompt/response, OpenAI messages, plain text)."""
+    """Parse common LLM dataset row formats while preserving multi-turn conversations intact."""
     if not isinstance(row, dict):
         return None
 
-    # OpenAI / ChatML messages list format
+    # OpenAI / ChatML messages list format — preserve full turn list!
     if "messages" in row and isinstance(row["messages"], list):
+        cleaned: List[Dict[str, str]] = []
         system_txt = ""
-        user_parts: List[str] = []
-        asst_parts: List[str] = []
+        first_user = ""
+        first_asst = ""
         for msg in row["messages"]:
             if not isinstance(msg, dict):
                 continue
-            role = str(msg.get("role", "")).lower()
+            role = str(msg.get("role", "")).strip().lower()
             content = str(msg.get("content", "")).strip()
-            if role == "system":
+            if role not in ("system", "user", "assistant") or not content:
+                continue
+            cleaned.append({"role": role, "content": content})
+            if role == "system" and not system_txt:
                 system_txt = content
-            elif role == "user":
-                user_parts.append(content)
-            elif role == "assistant":
-                asst_parts.append(content)
-        if user_parts and asst_parts:
-            return TextExample(prompt="\n".join(user_parts), response="\n".join(asst_parts), system=system_txt)
+            elif role == "user" and not first_user:
+                first_user = content
+            elif role == "assistant" and not first_asst:
+                first_asst = content
+        if first_user and first_asst:
+            return TextExample(prompt=first_user, response=first_asst, system=system_txt, messages=cleaned)
         return None
 
     # Prompt/response or Alpaca instruction/input/output
@@ -120,7 +164,6 @@ def scan_text_dataset(path: str | Path, max_seq_length: int = 1024) -> TextDatas
 
     target = Path(path)
     if target.is_dir():
-        # Auto-discover first jsonl/json/csv inside directory
         candidates = sorted(
             p for p in target.iterdir()
             if p.is_file() and p.suffix.lower() in SUPPORTED_TEXT_EXTENSIONS
@@ -227,11 +270,13 @@ def scan_text_dataset(path: str | Path, max_seq_length: int = 1024) -> TextDatas
         return TextDatasetSummary(path=target, items=[], checks=checks, skipped_rows=skipped)
 
     count = len(items)
+    multi_count = sum(1 for i in items if i.is_multi_turn)
+    multi_note = f" ({multi_count} multi-turn)" if multi_count else ""
     if count < 20:
         checks.append(
             HealthCheck(
                 status="warn",
-                title=f"Small LLM dataset ({count} examples)",
+                title=f"Small LLM dataset ({count} examples{multi_note})",
                 detail="Great for quick testing; for strong real-world behavior, aim for 50–500+ varied examples.",
             )
         )
@@ -239,7 +284,7 @@ def scan_text_dataset(path: str | Path, max_seq_length: int = 1024) -> TextDatas
         checks.append(
             HealthCheck(
                 status="ok",
-                title=f"Strong dataset size ({count} examples)",
+                title=f"Strong dataset size ({count} examples{multi_note})",
                 detail="Plenty of examples for clean LoRA style or task adaptation.",
             )
         )
@@ -257,18 +302,27 @@ def scan_text_dataset(path: str | Path, max_seq_length: int = 1024) -> TextDatas
         checks.append(
             HealthCheck(
                 status="ok",
-                title="All examples have both Prompt and Response",
-                detail="Ready to format into chat training sequences.",
+                title="All examples have valid prompts and responses",
+                detail="Multi-turn chats keep all turns intact with assistant-only loss masking.",
             )
         )
 
+    overlong_prompts = sum(1 for i in items if i.estimated_prompt_tokens >= max_seq_length)
     too_long = sum(1 for i in items if i.estimated_tokens > max_seq_length)
-    if too_long > 0:
+    if overlong_prompts > 0:
+        checks.append(
+            HealthCheck(
+                status="warn",
+                title=f"{overlong_prompts} prompt(s) alone exceed Max Sequence Length ({max_seq_length} tokens)",
+                detail="Examples whose prompt exceeds the sequence window are automatically skipped during training. Raise Max Sequence Length on Step 3 to include them.",
+            )
+        )
+    elif too_long > 0:
         checks.append(
             HealthCheck(
                 status="warn",
                 title=f"{too_long} example(s) exceed Max Sequence Length ({max_seq_length} tokens)",
-                detail="Long examples will be truncated unless you raise Max Sequence Length on Step 3.",
+                detail="Long responses will be truncated unless you raise Max Sequence Length on Step 3.",
             )
         )
     else:
@@ -294,15 +348,18 @@ def scan_text_dataset(path: str | Path, max_seq_length: int = 1024) -> TextDatas
 
 
 def save_text_dataset(path: str | Path, items: List[TextExample]) -> Path:
-    """Save text examples as clean newline-delimited JSON (.jsonl)."""
+    """Save text examples as clean newline-delimited JSON (.jsonl), preserving multi-turn chats."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     lines = []
     for item in items:
-        record: Dict[str, str] = {"prompt": item.prompt.strip(), "response": item.response.strip()}
-        if item.system.strip():
-            record["system"] = item.system.strip()
-        lines.append(json.dumps(record, ensure_ascii=False))
+        if item.is_multi_turn:
+            lines.append(json.dumps({"messages": item.messages}, ensure_ascii=False))
+        else:
+            record: Dict[str, str] = {"prompt": item.prompt.strip(), "response": item.response.strip()}
+            if item.system.strip():
+                record["system"] = item.system.strip()
+            lines.append(json.dumps(record, ensure_ascii=False))
     target.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
     return target
 

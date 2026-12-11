@@ -1,4 +1,4 @@
-"""Guided modality, model, and preset definitions for Image, Text (LLM), and Voice LoRAs."""
+"""Guided modality, model, and preset definitions with honest VRAM requirements."""
 
 from __future__ import annotations
 
@@ -22,10 +22,10 @@ class ModelFamily(str, Enum):
     QWEN25_3B = "qwen25_3b"
     LLAMA32_3B = "llama32_3b"
     QWEN25_7B = "qwen25_7b"
-    # Voice / Audio models
+    # Voice / Audio models (real audio-grounded models only)
     WHISPER_SMALL = "whisper_small"
+    WHISPER_MEDIUM = "whisper_medium"
     SPEECHT5_TTS = "speecht5_tts"
-    ORPHEUS_3B = "orpheus_3b"
 
 
 class QualityPreset(str, Enum):
@@ -64,6 +64,7 @@ class ModelSpec:
     default_precision: str
     lora_target_modules: Tuple[str, ...]
     supports_qlora: bool = False
+    requires_hf_token: bool = False
 
 
 @dataclass(frozen=True)
@@ -114,7 +115,7 @@ MODALITY_SPECS: Dict[Modality, ModalitySpec] = {
         name="Text / LLM LoRA",
         short_name="Text / LLM",
         tagline="Teach a language model your writing voice, workflows, or domain Q&A.",
-        dataset_hint="JSONL / CSV file of Prompt → Ideal Response examples (50–2,000+)",
+        dataset_hint="JSONL / CSV file of Prompt → Ideal Response or multi-turn chat examples",
         output_hint="PEFT LoRA adapter for Transformers, vLLM, LM Studio, or Ollama",
         accent_hex="#10B981",
     ),
@@ -122,9 +123,9 @@ MODALITY_SPECS: Dict[Modality, ModalitySpec] = {
         id=Modality.VOICE,
         name="Voice / Audio LoRA",
         short_name="Voice / Audio",
-        tagline="Adapt speech recognition to your voice/accent or fine-tune a neural TTS voice.",
+        tagline="Adapt Whisper to your voice/accent or fine-tune a SpeechT5 neural voice.",
         dataset_hint="Folder of short 3–15s .wav clips + matching transcripts (.txt or metadata.csv)",
-        output_hint="PEFT Audio/Voice LoRA adapter for Whisper, SpeechT5, or Orpheus",
+        output_hint="PEFT Audio/Voice LoRA adapter + saved speaker embedding (TTS)",
         accent_hex="#8B5CF6",
     ),
 }
@@ -146,8 +147,8 @@ MODEL_SPECS: Dict[ModelFamily, ModelSpec] = {
         recommended_vram_gb=8.0,
         summary="Fast, lightweight, and forgiving — the easiest way to learn image LoRA training.",
         best_for="Quick experiments, stylized art, learning how captions and trigger words behave.",
-        beginner_note="Trains at 512x512 in just a few minutes on modern GPUs and uses very little VRAM.",
-        default_precision="fp16",
+        beginner_note="Trains at 512x512 in bf16 (or fp16 with GradScaler) in minutes on modern GPUs.",
+        default_precision="bf16",
         lora_target_modules=("to_k", "to_q", "to_v", "to_out.0"),
     ),
     ModelFamily.SDXL: ModelSpec(
@@ -174,20 +175,21 @@ MODEL_SPECS: Dict[ModelFamily, ModelSpec] = {
         name="Flux.1 (Dev / Schnell)",
         short_name="Flux.1",
         default_repo_id="black-forest-labs/FLUX.1-dev",
-        badge_meta="1024px • 12+ GB VRAM",
+        badge_meta="1024px • 24+ GB VRAM",
         resolution=1024,
         max_seq_length=256,
         sample_rate=0,
-        min_vram_gb=12.0,
-        recommended_vram_gb=16.0,
-        summary="Next-generation photorealism, anatomy, and prompt following.",
-        best_for="Photorealistic subjects, text rendering, and natural-language captions.",
+        min_vram_gb=24.0,
+        recommended_vram_gb=24.0,
+        summary="Next-generation photorealism, anatomy, and prompt following (requires 24+ GB GPU).",
+        best_for="Photorealistic subjects, text rendering, and natural-language captions on 24 GB+ GPUs.",
         beginner_note=(
-            "Uses the most VRAM. Gradient checkpointing + bf16 are enabled automatically so it can "
-            "fit on 16 GB cards. Note: FLUX.1-dev requires accepting its Hugging Face license."
+            "LoRA Studio pre-caches text embeddings and unloads T5-XXL before training, but the full bf16 "
+            "Flux transformer still needs ~24 GB+ VRAM. Requires a Hugging Face token for FLUX.1-dev."
         ),
         default_precision="bf16",
         lora_target_modules=("to_k", "to_q", "to_v", "to_out.0"),
+        requires_hf_token=True,
     ),
     # --- TEXT / LLM MODELS ---
     ModelFamily.QWEN25_3B: ModelSpec(
@@ -196,15 +198,15 @@ MODEL_SPECS: Dict[ModelFamily, ModelSpec] = {
         name="Qwen 2.5 (3B Instruct)",
         short_name="Qwen 2.5 3B",
         default_repo_id="Qwen/Qwen2.5-3B-Instruct",
-        badge_meta="3B • 8+ GB VRAM • Open",
+        badge_meta="3B • 10+ GB VRAM • Open",
         resolution=0,
         max_seq_length=1024,
         sample_rate=0,
         min_vram_gb=8.0,
         recommended_vram_gb=12.0,
-        summary="Fast, open-license 3B language model — downloads without a gated token.",
+        summary="Fast, open-license 3B language model — downloads without a gated HF token.",
         best_for="Assistant personas, writing tone, JSON formatting, and fast local experiments.",
-        beginner_note="Great first LLM to fine-tune! Fits cleanly on 12–16 GB GPUs even without 4-bit quantization.",
+        beginner_note="Great first LLM to fine-tune! Fits cleanly on 12–16 GB GPUs in bf16.",
         default_precision="bf16",
         lora_target_modules=("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"),
         supports_qlora=True,
@@ -215,7 +217,7 @@ MODEL_SPECS: Dict[ModelFamily, ModelSpec] = {
         name="Llama 3.2 (3B Instruct)",
         short_name="Llama 3.2 3B",
         default_repo_id="meta-llama/Llama-3.2-3B-Instruct",
-        badge_meta="3B • 8+ GB VRAM",
+        badge_meta="3B • 10+ GB VRAM • HF Token",
         resolution=0,
         max_seq_length=1024,
         sample_rate=0,
@@ -223,10 +225,11 @@ MODEL_SPECS: Dict[ModelFamily, ModelSpec] = {
         recommended_vram_gb=12.0,
         summary="Meta's compact instruction model with wide support in Ollama and LM Studio.",
         best_for="Chatbots, personal knowledge helpers, and lightweight local deployment.",
-        beginner_note="Requires accepting Meta's free license on Hugging Face once before first download.",
+        beginner_note="Gated model: accept Meta's license on Hugging Face and paste your HF token in Settings.",
         default_precision="bf16",
         lora_target_modules=("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"),
         supports_qlora=True,
+        requires_hf_token=True,
     ),
     ModelFamily.QWEN25_7B: ModelSpec(
         id=ModelFamily.QWEN25_7B,
@@ -234,15 +237,15 @@ MODEL_SPECS: Dict[ModelFamily, ModelSpec] = {
         name="Qwen 2.5 (7B Instruct • QLoRA)",
         short_name="Qwen 2.5 7B",
         default_repo_id="Qwen/Qwen2.5-7B-Instruct",
-        badge_meta="7B • 12+ GB VRAM",
+        badge_meta="7B • 12+ GB VRAM • 4-bit",
         resolution=0,
         max_seq_length=1024,
         sample_rate=0,
-        min_vram_gb=10.0,
+        min_vram_gb=10.5,
         recommended_vram_gb=16.0,
-        summary="Smarter 7B reasoning & writing model optimized for 16 GB GPUs via QLoRA.",
+        summary="Smarter 7B reasoning & writing model trained in 4-bit QLoRA (requires bitsandbytes).",
         best_for="Complex domain Q&A, coding helpers, and nuanced writing style adaptation.",
-        beginner_note="Uses 4-bit QLoRA (when bitsandbytes is installed) + gradient checkpointing to fit in 16 GB VRAM.",
+        beginner_note="Requires bitsandbytes for 4-bit NF4 QLoRA so it fits safely in 12–16 GB VRAM.",
         default_precision="bf16",
         lora_target_modules=("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"),
         supports_qlora=True,
@@ -266,6 +269,24 @@ MODEL_SPECS: Dict[ModelFamily, ModelSpec] = {
         default_precision="bf16",
         lora_target_modules=("q_proj", "v_proj"),
     ),
+    ModelFamily.WHISPER_MEDIUM: ModelSpec(
+        id=ModelFamily.WHISPER_MEDIUM,
+        modality=Modality.VOICE,
+        name="Whisper Medium (High-Accuracy ASR)",
+        short_name="Whisper Medium",
+        default_repo_id="openai/whisper-medium",
+        badge_meta="16 kHz • 10+ GB VRAM",
+        resolution=0,
+        max_seq_length=256,
+        sample_rate=16000,
+        min_vram_gb=9.0,
+        recommended_vram_gb=12.0,
+        summary="Higher-accuracy Whisper speech recognition adapted to your speaker or domain.",
+        best_for="Difficult accents, specialized vocabulary, and broadcast/podcast transcription.",
+        beginner_note="Noticeably stronger accuracy than Whisper Small while still fitting easily on 12–16 GB GPUs.",
+        default_precision="bf16",
+        lora_target_modules=("q_proj", "v_proj"),
+    ),
     ModelFamily.SPEECHT5_TTS: ModelSpec(
         id=ModelFamily.SPEECHT5_TTS,
         modality=Modality.VOICE,
@@ -278,30 +299,14 @@ MODEL_SPECS: Dict[ModelFamily, ModelSpec] = {
         sample_rate=16000,
         min_vram_gb=6.0,
         recommended_vram_gb=8.0,
-        summary="Lightweight open-source text-to-speech model for custom speaking voices.",
-        best_for="Learning voice TTS LoRA fine-tuning cleanly on consumer GPUs.",
-        beginner_note="Clean studio speech (10–30 minutes split into 3–12s .wav clips) gives the clearest voice.",
+        summary="Lightweight open-source text-to-speech model with saved speaker voice embedding.",
+        best_for="Training a reusable speaking voice cleanly on consumer GPUs.",
+        beginner_note=(
+            "Extracts (via SpeechBrain x-vector when installed, or deterministic acoustic embedding) and saves "
+            "speaker_embedding.pt right alongside your LoRA so you can reuse the exact voice later."
+        ),
         default_precision="fp32",
         lora_target_modules=("q_proj", "k_proj", "v_proj", "out_proj"),
-    ),
-    ModelFamily.ORPHEUS_3B: ModelSpec(
-        id=ModelFamily.ORPHEUS_3B,
-        modality=Modality.VOICE,
-        name="Orpheus 3B (Expressive Voice LM)",
-        short_name="Orpheus 3B",
-        default_repo_id="canopylabs/orpheus-3b-0.1-ft",
-        badge_meta="24 kHz • 12+ GB VRAM",
-        resolution=0,
-        max_seq_length=1024,
-        sample_rate=24000,
-        min_vram_gb=12.0,
-        recommended_vram_gb=16.0,
-        summary="Expressive Llama-based neural speech model for natural emotion & cadence.",
-        best_for="Lifelike narration, expressive character voices, and modern audio-token TTS.",
-        beginner_note="Fits on 16 GB GPUs with bf16 + gradient checkpointing. Accepts text+audio-token JSONL or transcripts.",
-        default_precision="bf16",
-        lora_target_modules=("q_proj", "k_proj", "v_proj", "o_proj"),
-        supports_qlora=True,
     ),
 }
 
@@ -360,18 +365,18 @@ PRESET_SPECS: Dict[QualityPreset, PresetSpec] = {
         when_to_use="Your first test run, smaller datasets, or verifying formatting & quality.",
         accent_hex="#10B981",
         per_model={
-            # Image
-            ModelFamily.SD15: _hp(rank=8, alpha=8, lr=1e-4, epochs=8, batch=1, accum=2, sched="cosine", warmup=20, prec="fp16", grad_ckpt=True, res=512, save_every=4, vram=5.5, time_hint="~3-6 min (15 imgs)"),
+            # Image (SD 1.5 uses bf16 by default for stability; fp16 auto-uses GradScaler)
+            ModelFamily.SD15: _hp(rank=8, alpha=8, lr=1e-4, epochs=8, batch=1, accum=2, sched="cosine", warmup=20, prec="bf16", grad_ckpt=True, res=512, save_every=4, vram=5.5, time_hint="~3-6 min (15 imgs)"),
             ModelFamily.SDXL: _hp(rank=8, alpha=8, lr=8e-5, epochs=8, batch=1, accum=2, sched="cosine", warmup=20, prec="bf16", grad_ckpt=True, res=1024, save_every=4, vram=10.5, time_hint="~8-15 min (15 imgs)"),
-            ModelFamily.FLUX: _hp(rank=8, alpha=8, lr=1e-4, epochs=6, batch=1, accum=4, sched="constant_with_warmup", warmup=20, prec="bf16", grad_ckpt=True, res=768, save_every=3, vram=13.5, time_hint="~15-25 min (15 imgs)"),
+            ModelFamily.FLUX: _hp(rank=8, alpha=8, lr=1e-4, epochs=6, batch=1, accum=4, sched="constant_with_warmup", warmup=20, prec="bf16", grad_ckpt=True, res=768, save_every=3, vram=24.0, time_hint="~15-25 min (24 GB+ GPU)"),
             # Text / LLM
-            ModelFamily.QWEN25_3B: _hp(rank=8, alpha=16, lr=2e-4, epochs=3, batch=1, accum=4, sched="cosine", warmup=15, prec="bf16", grad_ckpt=True, seq=512, qlora=False, save_every=1, vram=8.5, time_hint="~3-8 min (200 rows)"),
-            ModelFamily.LLAMA32_3B: _hp(rank=8, alpha=16, lr=2e-4, epochs=3, batch=1, accum=4, sched="cosine", warmup=15, prec="bf16", grad_ckpt=True, seq=512, qlora=False, save_every=1, vram=8.5, time_hint="~3-8 min (200 rows)"),
-            ModelFamily.QWEN25_7B: _hp(rank=8, alpha=16, lr=1.5e-4, epochs=2, batch=1, accum=4, sched="cosine", warmup=15, prec="bf16", grad_ckpt=True, seq=512, qlora=True, save_every=1, vram=10.5, time_hint="~6-12 min (200 rows)"),
+            ModelFamily.QWEN25_3B: _hp(rank=8, alpha=16, lr=2e-4, epochs=3, batch=1, accum=4, sched="cosine", warmup=15, prec="bf16", grad_ckpt=True, seq=512, qlora=False, save_every=1, vram=9.5, time_hint="~3-8 min (200 rows)"),
+            ModelFamily.LLAMA32_3B: _hp(rank=8, alpha=16, lr=2e-4, epochs=3, batch=1, accum=4, sched="cosine", warmup=15, prec="bf16", grad_ckpt=True, seq=512, qlora=False, save_every=1, vram=9.5, time_hint="~3-8 min (200 rows)"),
+            ModelFamily.QWEN25_7B: _hp(rank=8, alpha=16, lr=1.5e-4, epochs=2, batch=1, accum=4, sched="cosine", warmup=15, prec="bf16", grad_ckpt=True, seq=512, qlora=True, save_every=1, vram=10.5, time_hint="~6-12 min (4-bit QLoRA)"),
             # Voice / Audio
             ModelFamily.WHISPER_SMALL: _hp(rank=8, alpha=16, lr=5e-4, epochs=4, batch=2, accum=2, sched="cosine", warmup=15, prec="bf16", grad_ckpt=False, sr=16000, save_every=2, vram=4.5, time_hint="~3-6 min (50 clips)"),
+            ModelFamily.WHISPER_MEDIUM: _hp(rank=8, alpha=16, lr=3e-4, epochs=4, batch=1, accum=4, sched="cosine", warmup=15, prec="bf16", grad_ckpt=True, sr=16000, save_every=2, vram=8.5, time_hint="~6-12 min (50 clips)"),
             ModelFamily.SPEECHT5_TTS: _hp(rank=8, alpha=16, lr=2e-4, epochs=5, batch=2, accum=2, sched="cosine", warmup=20, prec="fp32", grad_ckpt=False, sr=16000, save_every=2, vram=5.5, time_hint="~5-10 min (50 clips)"),
-            ModelFamily.ORPHEUS_3B: _hp(rank=8, alpha=16, lr=1.5e-4, epochs=3, batch=1, accum=4, sched="cosine", warmup=15, prec="bf16", grad_ckpt=True, seq=512, sr=24000, qlora=True, save_every=1, vram=11.5, time_hint="~10-20 min (50 clips)"),
         },
     ),
     QualityPreset.BALANCED: PresetSpec(
@@ -387,17 +392,17 @@ PRESET_SPECS: Dict[QualityPreset, PresetSpec] = {
         accent_hex="#3B82F6",
         per_model={
             # Image
-            ModelFamily.SD15: _hp(rank=16, alpha=16, lr=1e-4, epochs=12, batch=1, accum=4, sched="cosine", warmup=40, prec="fp16", grad_ckpt=True, res=512, save_every=3, vram=6.5, time_hint="~6-12 min (20 imgs)"),
+            ModelFamily.SD15: _hp(rank=16, alpha=16, lr=1e-4, epochs=12, batch=1, accum=4, sched="cosine", warmup=40, prec="bf16", grad_ckpt=True, res=512, save_every=3, vram=6.5, time_hint="~6-12 min (20 imgs)"),
             ModelFamily.SDXL: _hp(rank=16, alpha=16, lr=1e-4, epochs=12, batch=1, accum=4, sched="cosine", warmup=40, prec="bf16", grad_ckpt=True, res=1024, save_every=3, vram=12.0, time_hint="~15-25 min (20 imgs)"),
-            ModelFamily.FLUX: _hp(rank=16, alpha=16, lr=1e-4, epochs=10, batch=1, accum=4, sched="cosine", warmup=40, prec="bf16", grad_ckpt=True, res=1024, save_every=2, vram=15.0, time_hint="~25-45 min (20 imgs)"),
+            ModelFamily.FLUX: _hp(rank=16, alpha=16, lr=1e-4, epochs=10, batch=1, accum=4, sched="cosine", warmup=40, prec="bf16", grad_ckpt=True, res=1024, save_every=2, vram=26.0, time_hint="~25-45 min (24 GB+ GPU)"),
             # Text / LLM
-            ModelFamily.QWEN25_3B: _hp(rank=16, alpha=32, lr=1.5e-4, epochs=4, batch=1, accum=8, sched="cosine", warmup=30, prec="bf16", grad_ckpt=True, seq=1024, qlora=False, save_every=1, vram=10.5, time_hint="~8-18 min (500 rows)"),
-            ModelFamily.LLAMA32_3B: _hp(rank=16, alpha=32, lr=1.5e-4, epochs=4, batch=1, accum=8, sched="cosine", warmup=30, prec="bf16", grad_ckpt=True, seq=1024, qlora=False, save_every=1, vram=10.5, time_hint="~8-18 min (500 rows)"),
-            ModelFamily.QWEN25_7B: _hp(rank=16, alpha=32, lr=1e-4, epochs=3, batch=1, accum=8, sched="cosine", warmup=30, prec="bf16", grad_ckpt=True, seq=1024, qlora=True, save_every=1, vram=12.5, time_hint="~15-30 min (500 rows)"),
+            ModelFamily.QWEN25_3B: _hp(rank=16, alpha=32, lr=1.5e-4, epochs=4, batch=1, accum=8, sched="cosine", warmup=30, prec="bf16", grad_ckpt=True, seq=1024, qlora=False, save_every=1, vram=11.0, time_hint="~8-18 min (500 rows)"),
+            ModelFamily.LLAMA32_3B: _hp(rank=16, alpha=32, lr=1.5e-4, epochs=4, batch=1, accum=8, sched="cosine", warmup=30, prec="bf16", grad_ckpt=True, seq=1024, qlora=False, save_every=1, vram=11.0, time_hint="~8-18 min (500 rows)"),
+            ModelFamily.QWEN25_7B: _hp(rank=16, alpha=32, lr=1e-4, epochs=3, batch=1, accum=8, sched="cosine", warmup=30, prec="bf16", grad_ckpt=True, seq=1024, qlora=True, save_every=1, vram=12.5, time_hint="~15-30 min (4-bit QLoRA)"),
             # Voice / Audio
             ModelFamily.WHISPER_SMALL: _hp(rank=16, alpha=32, lr=3e-4, epochs=6, batch=2, accum=4, sched="cosine", warmup=30, prec="bf16", grad_ckpt=False, sr=16000, save_every=2, vram=5.5, time_hint="~6-12 min (100 clips)"),
+            ModelFamily.WHISPER_MEDIUM: _hp(rank=16, alpha=32, lr=2e-4, epochs=6, batch=1, accum=8, sched="cosine", warmup=30, prec="bf16", grad_ckpt=True, sr=16000, save_every=2, vram=10.5, time_hint="~12-22 min (100 clips)"),
             ModelFamily.SPEECHT5_TTS: _hp(rank=16, alpha=32, lr=1.5e-4, epochs=10, batch=2, accum=4, sched="cosine", warmup=40, prec="fp32", grad_ckpt=False, sr=16000, save_every=2, vram=6.5, time_hint="~12-22 min (100 clips)"),
-            ModelFamily.ORPHEUS_3B: _hp(rank=16, alpha=32, lr=1e-4, epochs=5, batch=1, accum=8, sched="cosine", warmup=30, prec="bf16", grad_ckpt=True, seq=1024, sr=24000, qlora=True, save_every=1, vram=13.5, time_hint="~20-40 min (100 clips)"),
         },
     ),
     QualityPreset.HIGH_QUALITY: PresetSpec(
@@ -413,17 +418,17 @@ PRESET_SPECS: Dict[QualityPreset, PresetSpec] = {
         accent_hex="#8B5CF6",
         per_model={
             # Image
-            ModelFamily.SD15: _hp(rank=32, alpha=16, lr=6e-5, epochs=16, batch=1, accum=4, sched="cosine", warmup=60, prec="fp16", grad_ckpt=True, res=512, save_every=4, vram=7.5, time_hint="~12-20 min (30 imgs)"),
+            ModelFamily.SD15: _hp(rank=32, alpha=16, lr=6e-5, epochs=16, batch=1, accum=4, sched="cosine", warmup=60, prec="bf16", grad_ckpt=True, res=512, save_every=4, vram=7.5, time_hint="~12-20 min (30 imgs)"),
             ModelFamily.SDXL: _hp(rank=32, alpha=16, lr=6e-5, epochs=16, batch=1, accum=4, sched="cosine", warmup=60, prec="bf16", grad_ckpt=True, res=1024, save_every=4, vram=13.5, time_hint="~25-45 min (30 imgs)"),
-            ModelFamily.FLUX: _hp(rank=32, alpha=16, lr=8e-5, epochs=14, batch=1, accum=4, sched="cosine", warmup=60, prec="bf16", grad_ckpt=True, res=1024, save_every=2, vram=15.5, time_hint="~45-80 min (30 imgs)"),
+            ModelFamily.FLUX: _hp(rank=32, alpha=16, lr=8e-5, epochs=14, batch=1, accum=4, sched="cosine", warmup=60, prec="bf16", grad_ckpt=True, res=1024, save_every=2, vram=28.0, time_hint="~45-80 min (24 GB+ GPU)"),
             # Text / LLM
-            ModelFamily.QWEN25_3B: _hp(rank=32, alpha=64, lr=8e-5, epochs=5, batch=1, accum=8, sched="cosine", warmup=50, prec="bf16", grad_ckpt=True, seq=2048, qlora=False, save_every=1, vram=13.0, time_hint="~20-40 min (1k rows)"),
-            ModelFamily.LLAMA32_3B: _hp(rank=32, alpha=64, lr=8e-5, epochs=5, batch=1, accum=8, sched="cosine", warmup=50, prec="bf16", grad_ckpt=True, seq=2048, qlora=False, save_every=1, vram=13.0, time_hint="~20-40 min (1k rows)"),
-            ModelFamily.QWEN25_7B: _hp(rank=32, alpha=64, lr=6e-5, epochs=4, batch=1, accum=8, sched="cosine", warmup=50, prec="bf16", grad_ckpt=True, seq=2048, qlora=True, save_every=1, vram=14.5, time_hint="~35-65 min (1k rows)"),
+            ModelFamily.QWEN25_3B: _hp(rank=32, alpha=64, lr=8e-5, epochs=5, batch=1, accum=8, sched="cosine", warmup=50, prec="bf16", grad_ckpt=True, seq=2048, qlora=False, save_every=1, vram=13.5, time_hint="~20-40 min (1k rows)"),
+            ModelFamily.LLAMA32_3B: _hp(rank=32, alpha=64, lr=8e-5, epochs=5, batch=1, accum=8, sched="cosine", warmup=50, prec="bf16", grad_ckpt=True, seq=2048, qlora=False, save_every=1, vram=13.5, time_hint="~20-40 min (1k rows)"),
+            ModelFamily.QWEN25_7B: _hp(rank=32, alpha=64, lr=6e-5, epochs=4, batch=1, accum=8, sched="cosine", warmup=50, prec="bf16", grad_ckpt=True, seq=2048, qlora=True, save_every=1, vram=14.5, time_hint="~35-65 min (4-bit QLoRA)"),
             # Voice / Audio
             ModelFamily.WHISPER_SMALL: _hp(rank=32, alpha=64, lr=1.5e-4, epochs=10, batch=2, accum=4, sched="cosine", warmup=50, prec="bf16", grad_ckpt=False, sr=16000, save_every=2, vram=6.5, time_hint="~15-25 min (200 clips)"),
+            ModelFamily.WHISPER_MEDIUM: _hp(rank=32, alpha=64, lr=1e-4, epochs=10, batch=1, accum=8, sched="cosine", warmup=50, prec="bf16", grad_ckpt=True, sr=16000, save_every=2, vram=12.5, time_hint="~25-45 min (200 clips)"),
             ModelFamily.SPEECHT5_TTS: _hp(rank=32, alpha=64, lr=8e-5, epochs=16, batch=2, accum=4, sched="cosine", warmup=60, prec="fp32", grad_ckpt=False, sr=16000, save_every=4, vram=7.5, time_hint="~25-45 min (200 clips)"),
-            ModelFamily.ORPHEUS_3B: _hp(rank=32, alpha=64, lr=6e-5, epochs=8, batch=1, accum=8, sched="cosine", warmup=50, prec="bf16", grad_ckpt=True, seq=2048, sr=24000, qlora=True, save_every=2, vram=15.0, time_hint="~40-75 min (200 clips)"),
         },
     ),
 }
@@ -484,6 +489,6 @@ def evaluate_vram_fit(
         )
     return (
         "too_low",
-        f"May exceed VRAM ({estimated_vram_gb:.1f} GB needed vs {gpu_vram_gb:.1f} GB available)",
-        "Consider switching to the Beginner preset, enabling 4-bit QLoRA (for LLMs), or picking a smaller model.",
+        f"Exceeds GPU VRAM ({estimated_vram_gb:.1f} GB needed vs {gpu_vram_gb:.1f} GB available)",
+        "This recipe will likely run Out of Memory on this GPU. Pick SDXL / SD 1.5, enable 4-bit QLoRA (for LLMs), or use a smaller model.",
     )

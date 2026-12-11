@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -15,6 +16,11 @@ from lora_studio.core.presets import (
     get_model_spec,
     get_preset_params,
 )
+
+
+def default_output_dir() -> str:
+    """Return a stable, CWD-independent default output folder inside the user's home directory."""
+    return str(Path.home() / "LoRA_Studio_Outputs")
 
 
 @dataclass(frozen=True)
@@ -29,7 +35,7 @@ FIELD_EXPLANATIONS: Dict[str, FieldExplanation] = {
     "project_name": FieldExplanation(
         label="LoRA Name",
         short_help="The folder and filename for your finished LoRA adapter.",
-        plain_english="Used to name the output folder and saved LoRA weights file.",
+        plain_english="Used to name the output folder and saved LoRA weights file. Each run gets its own timestamped subfolder.",
         tip="Keep it short without special characters, e.g. 'my_dog_baxter', 'coding_assistant', or 'narrator_voice'.",
     ),
     "trigger_word": FieldExplanation(
@@ -41,9 +47,18 @@ FIELD_EXPLANATIONS: Dict[str, FieldExplanation] = {
         ),
         tip="Pick an uncommon 1-2 word phrase that isn't an everyday dictionary word by itself.",
     ),
+    "sample_prompts": FieldExplanation(
+        label="Checkpoint Preview Prompts (one per line, optional)",
+        short_help="Generates preview images at each saved checkpoint so you can pick the best epoch.",
+        plain_english=(
+            "Whenever a checkpoint is saved during Image training, LoRA Studio renders these prompts into the run's "
+            "samples/ folder so you can visually compare epoch 4 vs epoch 8 vs final."
+        ),
+        tip="Include your trigger word, e.g. 'ohwx_subject portrait in warm studio light'.",
+    ),
     "system_prompt": FieldExplanation(
         label="Default System Prompt (LLM)",
-        short_help="Optional role instruction prepended to every Text / LLM training example.",
+        short_help="Optional role instruction prepended to Text / LLM examples that don't define their own.",
         plain_english=(
             "Sets the persona or behavior you want the language model to adopt (for example: "
             "'You are a concise, helpful technical writer.'). Leave blank if your dataset already includes system prompts."
@@ -52,8 +67,8 @@ FIELD_EXPLANATIONS: Dict[str, FieldExplanation] = {
     ),
     "speaker_name": FieldExplanation(
         label="Speaker / Voice Label",
-        short_help="Optional name identifying the voice or accent in this audio dataset.",
-        plain_english="Stored in your run metadata and used for multi-speaker or Orpheus voice prompts.",
+        short_help="Name identifying the voice or accent in this audio dataset.",
+        plain_english="Saved alongside your voice LoRA and SpeechT5 speaker embedding (speaker_embedding.pt).",
         tip="Example: 'daniel_studio' or 'narrator_warm'.",
     ),
     "base_model": FieldExplanation(
@@ -65,6 +80,15 @@ FIELD_EXPLANATIONS: Dict[str, FieldExplanation] = {
         ),
         tip="Leave the default unless you want to train specifically on a custom checkpoint.",
     ),
+    "hf_token": FieldExplanation(
+        label="Hugging Face Token (optional — for gated models)",
+        short_help="Needed only for gated models like Llama 3.2 or FLUX.1-dev. Never saved inside config.json.",
+        plain_english=(
+            "Passed securely to the isolated worker via the HF_TOKEN environment variable so gated models can "
+            "download without failing. You can create a free Read token at huggingface.co/settings/tokens."
+        ),
+        tip="Leave blank for open models like SD 1.5, SDXL, Qwen 2.5, Whisper, and SpeechT5.",
+    ),
     "dataset_dir": FieldExplanation(
         label="Dataset Path",
         short_help="Folder of images/audio clips, or a JSONL/CSV file for Text/LLM training.",
@@ -73,8 +97,8 @@ FIELD_EXPLANATIONS: Dict[str, FieldExplanation] = {
     ),
     "output_dir": FieldExplanation(
         label="Output Folder",
-        short_help="Where your trained LoRA weights and checkpoints will be saved.",
-        plain_english="Every checkpoint and your final LoRA adapter will appear inside a subfolder named after your project.",
+        short_help="Parent folder where each training run saves its own timestamped subfolder.",
+        plain_english="Every run creates outputs/<project_name>/run_YYYYMMDD_HHMMSS/ so earlier runs are never overwritten.",
         tip="Checkpoints saved mid-training let you compare earlier vs later epochs if a run overfits.",
     ),
     "lora_rank": FieldExplanation(
@@ -116,7 +140,7 @@ FIELD_EXPLANATIONS: Dict[str, FieldExplanation] = {
         label="Training Resolution (Image)",
         short_help="Pixel size images are resized/cropped to during training.",
         plain_english="SD 1.5 was built for 512px, while SDXL and Flux were built for 1024px.",
-        tip="Use 512 for SD 1.5 and 1024 for SDXL / Flux (or 768 on Flux to save VRAM).",
+        tip="Use 512 for SD 1.5 and 1024 for SDXL / Flux.",
     ),
     "max_seq_length": FieldExplanation(
         label="Max Sequence Length (Tokens)",
@@ -128,21 +152,19 @@ FIELD_EXPLANATIONS: Dict[str, FieldExplanation] = {
         tip="Start with 512 or 1024 unless your examples are long essays or full code files.",
     ),
     "use_4bit_qlora": FieldExplanation(
-        label="4-Bit QLoRA (VRAM Saver for LLMs)",
-        short_help="Loads the frozen base LLM in 4-bit precision to cut VRAM usage in half.",
+        label="4-Bit QLoRA (Required for 7B+ LLMs on 16 GB GPUs)",
+        short_help="Loads the frozen base LLM in 4-bit NF4 precision via bitsandbytes to halve VRAM usage.",
         plain_english=(
-            "Lets a 16 GB GPU (like an RTX 5070 Ti) fine-tune 7B–14B language models cleanly. "
-            "Requires the optional 'bitsandbytes' package; falls back smoothly to bf16 if not installed."
+            "Lets a 12–16 GB GPU (like an RTX 5070 Ti) fine-tune 7B language models safely. "
+            "When enabled, bitsandbytes is strictly required so training never silently falls back to bf16 and OOMs."
         ),
-        tip="Recommended ON for 7B+ language models; optional for 3B models.",
+        tip="Keep ON for 7B+ language models; optional for 3B models.",
     ),
     "sample_rate": FieldExplanation(
         label="Audio Sample Rate (Hz)",
-        short_help="Target audio sample rate clips are resampled to during Voice training.",
-        plain_english=(
-            "Whisper and SpeechT5 expect 16,000 Hz mono audio. Expressive neural TTS models like Orpheus use 24,000 Hz."
-        ),
-        tip="Leave at the model's native sample rate — LoRA Studio handles resampling automatically.",
+        short_help="Target audio sample rate clips are band-limited resampled to during Voice training.",
+        plain_english="Whisper and SpeechT5 expect 16,000 Hz mono audio.",
+        tip="Leave at the model's native sample rate — LoRA Studio resamples cleanly with anti-aliasing.",
     ),
     "max_audio_seconds": FieldExplanation(
         label="Max Clip Length (Seconds)",
@@ -163,10 +185,13 @@ FIELD_EXPLANATIONS: Dict[str, FieldExplanation] = {
         tip="2 to 8 is ideal for most datasets.",
     ),
     "mixed_precision": FieldExplanation(
-        label="Precision (bf16 / fp16)",
+        label="Precision (bf16 / fp16 / fp32)",
         short_help="Number format used on the GPU to save memory and boost speed.",
-        plain_english="bf16 is fast and rock-solid on RTX 30/40/50 GPUs. fp16 is great for older cards and SD 1.5.",
-        tip="On an RTX 5070 Ti, bf16 is fast and numerically stable.",
+        plain_english=(
+            "bf16 is fast and numerically stable on RTX 30/40/50 GPUs. "
+            "fp16 automatically enables torch.amp.GradScaler to prevent NaN loss."
+        ),
+        tip="On an RTX 5070 Ti, bf16 is fast and rock-solid.",
     ),
     "gradient_checkpointing": FieldExplanation(
         label="Gradient Checkpointing (Memory Saver)",
@@ -220,7 +245,7 @@ class TrainingConfig:
     system_prompt: str = "You are a helpful, clear, and concise assistant."
     speaker_name: str = "custom_voice"
     dataset_dir: str = ""
-    output_dir: str = str(Path.cwd() / "outputs")
+    output_dir: str = field(default_factory=default_output_dir)
 
     # Shared + modality-specific hyperparameters
     resolution: int = 1024
@@ -267,7 +292,7 @@ class TrainingConfig:
             base_model=model_spec.default_repo_id,
             trigger_word=trigger_word,
             dataset_dir=dataset_dir,
-            output_dir=output_dir or str(Path.cwd() / "outputs"),
+            output_dir=output_dir or default_output_dir(),
             resolution=hp.resolution or 1024,
             max_seq_length=hp.max_seq_length or 1024,
             use_4bit_qlora=hp.use_4bit_qlora,
@@ -321,9 +346,23 @@ class TrainingConfig:
     def get_preset(self) -> QualityPreset:
         return QualityPreset(self.preset)
 
+    def safe_project_slug(self) -> str:
+        return "".join(c if c.isalnum() or c in "-_" else "_" for c in self.project_name.strip()) or "lora_run"
+
     def project_output_path(self) -> Path:
-        safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in self.project_name.strip()) or "lora_run"
-        return Path(self.output_dir) / safe_name
+        return Path(self.output_dir) / self.safe_project_slug()
+
+    def create_run_output_path(self) -> Path:
+        """Allocate a unique per-run subfolder so repeated runs never collide or lose prior weights."""
+        base = self.project_output_path()
+        stamp = datetime.now().strftime("run_%Y%m%d_%H%M%S")
+        candidate = base / stamp
+        suffix = 1
+        while candidate.exists():
+            candidate = base / f"{stamp}_{suffix:02d}"
+            suffix += 1
+        candidate.mkdir(parents=True, exist_ok=True)
+        return candidate
 
     def estimate_total_steps(self, item_count: int) -> int:
         if item_count <= 0:
@@ -447,6 +486,30 @@ class TrainingConfig:
         if self.lora_rank < 1 or self.lora_rank > 256:
             issues.append(ValidationIssue(level="error", field="lora_rank", message="LoRA Rank must be between 1 and 256."))
 
+        if self.lora_alpha < 1 or self.lora_alpha > 512:
+            issues.append(ValidationIssue(level="error", field="lora_alpha", message="LoRA Alpha must be between 1 and 512."))
+
+        if self.batch_size < 1 or self.batch_size > 64:
+            issues.append(ValidationIssue(level="error", field="batch_size", message="Batch Size must be between 1 and 64."))
+
+        if self.gradient_accumulation_steps < 1 or self.gradient_accumulation_steps > 128:
+            issues.append(
+                ValidationIssue(
+                    level="error",
+                    field="gradient_accumulation_steps",
+                    message="Gradient Accumulation must be between 1 and 128.",
+                )
+            )
+
+        if self.save_every_n_epochs < 0:
+            issues.append(
+                ValidationIssue(
+                    level="error",
+                    field="save_every_n_epochs",
+                    message="Save Checkpoint Every N Epochs cannot be negative.",
+                )
+            )
+
         if self.learning_rate <= 0 or self.learning_rate > 1e-2:
             issues.append(
                 ValidationIssue(
@@ -474,12 +537,21 @@ class TrainingConfig:
                 )
             )
 
-        if modality == Modality.TEXT and self.max_seq_length < 64:
+        if modality == Modality.TEXT and (self.max_seq_length < 64 or self.max_seq_length > 32768):
             issues.append(
                 ValidationIssue(
                     level="error",
                     field="max_seq_length",
-                    message="Max Sequence Length must be at least 64 tokens.",
+                    message="Max Sequence Length must be between 64 and 32768 tokens.",
+                )
+            )
+
+        if modality == Modality.VOICE and (self.max_audio_seconds < 1 or self.max_audio_seconds > 120):
+            issues.append(
+                ValidationIssue(
+                    level="error",
+                    field="max_audio_seconds",
+                    message="Max Clip Length must be between 1 and 120 seconds.",
                 )
             )
 

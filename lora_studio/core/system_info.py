@@ -9,7 +9,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 import psutil
 
@@ -51,15 +51,16 @@ class EnvironmentStatus:
     packages: Dict[str, Optional[str]] = field(default_factory=dict)
     cuda_torch_ready: bool = False
 
-    def ready_for_modality(self, modality: Modality) -> bool:
-        base = ("torch", "peft", "transformers", "accelerate", "safetensors")
-        if not all(self.packages.get(pkg) is not None for pkg in base):
-            return False
+    def missing_packages_for(self, modality: Modality, require_qlora: bool = False) -> List[str]:
+        required = ["torch", "peft", "transformers", "accelerate", "safetensors"]
         if modality == Modality.IMAGE:
-            return self.packages.get("diffusers") is not None
-        if modality == Modality.VOICE:
-            return True  # stdlib wave + transformers/peft works; soundfile adds FLAC/MP3 support
-        return True
+            required.extend(["torchvision", "diffusers"])
+        if require_qlora:
+            required.append("bitsandbytes")
+        return [pkg for pkg in required if self.packages.get(pkg) is None]
+
+    def ready_for_modality(self, modality: Modality, require_qlora: bool = False) -> bool:
+        return len(self.missing_packages_for(modality, require_qlora=require_qlora)) == 0
 
     @property
     def ml_packages_installed(self) -> bool:
@@ -120,7 +121,7 @@ def get_package_version(name: str) -> Optional[str]:
         return None
 
 
-def inspect_environment(check_path: Path | None = None) -> EnvironmentStatus:
+def inspect_environment(check_path: Path | None = None, gpu_override: GpuInfo | None = None) -> EnvironmentStatus:
     """Inspect Python, GPU, RAM, disk space, and multi-modal ML package readiness."""
     target = check_path or Path.cwd()
     ram_total_gb = psutil.virtual_memory().total / (1024**3)
@@ -134,6 +135,7 @@ def inspect_environment(check_path: Path | None = None) -> EnvironmentStatus:
         "Pillow",
         "torch",
         "torchvision",
+        "torchaudio",
         "diffusers",
         "peft",
         "transformers",
@@ -151,7 +153,7 @@ def inspect_environment(check_path: Path | None = None) -> EnvironmentStatus:
         os_name=f"{platform.system()} {platform.release()}",
         ram_total_gb=ram_total_gb,
         disk_free_gb=disk_free_gb,
-        gpu=query_gpu_info(),
+        gpu=gpu_override if gpu_override is not None else query_gpu_info(),
         packages=packages,
         cuda_torch_ready=cuda_torch_ready,
     )
