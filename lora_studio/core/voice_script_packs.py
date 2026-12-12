@@ -409,7 +409,7 @@ _PHONETIC_NUMBERS_LINES: Tuple[Tuple[str, str], ...] = (
     ("Order #7829 shipped via USPS Priority on March 14th and weighed exactly 4.6 pounds upon pickup.", "Clear Logistics Read — natural numbers"),
     ("Split long podcast tracks into 3-to-12-second clips so Whisper's 30-second window and Orpheus stay razor-sharp.", "Clear Instructional Read — clean hyphens & digits"),
     ("Strong westerly squalls swept swiftly across the rocky peninsula, splashing freezing spray over granite cliffs.", "Phonetic Clusters — crisp sw/sq/sp/cl sounds"),
-    ("Between 2021 and 2026, low-rank adaptation shrank fine-tuning checkpoints from 12 GB down to under 80 MB.", "Clear Tech Narration — clean contrast"),
+    ("Introduced in 2021, low-rank adaptation lets you save an 80 MB adapter instead of duplicating a full 12 GB fine-tuned model.", "Clear Tech Narration — clean contrast"),
     ("Double-check version 0.14.0 in pyproject.toml, run pytest across all 85 unit tests, and tag the release cleanly.", "Crisp Developer Read — clear versions & names"),
 )
 
