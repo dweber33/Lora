@@ -34,6 +34,7 @@ from lora_studio.core.presets import (
     get_preset_params,
 )
 from lora_studio.core.system_info import GpuInfo
+from lora_studio.ui.edu_widgets import VRAMBreakdownWidget
 from lora_studio.ui.widgets import SelectableCard
 
 
@@ -216,6 +217,9 @@ class SetupPage(QWidget):
         self.preset_breakdown.setWordWrap(True)
         banner_layout.addWidget(self.preset_breakdown)
 
+        self.vram_breakdown = VRAMBreakdownWidget()
+        banner_layout.addWidget(self.vram_breakdown)
+
         layout.addWidget(self.vram_banner)
 
         # Footer action row
@@ -229,6 +233,9 @@ class SetupPage(QWidget):
         layout.addStretch()
 
         self.refresh_from_config()
+
+    def set_learning_depth(self, depth: str) -> None:
+        self.vram_breakdown.set_depth(depth)
 
     def focus_project_name(self) -> None:
         self.project_name_edit.setFocus()
@@ -413,4 +420,13 @@ class SetupPage(QWidget):
             f"{detail_part}, LoRA Rank {self.config.lora_rank} (Alpha {self.config.lora_alpha}), "
             f"Learning Rate {self.config.learning_rate:.1e}, {self.config.epochs} Epochs, "
             f"Precision {self.config.mixed_precision.upper()}."
+        )
+        self.vram_breakdown.update_estimate(
+            current_model,
+            current_preset,
+            use_4bit_qlora=self.config.use_4bit_qlora,
+            gradient_checkpointing=self.config.gradient_checkpointing,
+            rank=self.config.lora_rank,
+            batch_size=self.config.batch_size,
+            gpu_vram_gb=gpu_gb,
         )

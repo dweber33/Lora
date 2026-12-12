@@ -25,6 +25,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from lora_studio.core.concept_library import compute_ema_series
+from lora_studio.core.export_tools import summarize_loss_takeaway
 from lora_studio.ui.theme import PALETTE
 
 
@@ -208,53 +210,77 @@ class MetricCard(QFrame):
 
 
 class LossChartWidget(QFrame):
-    """Crisp, dependency-free real-time training loss chart painted natively with QPainter."""
+    """Crisp real-time loss chart showing raw steps, EMA smoothed trend, validation diamonds, clip ticks, and a 1-sentence takeaway."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("Card")
-        self.setMinimumHeight(210)
+        self.setMinimumHeight(215)
         self._points: List[Tuple[int, float]] = []
+        self._val_points: List[Tuple[int, int, float]] = []  # (step, epoch, val_loss)
+        self._clipped_steps: List[int] = []
+        self._last_grad_norm: float | None = None
 
     def clear(self) -> None:
         self._points.clear()
+        self._val_points.clear()
+        self._clipped_steps.clear()
+        self._last_grad_norm = None
         self.update()
 
     def add_point(self, step: int, loss: float) -> None:
-        self._points.append((step, loss))
+        self._points.append((step, float(loss)))
         self.update()
+
+    def add_val_point(self, step: int, epoch: int, val_loss: float) -> None:
+        self._val_points.append((step, epoch, float(val_loss)))
+        self.update()
+
+    def add_metric(self, step: int, grad_norm: float, clipped: bool) -> None:
+        self._last_grad_norm = float(grad_norm)
+        if clipped:
+            self._clipped_steps.append(step)
+        self.update()
+
+    def takeaway_text(self) -> str:
+        raw = [p[1] for p in self._points]
+        vals = [v[2] for v in self._val_points]
+        return summarize_loss_takeaway(raw, vals)
 
     def paintEvent(self, event) -> None:  # noqa: N802
         super().paintEvent(event)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        rect = self.rect().adjusted(16, 14, -16, -14)
-        header_h = 24
+        rect = self.rect().adjusted(16, 12, -16, -12)
+        header_h = 22
         plot = QRectF(
             rect.left() + 48,
-            rect.top() + header_h + 6,
+            rect.top() + header_h + 10,
             max(40, rect.width() - 62),
-            max(40, rect.height() - header_h - 32),
+            max(40, rect.height() - header_h - 36),
         )
 
-        # Title + guide text
-        title_font = QFont("Segoe UI", 10, QFont.Weight.DemiBold)
+        # One-sentence plain-English takeaway at the top (accessible & scannable)
+        title_font = QFont("Segoe UI", 9, QFont.Weight.DemiBold)
         painter.setFont(title_font)
-        painter.setPen(QColor("#E2E8F0"))
+        painter.setPen(QColor("#F8FAFC"))
         painter.drawText(
-            QRectF(rect.left(), rect.top(), rect.width() * 0.65, header_h),
+            QRectF(rect.left(), rect.top(), rect.width() * 0.72, header_h),
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            "Training Loss (lower = model matching your images better)",
+            self.takeaway_text(),
         )
 
         if self._points:
             latest_step, latest_loss = self._points[-1]
+            smoothed = compute_ema_series([p[1] for p in self._points], alpha=0.15)
+            sm_latest = smoothed[-1]
+            clip_txt = f"  •  Clips: {len(self._clipped_steps)}" if self._clipped_steps else ""
             painter.setPen(QColor("#60A5FA"))
             painter.drawText(
                 QRectF(rect.left(), rect.top(), rect.width(), header_h),
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                f"Step {latest_step}  •  Loss {latest_loss:.4f}",
+                f"Step {latest_step}  •  Trend {sm_latest:.4f} (raw {latest_loss:.3f}){clip_txt}",
             )
 
         # Horizontal grid lines
@@ -270,14 +296,17 @@ class LossChartWidget(QFrame):
             painter.drawText(
                 plot,
                 Qt.AlignmentFlag.AlignCenter,
-                "Loss curve will appear here as soon as training begins.",
+                "Raw step loss, bold smoothed trend, and held-out validation points will appear here.",
             )
             return
 
         steps = [p[0] for p in self._points]
         losses = [p[1] for p in self._points]
-        min_loss = min(losses)
-        max_loss = max(losses)
+        smoothed = compute_ema_series(losses, alpha=0.15)
+        val_vals = [v[2] for v in self._val_points]
+        all_y = losses + smoothed + val_vals
+        min_loss = min(all_y)
+        max_loss = max(all_y)
         if abs(max_loss - min_loss) < 1e-6:
             min_loss = max(0.0, min_loss - 0.05)
             max_loss = max_loss + 0.05
@@ -289,6 +318,11 @@ class LossChartWidget(QFrame):
         min_step = min(steps)
         max_step = max(steps)
         step_span = max(1, max_step - min_step)
+
+        def _map_pt(s: int, v: float) -> QPointF:
+            x = plot.left() + ((s - min_step) / step_span) * plot.width() if len(self._points) > 1 else plot.center().x()
+            y = plot.bottom() - ((v - min_loss) / (max_loss - min_loss)) * plot.height()
+            return QPointF(x, y)
 
         for i in range(5):
             frac = i / 4.0
@@ -303,49 +337,80 @@ class LossChartWidget(QFrame):
                 f"{val:.3f}",
             )
 
-        # Map points
-        coords: List[QPointF] = []
-        for s, l in self._points:
-            x = plot.left() + ((s - min_step) / step_span) * plot.width() if len(self._points) > 1 else plot.center().x()
-            y = plot.bottom() - ((l - min_loss) / (max_loss - min_loss)) * plot.height()
-            coords.append(QPointF(x, y))
+        raw_coords = [_map_pt(s, l) for s, l in self._points]
+        sm_coords = [_map_pt(s, sl) for (s, _), sl in zip(self._points, smoothed)]
 
-        # Filled gradient area under curve
-        if len(coords) >= 2:
+        # Subtle red baseline ticks for gradient clipping events
+        if self._clipped_steps:
+            painter.setPen(QPen(QColor("#F87171"), 1.6))
+            for cs in self._clipped_steps:
+                cx = _map_pt(cs, min_loss).x()
+                painter.drawLine(QPointF(cx, plot.bottom() - 5), QPointF(cx, plot.bottom()))
+
+        if len(sm_coords) >= 2:
+            # Filled gradient under smoothed curve
             area_path = QPainterPath()
-            area_path.moveTo(coords[0].x(), plot.bottom())
-            for pt in coords:
+            area_path.moveTo(sm_coords[0].x(), plot.bottom())
+            for pt in sm_coords:
                 area_path.lineTo(pt)
-            area_path.lineTo(coords[-1].x(), plot.bottom())
+            area_path.lineTo(sm_coords[-1].x(), plot.bottom())
             area_path.closeSubpath()
 
             grad = QLinearGradient(0, plot.top(), 0, plot.bottom())
-            grad.setColorAt(0.0, QColor(59, 130, 246, 95))
+            grad.setColorAt(0.0, QColor(59, 130, 246, 85))
             grad.setColorAt(1.0, QColor(59, 130, 246, 8))
             painter.fillPath(area_path, grad)
 
-            line_path = QPainterPath()
-            line_path.moveTo(coords[0])
-            for pt in coords[1:]:
-                line_path.lineTo(pt)
-            painter.setPen(QPen(QColor("#3B82F6"), 2.4))
-            painter.drawPath(line_path)
+            # Raw noisy steps (translucent)
+            raw_path = QPainterPath()
+            raw_path.moveTo(raw_coords[0])
+            for pt in raw_coords[1:]:
+                raw_path.lineTo(pt)
+            painter.setPen(QPen(QColor(96, 165, 250, 90), 1.3))
+            painter.drawPath(raw_path)
 
-        # Highlight latest point
-        last = coords[-1]
+            # Bold EMA smoothed trend
+            sm_path = QPainterPath()
+            sm_path.moveTo(sm_coords[0])
+            for pt in sm_coords[1:]:
+                sm_path.lineTo(pt)
+            painter.setPen(QPen(QColor("#3B82F6"), 2.6))
+            painter.drawPath(sm_path)
+
+        # Held-out validation loss diamond markers (amber)
+        if self._val_points:
+            painter.setBrush(QColor("#F59E0B"))
+            painter.setPen(QPen(QColor("#0F172A"), 1.2))
+            for vs, _vep, vloss in self._val_points:
+                vp = _map_pt(vs, vloss)
+                diamond = QPainterPath()
+                diamond.moveTo(vp.x(), vp.y() - 5.5)
+                diamond.lineTo(vp.x() + 5.5, vp.y())
+                diamond.lineTo(vp.x(), vp.y() + 5.5)
+                diamond.lineTo(vp.x() - 5.5, vp.y())
+                diamond.closeSubpath()
+                painter.drawPath(diamond)
+
+        # Highlight latest smoothed point
+        last = sm_coords[-1]
         painter.setBrush(QColor("#60A5FA"))
         painter.setPen(QPen(QColor("#FFFFFF"), 1.5))
         painter.drawEllipse(last, 4.0, 4.0)
 
-        # X axis start/end step labels
+        # Legend & X axis labels
         painter.setPen(QColor("#94A3B8"))
         painter.drawText(
-            QRectF(plot.left(), plot.bottom() + 4, 80, 16),
+            QRectF(plot.left(), plot.bottom() + 4, 90, 16),
             Qt.AlignmentFlag.AlignLeft,
             f"Step {min_step}",
         )
         painter.drawText(
-            QRectF(plot.right() - 80, plot.bottom() + 4, 80, 16),
+            QRectF(plot.left() + 90, plot.bottom() + 4, max(60, plot.width() - 180), 16),
+            Qt.AlignmentFlag.AlignCenter,
+            "— Raw (faint)  •  — Smoothed (blue)  •  ◆ Validation (amber)",
+        )
+        painter.drawText(
+            QRectF(plot.right() - 90, plot.bottom() + 4, 90, 16),
             Qt.AlignmentFlag.AlignRight,
             f"Step {max_step}",
         )

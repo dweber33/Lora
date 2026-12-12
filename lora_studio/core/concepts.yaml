@@ -1,0 +1,324 @@
+# LoRA Studio 3-Depth Concept Library (30 concepts)
+# Every concept is written once at three depths:
+#   - simple: one-line actionable guidance (default)
+#   - why: plain-English intuition + analogy
+#   - under_the_hood: math, exact code mapping, and original paper citation
+
+concepts:
+  - id: project_name
+    title: LoRA Name
+    category: Basics
+    graph_id: ""
+    related: [output_dir, trigger_word, speaker_name]
+    sources: []
+    simple: Name your project once — LoRA Studio uses it for your dataset folder, outputs, and adapter file.
+    why: Giving each project a clear name keeps every training attempt organized in its own timestamped folder so you can compare runs without overwriting earlier results.
+    under_the_hood: Normalized by TrainingConfig.safe_project_slug() into lowercase ASCII folder names under ~/LoRA_Studio_Outputs/<slug>/run_YYYYMMDD_HHMMSS/.
+
+  - id: trigger_word
+    title: Trigger Word
+    category: Images
+    graph_id: dataset_tags
+    related: [sample_prompts, overfitting_and_validation]
+    sources:
+      - "Ruiz et al. (2022) — DreamBooth: Fine Tuning Text-to-Image Diffusion Models for Subject-Driven Generation (arXiv:2208.12242)"
+    simple: Pick a rare 1–2 word code (like 'ohwx_dog') and include it in prompts to activate your visual subject.
+    why: Think of the trigger word as a brand-new vocabulary entry. Any visual trait that appears in every training photo and is NOT written in the caption (like your face or your pet's markings) gets absorbed into this word; changing traits you DO caption (lighting, clothes, rooms) stay controllable.
+    under_the_hood: In CLIP / T5 tokenization, rare subword combinations have weak existing priors in the text-encoder embedding space. Pairing them with uncaptioned invariant visual features causes cross-attention keys/values (W_k, W_v) to bind subject identity to that token's embedding vector (DreamBooth §3.1).
+
+  - id: sample_prompts
+    title: Checkpoint Preview Prompts
+    category: Images
+    graph_id: loss_chart
+    related: [save_every_n_epochs, trigger_word, overfitting_and_validation]
+    sources:
+      - "Ho et al. (2020) — Denoising Diffusion Probabilistic Models (arXiv:2006.11239)"
+    simple: List 1–3 test prompts so LoRA Studio renders sample images at every checkpoint while training.
+    why: Diffusion loss is inherently noisy because each training step tests a different random noise level. Looking at real generated images across Epoch 4, Epoch 8, and Final is the fastest way to spot when your subject clicks into focus — and when it starts over-cooking.
+    under_the_hood: At each checkpoint interval, trainer.py invokes sample_fn() with a fixed random seed (config.seed) and identical prompts so visual differences reflect LoRA weight evolution rather than sampling variance.
+
+  - id: system_prompt
+    title: System Prompt (LLM)
+    category: Text
+    graph_id: dataset_tokens
+    related: [max_seq_length]
+    sources: []
+    simple: Write a short role instruction telling your language model who it is and how to reply.
+    why: The system prompt acts like a standing stage direction. Keeping the same system prompt during training and testing lets the LoRA focus its capacity on tone, reasoning, and domain knowledge instead of guessing the persona from scratch.
+    under_the_hood: In encode_multiturn_example() (trainer.py), system and user turns are formatted via tokenizer.apply_chat_template() and masked with label = -100 so cross-entropy loss is computed strictly on assistant reply tokens.
+
+  - id: speaker_name
+    title: Speaker / Voice Label
+    category: Voice
+    graph_id: dataset_audio
+    related: [sample_rate, max_audio_seconds]
+    sources:
+      - "Siuzdak (2024) — SNAC: Multi-Scale Neural Audio Codec (arXiv:2410.14411)"
+    simple: Give your voice a short name (like 'daniel') used to tag your voice adapter and speaker prompt.
+    why: "For Orpheus 3B, prefixing training transcripts with 'speaker: text' binds your vocal timbre and cadence to that label so you can call your voice cleanly at inference. For SpeechT5, LoRA Studio also extracts and saves a SpeechBrain x-vector fingerprint (speaker_embedding.pt) from your clips."
+    under_the_hood: "Orpheus 3B formats input sequences as [START_OF_HUMAN, BOS, tokenize('speaker: text'), EOT, END_OF_HUMAN, START_OF_AI, START_OF_SPEECH, *SNAC_7codebook_tokens, END_OF_SPEECH, END_OF_AI] with prompt tokens masked to -100 (orpheus_codec.py)."
+
+  - id: base_model
+    title: Base Model
+    category: Basics
+    graph_id: vram_breakdown
+    related: [use_4bit_qlora, lora_rank]
+    sources:
+      - "Hu et al. (2021) — LoRA: Low-Rank Adaptation of Large Language Models (arXiv:2106.09685)"
+    simple: Keep the preset's Base Model unless you specifically want to adapt a custom local checkpoint.
+    why: A LoRA never replaces the base model — it rides on top of it like a lens filter. That means a LoRA trained on SDXL only works on SDXL, and an Orpheus 3B voice LoRA only works on Orpheus 3B.
+    under_the_hood: All base weights W_0 remain frozen (requires_grad=False). Forward passes compute h = W_0 x + (alpha / r) * B A x, leaving the pretrained manifold intact while shifting specific attention and feed-forward projections.
+
+  - id: hf_token
+    title: Hugging Face Read Token
+    category: Basics
+    graph_id: ""
+    related: [base_model]
+    sources: []
+    simple: Only needed for gated models (FLUX.1-dev, Llama 3.2) — create a free 'Read' token starting with hf_.
+    why: Open models (SD 1.5, SDXL, Qwen 2.5, Orpheus 3B, SpeechT5, Whisper) download automatically with no account. Gated models ask you to click 'Agree and access repository' on Hugging Face once, and the Read token proves your account accepted that license.
+    under_the_hood: Stored locally in ~/.cache/huggingface/token (never written into config.json) and passed to worker subprocesses via HF_TOKEN environment variable; verified against huggingface.co/api/whoami-v2 and repository HEAD checks in system_info.py.
+
+  - id: dataset_dir
+    title: Dataset Path
+    category: Basics
+    graph_id: dataset_tags
+    related: [trigger_word, max_seq_length, max_audio_seconds]
+    sources: []
+    simple: Point Step 2 at your prepared photos, JSONL text file, or voice recordings folder.
+    why: Dataset quality matters more than any hyperparameter. Twenty sharp, varied, well-captioned photos or 60 clean studio voice clips routinely beat thousands of messy, mislabeled samples.
+    under_the_hood: Scanned lazily by scan_dataset() (EXIF header-only reads), scan_text_dataset() (multi-turn JSONL/CSV parser), or scan_voice_dataset() (WAV header + LJSpeech metadata.csv parser).
+
+  - id: output_dir
+    title: Output Folder
+    category: Basics
+    graph_id: ""
+    related: [project_name, save_every_n_epochs]
+    sources: []
+    simple: Choose where LoRA Studio saves each timestamped training run, checkpoints, and Lab Notebook.
+    why: Every run writes into its own run_YYYYMMDD_HHMMSS folder containing weights, config.json, training_summary.json, preview samples, and lab_notebook.html so nothing from earlier experiments is ever lost.
+    under_the_hood: Defaults to ~/LoRA_Studio_Outputs (CWD-independent via Path.home()) and uses send2trash when deleting runs so accidental deletions are recoverable from the OS Recycle Bin.
+
+  - id: lora_rank
+    title: LoRA Rank (r)
+    category: Architecture
+    graph_id: lora_anatomy
+    related: [lora_alpha, overfitting_and_validation, vram_breakdown]
+    sources:
+      - "Hu et al. (2021) — LoRA: Low-Rank Adaptation of Large Language Models (arXiv:2106.09685)"
+    simple: Controls how much detail your LoRA can learn — 8 is compact, 16 is balanced, 32+ captures fine nuance.
+    why: Imagine summarizing a huge textbook onto index cards. Rank is how many index cards you get. Too few cards and subtle facial features or vocal timbre get oversimplified; too many cards on a small dataset and the model just copies your training photos verbatim instead of generalizing.
+    under_the_hood: "Replaces a dense weight update ΔW ∈ ℝ^(d×k) with a low-rank product ΔW = B·A where A ∈ ℝ^(r×k) and B ∈ ℝ^(d×r), reducing trainable parameters from d·k to r·(d + k). For d=k=4096 and r=16, that is 131,072 params vs 16.78M (0.78% of the layer!). Hu et al. (2021) showed r=4..64 matches full fine-tuning on most tasks."
+
+  - id: lora_alpha
+    title: LoRA Alpha (Scaling)
+    category: Architecture
+    graph_id: lora_anatomy
+    related: [lora_rank, learning_rate]
+    sources:
+      - "Hu et al. (2021) — LoRA: Low-Rank Adaptation of Large Language Models (arXiv:2106.09685)"
+    simple: Scales how strongly the LoRA's updates apply — use Alpha = Rank for Images, and 2× Rank for Text/Voice.
+    why: Alpha acts like a built-in volume knob on the adapter's updates. Keeping a steady Alpha/Rank ratio means you can change Rank later without having to completely retune your Learning Rate from scratch.
+    under_the_hood: "During forward passes, the adapter output is multiplied by the constant factor s = α / r: h = W_0 x + (α / r) · B A x. Because s scales gradients flowing into A and B linearly, doubling α at fixed r acts similarly to doubling the effective learning rate."
+
+  - id: learning_rate
+    title: Learning Rate
+    category: Optimization
+    graph_id: lr_schedule
+    related: [lr_scheduler, lora_alpha, gradient_clipping]
+    sources:
+      - "Loshchilov & Hutter (2016) — SGDR: Stochastic Gradient Descent with Warm Restarts (arXiv:1608.03983)"
+    simple: Controls step size per update — if outputs look garbled or fried, cut Learning Rate in half.
+    why: Think of walking down a foggy mountain toward a valley floor. Too large a step and you leap straight across the valley and smash into the opposite cliff (loss spikes or fried outputs). Too tiny a step and you barely move before epochs run out.
+    under_the_hood: "AdamW updates each trainable parameter θ via θ_{t+1} = θ_t - η_t · (m̂_t / (√v̂_t + ε) + λ θ_t). Typical stable peak rates η_max are 6e-5..1e-4 for Diffusion UNet/DiT LoRAs and 1e-4..3e-4 for Causal LLM / Orpheus / Whisper LoRAs."
+
+  - id: epochs
+    title: Training Epochs
+    category: Optimization
+    graph_id: lr_schedule
+    related: [save_every_n_epochs, overfitting_and_validation, batch_size]
+    sources: []
+    simple: How many full passes the trainer makes over your dataset — more epochs = deeper learning, higher overfit risk.
+    why: Reading a study guide 3–5 times builds understanding; reading the exact same 15 examples 40 times causes rote memorization. Small datasets (15–60 items) need more epochs to accumulate enough optimizer steps, whereas large datasets (1,000+ rows) converge in 2–4 epochs.
+    under_the_hood: "Total optimizer steps = ceil(ceil(N_train / batch_size) / grad_accum) × epochs. Because AdamW convergence depends primarily on optimizer step count rather than epoch count alone, presets scale epochs inversely with typical dataset size."
+
+  - id: resolution
+    title: Training Resolution (Image)
+    category: Images
+    graph_id: dataset_tags
+    related: [vram_breakdown, batch_size]
+    sources:
+      - "Podell et al. (2023) — SDXL: Improving Latent Diffusion Models for High-Resolution Image Synthesis (arXiv:2307.01952)"
+    simple: Match your base model's native size — 512px for SD 1.5, 1024px for SDXL and Flux.1.
+    why: Every image model was pretrained at a specific pixel grid. Training at its native resolution gives sharp eyes, clean textures, and accurate proportions, whereas doubling resolution quadruples the number of pixels (and activation memory) the GPU must process.
+    under_the_hood: "VAEs compress an H×W RGB image into an (H/8)×(W/8) latent tensor (64×64 for 512px; 128×128 for 1024px). Self-attention memory scales quadratically O((H·W/64)²) with spatial token count, which is why 1024px needs ~4× more activation memory than 512px."
+
+  - id: max_seq_length
+    title: Max Sequence Length (Tokens)
+    category: Text
+    graph_id: dataset_tokens
+    related: [system_prompt, vram_breakdown]
+    sources: []
+    simple: Cap how many tokens (prompt + reply) each text example can use — 512 to 1024 fits most chat datasets cleanly.
+    why: One token is roughly three-quarters of an English word. Setting this higher than your longest example wastes VRAM on padding, while setting it too low cuts off the end of your ideal answers (and LoRA Studio drops examples whose prompt alone exceeds the limit).
+    under_the_hood: "Transformer self-attention uses O(L²) memory/compute in sequence length L (or O(L) with Flash/SDPA kernels, still linear in KV/MLP activations). Examples exceeding max_seq_length with zero remaining assistant target tokens are dropped in encode_multiturn_example()."
+
+  - id: use_4bit_qlora
+    title: 4-Bit NF4 Quantization (QLoRA)
+    category: Memory
+    graph_id: vram_breakdown
+    related: [gradient_checkpointing, mixed_precision, base_model]
+    sources:
+      - "Dettmers et al. (2023) — QLoRA: Efficient Finetuning of Quantized LLMs (arXiv:2305.14314)"
+    simple: Keep ON for Flux.1, Qwen 7B, and Orpheus 3B — cuts model VRAM ~65% while saving standard full-precision LoRAs.
+    why: Normally each frozen weight takes 16 bits of GPU memory (2 bytes). 4-Bit NormalFloat (NF4) packs those frozen base weights into 4 bits (~0.5 bytes) using a bell-curve lookup table tuned for neural networks, while keeping your tiny trainable LoRA adapters in crisp 16-bit bf16.
+    under_the_hood: "BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type='nf4', bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=bf16) stores frozen W_0 in 4-bit NF4 with quantized blockwise scales (~0.55 bytes/param) and dequantizes on the fly during matmuls. Dettmers et al. (2023) proved 4-bit QLoRA matches 16-bit LoRA accuracy."
+
+  - id: sample_rate
+    title: Audio Sample Rate (Hz)
+    category: Voice
+    graph_id: dataset_audio
+    related: [max_audio_seconds, speaker_name]
+    sources:
+      - "Siuzdak (2024) — SNAC: Multi-Scale Neural Audio Codec (arXiv:2410.14411)"
+    simple: Leave at the model's native rate — 24,000 Hz for Orpheus 3B Studio Voice, 16,000 Hz for SpeechT5 and Whisper.
+    why: Sample rate determines the highest audio pitch a model can represent (half the sample rate, called the Nyquist frequency). 16 kHz tops out at 8 kHz (telephone-like clarity), whereas 24 kHz captures airy vocal harmonics up to 12 kHz for lifelike studio realism.
+    under_the_hood: "By Nyquist–Shannon sampling, f_max = f_s / 2. LoRA Studio records mics at their native hardware rate (44.1/48 kHz) and applies anti-aliased polyphase/sinc resampling in _resample_waveform() right before training so high frequencies never alias back into speech bands."
+
+  - id: max_audio_seconds
+    title: Max Clip Length (Seconds)
+    category: Voice
+    graph_id: dataset_audio
+    related: [sample_rate, speaker_name]
+    sources:
+      - "Radford et al. (2022) — Robust Speech Recognition via Large-Scale Weak Supervision (Whisper, arXiv:2212.04356)"
+    simple: Keep voice clips between 3 and 15 seconds; clips over this limit are safely skipped instead of cut off.
+    why: If an audio clip gets chopped off halfway through while keeping the full written transcript, the model learns to hallucinate words that were never spoken. Skipping overlong clips protects your voice quality and keeps memory steady.
+    under_the_hood: "Whisper's log-Mel encoder has a fixed 30-second (3,000-frame) positional window; Orpheus 3B generates ~84 SNAC tokens/sec (12 frames × 7 codebooks), so a 15s clip uses ~1,260 audio tokens inside a 2,048-token context window."
+
+  - id: whisper_language
+    title: Whisper Language Token
+    category: Voice
+    graph_id: dataset_audio
+    related: [max_audio_seconds]
+    sources:
+      - "Radford et al. (2022) — Robust Speech Recognition via Large-Scale Weak Supervision (Whisper, arXiv:2212.04356)"
+    simple: Set the primary spoken language for Whisper fine-tuning, or choose Auto-detect for multilingual audio.
+    why: Whisper uses a special language prefix token to know which alphabet and phonetic rules to apply. Telling it the right language upfront prevents it from drifting into the wrong language or accent during transcription.
+    under_the_hood: "Configures WhisperProcessor(language=..., task='transcribe') and strips Whisper's leading <|startoftranscript|> from target labels via prepare_whisper_labels() so decoder teacher-forcing matches Hugging Face's official fine-tuning format."
+
+  - id: batch_size
+    title: Batch Size
+    category: Memory
+    graph_id: vram_breakdown
+    related: [gradient_accumulation_steps, epochs, vram_breakdown]
+    sources: []
+    simple: Keep at 1 on 8–16 GB GPUs and use Gradient Accumulation instead to get larger effective batches.
+    why: Batch size is how many examples your GPU studies simultaneously. Doubling batch size doubles activation memory in VRAM — so on consumer GPUs, Batch Size 1 + Gradient Accumulation 4 gives the exact same math as Batch Size 4 at a quarter of the VRAM.
+    under_the_hood: "Activation tensor memory scales linearly O(B) with micro-batch size B. Effective batch size is B_eff = batch_size × gradient_accumulation_steps."
+
+  - id: gradient_accumulation_steps
+    title: Gradient Accumulation
+    category: Optimization
+    graph_id: vram_breakdown
+    related: [batch_size, learning_rate, gradient_clipping]
+    sources: []
+    simple: Combines multiple tiny mini-batches before each weight update — smoother learning at zero extra VRAM.
+    why: Updating weights after just 1 single photo or voice clip can be jittery because every clip is slightly different. Accumulating 4 clips averages out those quirks before taking one clean, confident step downhill.
+    under_the_hood: "Each micro-batch computes (loss / K).backward(), summing gradients into param.grad over K micro-batches before optimizer.step() and optimizer.zero_grad(set_to_none=True). Mathematically equivalent to batch size B·K for linear/LayerNorm/RMSNorm layers (excluding BatchNorm)."
+
+  - id: mixed_precision
+    title: Mixed Precision (BF16 / FP16 / FP32)
+    category: Memory
+    graph_id: vram_breakdown
+    related: [use_4bit_qlora, gradient_checkpointing]
+    sources:
+      - "Micikevicius et al. (2017) — Mixed Precision Training (arXiv:1710.03740)"
+    simple: Use BF16 on RTX 30/40/50 GPUs for fast, rock-solid training; older RTX 20 cards automatically use FP16 + GradScaler.
+    why: Standard 32-bit numbers take twice the memory and run slower on modern NVIDIA Tensor Cores. Brain Float 16 (BF16) keeps the exact same huge number range as 32-bit so gradients virtually never overflow into NaN.
+    under_the_hood: "BF16 uses 1 sign + 8 exponent + 7 mantissa bits (same dynamic range ~10^±38 as FP32), avoiding FP16's 5-bit exponent overflow (~65,504 max). When FP16 is selected on CUDA, _run_training_loop() automatically enables torch.amp.GradScaler('cuda') to prevent gradient underflow."
+
+  - id: gradient_checkpointing
+    title: Gradient Checkpointing
+    category: Memory
+    graph_id: vram_breakdown
+    related: [use_4bit_qlora, batch_size]
+    sources:
+      - "Chen et al. (2016) — Training Deep Nets with Sublinear Memory Cost (arXiv:1604.06174)"
+    simple: Leave ON for SDXL, Flux, and 3B–7B models — slashes VRAM dramatically for only ~15–20% extra compute time.
+    why: Normally backpropagation saves every intermediate calculation from every layer in VRAM until the backward pass. Gradient checkpointing throws away those scratchpad notes and quickly recalculates only the few layers it needs on the fly.
+    under_the_hood: "Reduces activation memory from O(N_layers) to O(√N_layers) at the cost of one extra forward pass per layer block during backward. Enabled with use_reentrant=False so PyTorch autograd tracks PEFT LoRA gradients cleanly even when base inputs are frozen."
+
+  - id: lr_scheduler
+    title: Learning Rate Schedule
+    category: Optimization
+    graph_id: lr_schedule
+    related: [learning_rate, epochs]
+    sources:
+      - "Loshchilov & Hutter (2016) — SGDR: Stochastic Gradient Descent with Warm Restarts (arXiv:1608.03983)"
+    simple: Keep 'cosine' — it warms up gently at the start, learns fast in the middle, and glides smoothly to a stop.
+    why: Starting at full speed on Step 1 can jolt randomly initialized LoRA weights; warmup lets AdamW gather steady statistics first. Slowing down along a smooth cosine curve near the end helps weights settle into a sharp, clean minimum instead of bouncing around.
+    under_the_hood: "Implemented in _build_lr_lambda() (trainer.py): linear ramp t / T_warmup for t < T_warmup, followed by 0.5 · (1 + cos(π · progress)) for cosine decay down to 0 at total_steps."
+
+  - id: save_every_n_epochs
+    title: Checkpoint Interval
+    category: Evaluation
+    graph_id: loss_chart
+    related: [epochs, overfitting_and_validation, sample_prompts]
+    sources: []
+    simple: Save mid-run checkpoints so you can compare earlier and later epochs in Step 5 and pick the sweetest spot.
+    why: The very last epoch is often NOT the best one — sometimes Epoch 6 looks crisp and natural while Epoch 12 has started memorizing backgrounds. Saving checkpoints every few epochs gives you an undo button without retraining.
+    under_the_hood: "Writes checkpoint-epoch-NN/ folders inside the run directory. Step 5's discover_run_checkpoints() automatically loads every saved epoch into the Checkpoint Picker and Epoch × Strength Grid."
+
+  - id: seed
+    title: Random Seed
+    category: Evaluation
+    graph_id: ""
+    related: [sample_prompts]
+    sources: []
+    simple: Keep the same seed (e.g. 42) when comparing two experiments so differences come from your settings, not luck.
+    why: Training shuffles your dataset, samples random diffusion noise, and initializes LoRA matrix A randomly. Fixing the seed makes those coin flips repeatable so A/B comparisons between Rank 8 and Rank 32 are fair.
+    under_the_hood: "Seeds Python random, PyTorch CPU/CUDA RNGs, and inference generators (_reseed_torch in inference.py), plus fixed-noise-level validation seeding for low-variance diffusion validation loss."
+
+  - id: dry_run
+    title: Practice / Dry-Run Mode
+    category: Basics
+    graph_id: loss_chart
+    related: [loss_and_smoothing]
+    sources: []
+    simple: Turn ON to test your whole workflow, charts, and Lab Notebook in seconds without downloading models or using VRAM.
+    why: Dry-Run reads your real dataset, exercises the background worker, and simulates loss and validation curves so you can confirm paths, captions, and controls work before starting a multi-minute GPU run.
+    under_the_hood: "Executes _run_dry_run() in trainer.py inside the exact same isolated python -m lora_studio.worker JSON-line subprocess used for real GPU runs."
+
+  - id: loss_and_smoothing
+    title: Training Loss & Noise vs. Trend
+    category: Evaluation
+    graph_id: loss_chart
+    related: [overfitting_and_validation, gradient_clipping]
+    sources:
+      - "Ho et al. (2020) — Denoising Diffusion Probabilistic Models (arXiv:2006.11239)"
+    simple: Follow the bold smoothed trend line — ignore single jagged up-and-down step spikes, which are normal batch noise.
+    why: Each training step sees a different photo (and for diffusion, a different random noise level). An easy low-noise step might score 0.05 while the next hard high-noise step scores 0.28 — that jump does NOT mean training broke! Exponential smoothing averages away batch luck so you see the true learning curve.
+    under_the_hood: "Exponential Moving Average (EMA): s_t = α · L_t + (1 - α) · s_{t-1} (α = 0.15). Comparing raw final_loss to raw min(loss) triggers false overfitting alerts on 94–100% of noisy healthy diffusion runs; LoRA Studio evaluates convergence exclusively on smoothed loss and held-out validation loss."
+
+  - id: overfitting_and_validation
+    title: Overfitting & Hold-Out Validation
+    category: Evaluation
+    graph_id: loss_chart
+    related: [loss_and_smoothing, save_every_n_epochs, lora_rank]
+    sources:
+      - "Ruiz et al. (2022) — DreamBooth: Fine Tuning Text-to-Image Diffusion Models (arXiv:2208.12242)"
+    simple: Real overfitting happens when held-out Validation Loss starts rising while Training Loss keeps dropping.
+    why: Memorizing your exact training photos or sentences makes Training Loss look tiny, but the model gets rigid on brand-new prompts. Holding back ~10% of your dataset as an unseen quiz (Validation Split) lets LoRA Studio measure true generalization directly.
+    under_the_hood: "When a dataset has ≥ 8 items, LoRA Studio deterministically holds back ~10% (min 1–2 items) for periodic validation passes under torch.no_grad(). For diffusion models, validation evaluates fixed deterministic timesteps and fixed noise seeds per validation image, eliminating Monte Carlo timestep variance."
+
+  - id: gradient_clipping
+    title: Gradient Size & Clipping
+    category: Optimization
+    graph_id: loss_chart
+    related: [learning_rate, loss_and_smoothing]
+    sources:
+      - "Pascanu et al. (2013) — On the difficulty of training Recurrent Neural Networks (arXiv:1211.5063)"
+    simple: Automatically caps unusually huge gradient spikes so one weird photo or audio clip cannot wreck your LoRA.
+    why: "Occasionally a single tricky batch produces an outsized gradient ('exploding gradient'). Gradient clipping acts like a surge protector: it keeps the direction of the update intact while trimming its magnitude down to a safe ceiling (1.0)."
+    under_the_hood: "Applies global L2 norm clipping torch.nn.utils.clip_grad_norm_(trainable_params, max_grad_norm=1.0) right before optimizer.step(). If ||g||_2 > 1.0, all gradients scale by 1.0 / ||g||_2 and LoRA Studio records a clipping event in the live metrics stream."

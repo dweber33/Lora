@@ -28,13 +28,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from lora_studio.core.concept_library import estimate_run_disk_mb
 from lora_studio.core.config import FIELD_EXPLANATIONS, TrainingConfig
 from lora_studio.core.dataset import scan_dataset
-from lora_studio.core.presets import Modality, ModelFamily, get_modality_spec, get_model_spec, get_preset_spec
+from lora_studio.core.presets import Modality, ModelFamily, get_modality_spec, get_model_spec, get_preset_params, get_preset_spec
 from lora_studio.core.system_info import EnvironmentStatus, GpuInfo, detect_hf_token, inspect_environment, query_gpu_info
 from lora_studio.core.text_dataset import scan_text_dataset
 from lora_studio.core.trainer import parse_event_line
 from lora_studio.core.voice_dataset import scan_voice_dataset
+from lora_studio.ui.edu_widgets import VRAMBreakdownWidget
 from lora_studio.ui.theme import PALETTE
 from lora_studio.ui.widgets import LossChartWidget, MetricCard
 
@@ -144,12 +146,35 @@ class TrainPage(QWidget):
 
         ctrl_row.addStretch(1)
 
+        self.open_notebook_btn = QPushButton("Lab Notebook")
+        self.open_notebook_btn.setObjectName("SecondaryButton")
+        self.open_notebook_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.open_notebook_btn.setToolTip("Open this run's auto-generated HTML Lab Notebook with charts and concept notes.")
+        self.open_notebook_btn.setEnabled(False)
+        self.open_notebook_btn.clicked.connect(self._open_lab_notebook)
+        ctrl_row.addWidget(self.open_notebook_btn)
+
         self.open_out_btn = QPushButton("Output Folder")
         self.open_out_btn.setObjectName("SecondaryButton")
         self.open_out_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.open_out_btn.clicked.connect(self._open_output_folder)
         ctrl_row.addWidget(self.open_out_btn)
         layout.addWidget(ctrl_card)
+
+        # Errors-that-teach panel (shown automatically if a run hits CUDA Out of Memory)
+        self.oom_teach_card = QFrame()
+        self.oom_teach_card.setObjectName("ErrorBanner")
+        self.oom_teach_card.setVisible(False)
+        oom_col = QVBoxLayout(self.oom_teach_card)
+        oom_col.setContentsMargins(14, 10, 14, 10)
+        oom_col.setSpacing(6)
+        self.oom_teach_lbl = QLabel()
+        self.oom_teach_lbl.setWordWrap(True)
+        self.oom_teach_lbl.setStyleSheet("font-size: 12px; color: #FECACA; background: transparent;")
+        oom_col.addWidget(self.oom_teach_lbl)
+        self.oom_vram_bar = VRAMBreakdownWidget()
+        oom_col.addWidget(self.oom_vram_bar)
+        layout.addWidget(self.oom_teach_card)
 
         kpi_row = QHBoxLayout()
         kpi_row.setSpacing(10)
@@ -347,12 +372,19 @@ class TrainPage(QWidget):
         mod_spec = get_modality_spec(modality)
         mspec = get_model_spec(self.config.get_model_family())
         pspec = get_preset_spec(self.config.get_preset())
+        hp = get_preset_params(self.config.get_model_family(), self.config.get_preset())
         est_steps = self.config.estimate_total_steps(item_count)
+        est_disk_mb = estimate_run_disk_mb(
+            self.config.get_model_family(),
+            self.config.lora_rank,
+            self.config.epochs,
+            self.config.save_every_n_epochs,
+        )
 
         summary_line = (
             f"<b>Plan ({mod_spec.name}):</b> {self.config.project_name or '(unnamed)'} • "
             f"{mspec.short_name} ({pspec.name}) • "
-            f"{item_label} • ~{est_steps} steps • "
+            f"{item_label} • ~{est_steps} steps • Est. {hp.estimated_time_hint} • ~{est_disk_mb:.0f} MB disk • "
             f"Output: <code>{self.config.project_output_path()}</code>"
         )
 
@@ -470,6 +502,8 @@ class TrainPage(QWidget):
 
         self.loss_chart.clear()
         self._clear_preview_gallery()
+        self.oom_teach_card.setVisible(False)
+        self.open_notebook_btn.setEnabled(False)
         self.log_view.clear()
         self._stdout_buffer = ""
         self._last_line_was_cr = False
@@ -595,6 +629,7 @@ class TrainPage(QWidget):
             epoch = int(evt.get("epoch", 1))
             total_epochs = int(evt.get("total_epochs", 1))
             loss = float(evt.get("loss", 0.0))
+            smoothed = float(evt.get("smoothed_loss", loss))
             lr = float(evt.get("lr", 0.0))
             eta = float(evt.get("eta_seconds", 0.0))
 
@@ -602,9 +637,20 @@ class TrainPage(QWidget):
             self.progress_bar.setValue(pct)
             self.progress_bar.setFormat(f"Epoch {epoch}/{total_epochs} — Step {step}/{total} ({pct}%)")
             self.progress_card.set_metric(f"{step} / {total}", f"Epoch {epoch}/{total_epochs} • ETA {_format_eta(eta)}")
-            self.loss_card.set_metric(f"{loss:.4f}", f"LR: {lr:.2e}")
+            self.loss_card.set_metric(f"{smoothed:.4f}", f"Raw {loss:.3f} • LR {lr:.2e}")
             self.loss_chart.add_point(step, loss)
-            self._append_log(f"Step {step}/{total} (Epoch {epoch}/{total_epochs}) | loss={loss:.4f} | lr={lr:.2e}")
+            self._append_log(f"Step {step}/{total} (Epoch {epoch}/{total_epochs}) | loss={loss:.4f} (trend {smoothed:.4f}) | lr={lr:.2e}")
+        elif etype == "metrics":
+            step = int(evt.get("step", 0))
+            gn = float(evt.get("grad_norm", 0.0))
+            clipped = bool(evt.get("clipped", False))
+            self.loss_chart.add_metric(step, gn, clipped)
+        elif etype == "val_metrics":
+            step = int(evt.get("step", 0))
+            ep = int(evt.get("epoch", 1))
+            vloss = float(evt.get("val_loss", 0.0))
+            self.loss_chart.add_val_point(step, ep, vloss)
+            self._append_log(f"[Validation] Epoch {ep} (Step {step}) | held-out val_loss={vloss:.4f}")
         elif etype == "checkpoint":
             self._append_log(f"[Checkpoint Saved] Epoch {evt.get('epoch', '?')} → {evt.get('path', '')}")
         elif etype == "sample":
@@ -621,6 +667,8 @@ class TrainPage(QWidget):
             early = bool(evt.get("stopped_early_saved", False))
             if out_dir:
                 self._last_output_dir = Path(out_dir)
+                if (self._last_output_dir / "lab_notebook.html").is_file():
+                    self.open_notebook_btn.setEnabled(True)
             self.progress_bar.setValue(100 if not early else self.progress_bar.value())
             self.progress_bar.setFormat("Stopped & Saved ✓" if early else "Completed — 100%")
             self.stage_card.set_metric(
@@ -636,9 +684,31 @@ class TrainPage(QWidget):
             self.stage_card.set_metric("Stopped", msg, PALETTE["warning"])
             self._append_log(f"[Stopped] {msg}")
         elif etype == "error":
-            msg = evt.get("message", "Unknown training error.")
+            msg = str(evt.get("message", "Unknown training error."))
             self.stage_card.set_metric("Error", "Check log below for details", PALETTE["danger"])
             self._append_log(f"[Error] {msg}")
+            if "out of memory" in msg.lower() or "outofmemoryerror" in msg.lower():
+                self._show_oom_teaching_banner()
+
+    def _show_oom_teaching_banner(self) -> None:
+        gpu_gb = self._cached_gpu.vram_total_gb if self._cached_gpu.available else None
+        bd = self.oom_vram_bar.update_estimate(
+            self.config.get_model_family(),
+            self.config.get_preset(),
+            use_4bit_qlora=self.config.use_4bit_qlora,
+            gradient_checkpointing=self.config.gradient_checkpointing,
+            rank=self.config.lora_rank,
+            batch_size=self.config.batch_size,
+            gpu_vram_gb=gpu_gb,
+        )
+        self.oom_teach_lbl.setText(
+            f"<b>GPU ran out of memory (OOM) — here is why &amp; what to change on Step 3:</b> {bd.takeaway}"
+        )
+        self.oom_teach_card.setVisible(True)
+
+    def _open_lab_notebook(self) -> None:
+        if self._last_output_dir and (self._last_output_dir / "lab_notebook.html").is_file():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str((self._last_output_dir / "lab_notebook.html").resolve())))
 
     def _on_process_error(self, proc: QProcess, err) -> None:
         """Handle worker launch failures cleanly so UI buttons never get stuck disabled."""

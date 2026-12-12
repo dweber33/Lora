@@ -25,6 +25,7 @@ from lora_studio.core.project_state import ProjectState
 from lora_studio.core.system_info import query_gpu_info
 from lora_studio.ui.dataset_builder_dialog import DatasetBuilderDialog
 from lora_studio.ui.export_dialog import ExportLoRADialog
+from lora_studio.ui.edu_widgets import DepthSwitchBar
 from lora_studio.ui.pages.dataset_page import DatasetPage
 from lora_studio.ui.pages.guide_page import GuidePage
 from lora_studio.ui.pages.projects_page import ProjectsPage
@@ -126,6 +127,22 @@ class MainWindow(QMainWindow):
 
         sb_layout.addStretch()
 
+        # Global 3-Depth Learning Control (Simple | Why | Deep)
+        depth_card = QFrame()
+        depth_card.setObjectName("Card")
+        depth_lay = QVBoxLayout(depth_card)
+        depth_lay.setContentsMargins(10, 8, 10, 8)
+        depth_lay.setSpacing(5)
+
+        depth_title = QLabel("LEARNING DEPTH")
+        depth_title.setObjectName("SidebarSection")
+        depth_lay.addWidget(depth_title)
+
+        self.depth_switch = DepthSwitchBar(self.project_state.learning_depth, compact=True)
+        self.depth_switch.depth_changed.connect(self.project_state.set_learning_depth)
+        depth_lay.addWidget(self.depth_switch)
+        sb_layout.addWidget(depth_card)
+
         # Bottom Hardware Pill
         gpu_card = QFrame()
         gpu_card.setObjectName("Card")
@@ -200,6 +217,11 @@ class MainWindow(QMainWindow):
         self.test_page.jump_to_page.connect(self.select_page)
         self.test_page.export_lora_requested.connect(self.open_export_dialog)
         self.guide_page.environment_updated.connect(self.train_page.invalidate_env_cache)
+        self.guide_page.concept_explored.connect(self.project_state.mark_concept_explored)
+        self.project_state.learning_depth_changed.connect(self._on_learning_depth_changed)
+        self.project_state.concepts_progress_changed.connect(self.guide_page.set_explored_progress)
+        self._on_learning_depth_changed(self.project_state.learning_depth)
+        self.guide_page.set_explored_ids(self.project_state.explored_concepts)
 
         # Prevent Train and Try Your LoRA from launching two simultaneous GPU workers
         self.test_page.set_gpu_busy_checker(
@@ -211,6 +233,12 @@ class MainWindow(QMainWindow):
 
         self._refresh_mode_pill()
         self.select_page(0)
+
+    def _on_learning_depth_changed(self, depth: str) -> None:
+        self.depth_switch.set_depth(depth, emit_signal=False)
+        self.setup_page.set_learning_depth(depth)
+        self.settings_page.set_learning_depth(depth)
+        self.guide_page.set_learning_depth(depth)
 
     def _refresh_mode_pill(self) -> None:
         mod = self.config.get_modality()

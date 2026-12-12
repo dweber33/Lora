@@ -175,7 +175,20 @@ def test_discover_checkpoints_and_training_advice(tmp_path: Path):
     final_st = run_dir / "final.safetensors"
     final_st.write_bytes(b"12")
     (run_dir / "training_summary.json").write_text(
-        json.dumps({"epochs": 12, "final_loss": 0.09, "best_loss": 0.05, "dry_run": False}),
+        json.dumps(
+            {
+                "epochs": 12,
+                "final_loss": 0.09,
+                "best_loss": 0.05,
+                "loss_history": [0.40, 0.32, 0.25, 0.19, 0.14, 0.10, 0.08, 0.06],
+                "val_loss_history": [
+                    {"epoch": 4, "loss": 0.22},
+                    {"epoch": 8, "loss": 0.14},
+                    {"epoch": 12, "loss": 0.21},
+                ],
+                "dry_run": False,
+            }
+        ),
         encoding="utf-8",
     )
 
@@ -184,7 +197,8 @@ def test_discover_checkpoints_and_training_advice(tmp_path: Path):
 
     adv_over = analyze_training_advice(run_dir)
     assert adv_over["status"] == "warn"
-    assert "overfitting" in adv_over["advice"].lower()
+    assert adv_over["source_label"] == "Measured from your run"
+    assert "overfitting" in adv_over["headline"].lower() or "overfitting" in adv_over["advice"].lower()
 
     adv_good = analyze_training_advice(losses=[0.50, 0.40, 0.30, 0.20, 0.14, 0.10, 0.08, 0.07, 0.06])
     assert adv_good["status"] in ("ok", "info")

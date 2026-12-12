@@ -2,6 +2,27 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.13.0] — 2026-12-12
+
+### Added
+- **3-Depth Concept Library & Global Learning Depth Switch (`lora_studio/core/concepts.yaml`, `concept_library.py`, `project_state.py`, `main_window.py`, `guide_page.py`):**
+  - Stored all 30 LoRA concepts (every setting + loss smoothing, hold-out validation, and gradient clipping) in a single YAML source of truth at three depths: **Simple** (default one-liner), **Why** (plain-English intuition + analogy), and **Under the hood** (math, exact code mapping, and original academic paper citations: LoRA, QLoRA, DreamBooth, Whisper, DDPM, SNAC, SGDR, Gradient Checkpointing).
+  - Added a persistent global **Learning Depth** toggle (`Simple | Why | Deep`) in the sidebar and transformed `Learn & Setup` into an interactive **Concepts Library** with category filters, per-card depth switches, and live `"X of 30 concepts explored"` progress tracking.
+- **Interactive Data-Driven Charts with One-Sentence Takeaways (`lora_studio/ui/edu_widgets.py`, `widgets.py`):**
+  - **Step 1 — Live GPU VRAM Breakdown Bar:** Visual stacked memory bar (`Base Weights` / `LoRA` / `Optimizer` / `Activations`) against your detected GPU's VRAM limit, explaining why 4-bit NF4 quantization and gradient checkpointing work.
+  - **Step 2 — Modality-Aware Dataset Insight Chart:** Image tag frequency & aspect-ratio breakdown (explaining what the trigger word absorbs), Text token-length histogram against `max_seq_length` with live `[Masked Prompt] → [Trained Answer]` preview, and Voice clip-duration histogram + total recording minutes.
+  - **Step 3 — Live LoRA Anatomy & Learning Rate Schedule Preview:** Visualizes frozen base matrix $W_0$ beside low-rank matrices $B$ and $A$ (updating trainable parameter count, `% of base model`, and `.safetensors` file size live as you change Rank/Alpha) alongside a live warmup + decay LR curve.
+  - **Step 4 — Smoothed Loss + Validation Loss + Gradient Stability & OOM-Teaching Panel:** Plots raw noisy steps (faint), bold EMA smoothed trend line, held-out validation diamonds, and gradient clipping ticks with a plain-English one-sentence takeaway above the chart, shows expected training time & disk space before Start, and renders the run's VRAM breakdown bar with the exact fix if a run ever hits CUDA Out of Memory.
+- **Hold-Out Validation Split, `metrics`/`val_metrics` Events & Automatic Per-Run Lab Notebook (`lora_studio/core/trainer.py`, `lab_notebook.py`):**
+  - Deterministically holds back ~10% of datasets with ≥8 items for validation passes (using fixed-seed deterministic noise levels for diffusion models to eliminate Monte Carlo timestep jitter).
+  - Emits structured `metrics` (`grad_norm`, `clipped`, `smoothed_loss`, `vram_gb`, `steps_per_sec`) and `val_metrics` events from the worker.
+  - Auto-generates a self-contained **`lab_notebook.html`** (with inline SVG Loss/Validation, LR, and VRAM charts + collapsible 3-depth concept deep-dives) and **`lab_notebook.md`** in every run folder, accessible in 1 click from Step 4 and Step 5.
+
+### Fixed
+- **Eliminated False Overfitting Alerts (`lora_studio/core/export_tools.py`):**
+  - Replaced single-step `final_loss > best_loss * 1.15` (which falsely fired on 94–100% of healthy noisy diffusion runs) with held-out validation loss analysis and EMA-smoothed + OLS drift detection, clearly badging every insight as **`Measured from your run`** or **`Rule of thumb`**.
+  - Verified against a 200-run Monte Carlo mild & moderate noise simulation benchmark in `tests/test_educational_v013.py` (**78 total tests passing**).
+
 ## [0.12.0] — 2026-12-12
 
 ### Added

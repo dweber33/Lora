@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
+from lora_studio.core.concept_library import compute_ema_series
 from lora_studio.core.config import TrainingConfig
 from lora_studio.core.presets import Modality, ModelFamily, get_model_spec
 
@@ -86,14 +87,83 @@ def discover_run_checkpoints(lora_or_run_path: str | Path) -> List[CheckpointEnt
     return entries
 
 
+def _ols_slope_tstat(values: Sequence[float]) -> tuple[float, float]:
+    """Compute OLS linear slope and Student-t statistic over evenly spaced points (detects real drift vs noise)."""
+    n = len(values)
+    if n < 4:
+        return 0.0, 0.0
+    xs = [float(i) for i in range(n)]
+    ys = [float(v) for v in values]
+    mx = (n - 1) / 2.0
+    my = sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    if sxx <= 1e-12:
+        return 0.0, 0.0
+    sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    slope = sxy / sxx
+    intercept = my - slope * mx
+    sse = sum((y - (intercept + slope * x)) ** 2 for x, y in zip(xs, ys))
+    dof = max(1, n - 2)
+    se_slope = ((sse / dof) / sxx) ** 0.5
+    t_stat = slope / se_slope if se_slope > 1e-12 else (999.0 if slope > 0 else (-999.0 if slope < 0 else 0.0))
+    return slope, t_stat
+
+
+def summarize_loss_takeaway(
+    losses: Optional[Sequence[float]] = None,
+    val_losses: Optional[Sequence[float]] = None,
+) -> str:
+    """Return a plain-English one-sentence takeaway above the loss chart (readable by beginners & screen readers)."""
+    raw = [float(x) for x in (losses or ()) if x is not None]
+    vals = [float(x) for x in (val_losses or ()) if x is not None]
+    if not raw:
+        return "Waiting for training steps — your smoothed loss trend and validation checkpoints will appear here."
+    smoothed = compute_ema_series(raw, alpha=0.15)
+    start_v = smoothed[0]
+    end_v = smoothed[-1]
+    if len(raw) < 4:
+        return f"Training started — current smoothed loss is {end_v:.4f}."
+
+    pct_drop = ((start_v - end_v) / start_v * 100.0) if start_v > 1e-9 else 0.0
+    tail = smoothed[len(smoothed) // 2 :]
+    slope, t_stat = _ols_slope_tstat(tail)
+
+    if len(vals) >= 2:
+        v_min = min(vals)
+        v_last = vals[-1]
+        if v_last > v_min * 1.10 and vals.index(v_min) < len(vals) - 1:
+            return (
+                f"Smoothed training loss fell {max(0.0, pct_drop):.0f}%, but held-out validation loss rose "
+                f"({v_min:.4f} → {v_last:.4f}) — earlier checkpoint likely generalizes better."
+            )
+        return (
+            f"Smoothed loss fell {max(0.0, pct_drop):.0f}% ({start_v:.3f} → {end_v:.3f}) "
+            f"and held-out validation loss is steady/improving ({v_last:.4f})."
+        )
+
+    if pct_drop >= 10.0 and not (slope > 0 and t_stat > 2.8):
+        trend = "and is still improving" if slope < 0 else "and has leveled off cleanly"
+        return f"Your smoothed loss fell {pct_drop:.0f}% ({start_v:.3f} → {end_v:.3f}) {trend}."
+    if slope > 0 and t_stat > 2.8 and end_v > min(smoothed) * 1.15:
+        return f"Smoothed loss drifted upward late in the run ({min(smoothed):.3f} → {end_v:.3f}) — try a lower learning rate."
+    return f"Smoothed loss moved from {start_v:.3f} to {end_v:.3f} across {len(raw)} steps."
+
+
 def analyze_training_advice(
     run_dir_or_file: str | Path | None = None,
     *,
     losses: Optional[Sequence[float]] = None,
+    val_losses: Optional[Sequence[float]] = None,
+    val_epochs: Optional[Sequence[int]] = None,
     modality: str = "",
     model_family: str = "",
 ) -> Dict[str, str]:
-    """Produce modality-aware, plain-English next-step training advice from loss history or training_summary.json."""
+    """Produce scientifically accurate, noise-resistant training advice labeled 'Measured from your run' vs 'Rule of thumb'.
+
+    Never fires false overfitting warnings from single-step noisy min vs final loss (which falsely triggers on 94-100%
+    of healthy noisy diffusion runs). Uses held-out validation loss when available, and EMA-smoothed trend + OLS
+    drift testing otherwise.
+    """
     summary: Dict[str, Any] = {}
     if run_dir_or_file:
         p = Path(run_dir_or_file)
@@ -112,91 +182,205 @@ def analyze_training_advice(
     is_voice = eff_mod == Modality.VOICE.value
     is_whisper = eff_fam in (ModelFamily.WHISPER_SMALL.value, ModelFamily.WHISPER_MEDIUM.value)
     is_text = eff_mod == Modality.TEXT.value
-
-    final_loss = summary.get("final_loss")
-    best_loss = summary.get("best_loss")
-    epochs = int(summary.get("epochs") or 0)
     dry_run = bool(summary.get("dry_run", False))
-
-    if losses and len(losses) >= 6:
-        first_third = sum(losses[: max(1, len(losses) // 3)]) / max(1, len(losses) // 3)
-        last_third = sum(losses[-max(1, len(losses) // 3) :]) / max(1, len(losses) // 3)
-        min_loss = min(losses)
-        min_idx = list(losses).index(min_loss)
-        if last_third > min_loss * 1.18 and min_idx < len(losses) * 0.75:
-            return {
-                "status": "warn",
-                "headline": "Possible overtraining late in the run",
-                "advice": "Loss hit its lowest point earlier and rose toward the end. Try an earlier checkpoint from the Version picker or cut Learning Rate in half.",
-            }
-        if first_third > 0 and (first_third - last_third) / first_third < 0.08:
-            return {
-                "status": "warn",
-                "headline": "Loss barely changed — model may be undertrained",
-                "advice": "Try switching to the Balanced preset, adding a few more epochs, or checking your dataset labels.",
-            }
 
     if dry_run:
         return {
             "status": "info",
+            "source_label": "Rule of thumb",
             "headline": "Practice / Dry-Run adapter",
             "advice": "This folder is from Dry-Run mode. Turn off Dry-Run Mode on Step 4 to train real GPU LoRA weights.",
+            "takeaway": "Practice Dry-Run completed — ready for a real GPU run.",
         }
 
-    if isinstance(final_loss, (int, float)) and isinstance(best_loss, (int, float)) and best_loss > 0:
-        if final_loss > best_loss * 1.15:
-            rec_ep = max(1, int(round(epochs * 0.7))) if epochs > 2 else max(1, epochs - 1)
+    # Resolve loss series and held-out validation points (explicit args win over summary JSON)
+    raw_losses: List[float] = [float(x) for x in (losses if losses is not None else (summary.get("loss_history") or ())) if x is not None]
+    val_pts_raw = summary.get("val_loss_history") or []
+    resolved_val_losses: List[float] = []
+    resolved_val_epochs: List[int] = []
+    if val_losses is not None:
+        resolved_val_losses = [float(x) for x in val_losses if x is not None]
+        resolved_val_epochs = [int(e) for e in (val_epochs or range(1, len(resolved_val_losses) + 1))]
+    elif isinstance(val_pts_raw, list) and val_pts_raw:
+        for item in val_pts_raw:
+            if isinstance(item, dict) and item.get("loss") is not None:
+                resolved_val_losses.append(float(item["loss"]))
+                resolved_val_epochs.append(int(item.get("epoch", len(resolved_val_epochs) + 1)))
+            elif isinstance(item, (int, float)):
+                resolved_val_losses.append(float(item))
+                resolved_val_epochs.append(len(resolved_val_epochs) + 1)
+
+    takeaway = summarize_loss_takeaway(raw_losses, resolved_val_losses)
+
+    # 1. TRUE OVERFITTING CHECK: Held-out validation split (measured directly!)
+    if len(resolved_val_losses) >= 2:
+        v_min = min(resolved_val_losses)
+        v_min_idx = resolved_val_losses.index(v_min)
+        v_last = resolved_val_losses[-1]
+        best_ep = resolved_val_epochs[v_min_idx] if v_min_idx < len(resolved_val_epochs) else (v_min_idx + 1)
+
+        train_falling = True
+        if len(raw_losses) >= 6:
+            sm = compute_ema_series(raw_losses, alpha=0.15)
+            train_falling = sm[-1] <= sm[0] * 0.98
+
+        if v_min > 0 and v_last > v_min * 1.10 and v_min_idx < len(resolved_val_losses) - 1 and train_falling:
             return {
                 "status": "warn",
-                "headline": f"Final loss ({final_loss:.4f}) is above best loss ({best_loss:.4f})",
-                "advice": f"Later epochs may be overfitting. Test an earlier checkpoint (around Epoch {rec_ep}) using the Checkpoint picker below, or retrain with fewer epochs.",
+                "source_label": "Measured from your run",
+                "headline": f"Overfitting detected on held-out data (best at Epoch {best_ep})",
+                "advice": (
+                    f"Held-out validation loss hit its lowest at Epoch {best_ep} ({v_min:.4f}) and rose to {v_last:.4f} "
+                    "while training loss kept dropping. Select that earlier checkpoint in Step 5 or retrain with fewer epochs."
+                ),
+                "takeaway": takeaway,
             }
+
+        return {
+            "status": "ok",
+            "source_label": "Measured from your run",
+            "headline": f"Healthy generalization (Val loss {v_last:.4f} • Best {v_min:.4f} at Ep {best_ep})",
+            "advice": (
+                "Held-out validation loss stayed steady or improved through the run with no signs of overfitting. "
+                "Test your LoRA below — you're in great shape to Export!"
+            ),
+            "takeaway": takeaway,
+        }
+
+    # 2. SMOOTHED TRAINING LOSS TREND (noise-resistant EMA + OLS drift check; never confuses batch noise for overfitting)
+    if len(raw_losses) >= 6:
+        smoothed = compute_ema_series(raw_losses, alpha=0.15)
+        w = max(3, len(smoothed) // 5)
+        early_mean = sum(smoothed[:w]) / w
+        tail_mean = sum(smoothed[-w:]) / w
+
+        # Check for genuine late upward instability (not noise):
+        # Require BOTH a statistically strong positive slope in the second half (t > 3.2)
+        # AND the smoothed tail mean rising materially (>20%) above the lowest rolling window.
+        half = smoothed[len(smoothed) // 2 :]
+        slope, t_stat = _ols_slope_tstat(half)
+        win_means = [sum(smoothed[i : i + w]) / w for i in range(0, max(1, len(smoothed) - w + 1))]
+        min_win = min(win_means) if win_means else tail_mean
+        min_win_idx = win_means.index(min_win) if win_means else 0
+
+        if slope > 0 and t_stat > 3.2 and min_win > 0 and tail_mean > min_win * 1.20 and min_win_idx < len(win_means) - 1:
+            return {
+                "status": "warn",
+                "source_label": "Measured from your run",
+                "headline": "Training instability late in the run (smoothed loss rose)",
+                "advice": (
+                    f"Smoothed training loss rose from {min_win:.4f} to {tail_mean:.4f} late in training. "
+                    "That usually means the Learning Rate is slightly too high — try an earlier checkpoint or cut Learning Rate in half."
+                ),
+                "takeaway": takeaway,
+            }
+
+        if early_mean > 0 and (early_mean - tail_mean) / early_mean < 0.05 and len(raw_losses) >= 12:
+            return {
+                "status": "warn",
+                "source_label": "Measured from your run",
+                "headline": "Smoothed loss barely changed — model may be undertrained",
+                "advice": "Try switching to the Balanced preset, adding a few more epochs, or verifying your dataset captions/transcripts.",
+                "takeaway": takeaway,
+            }
+
         if is_voice and not is_whisper:
             return {
                 "status": "ok",
-                "headline": f"Healthy convergence (Final {final_loss:.4f} • Best {best_loss:.4f})",
-                "advice": "Pick a test sentence below and click 'Speak & Compare' to listen to Base vs Your Voice right here. Try different checkpoints if the voice sounds slightly robotic.",
+                "source_label": "Measured from your run",
+                "headline": f"Healthy smoothed trend ({early_mean:.4f} → {tail_mean:.4f})",
+                "advice": "Pick a test sentence below and click 'Speak & Compare' to hear your trained voice. Compare checkpoints if you want slightly more or less adaptation.",
+                "takeaway": takeaway,
             }
         if is_voice and is_whisper:
             return {
                 "status": "ok",
-                "headline": f"Healthy convergence (Final {final_loss:.4f} • Best {best_loss:.4f})",
+                "source_label": "Measured from your run",
+                "headline": f"Healthy smoothed trend ({early_mean:.4f} → {tail_mean:.4f})",
                 "advice": "Pick a short .wav recording below and click 'Transcribe & Compare' to check accuracy on your voice or jargon.",
+                "takeaway": takeaway,
             }
         if is_text:
             return {
                 "status": "ok",
-                "headline": f"Healthy convergence (Final {final_loss:.4f} • Best {best_loss:.4f})",
-                "advice": "Enter a test prompt below to compare Base LLM vs Your LoRA's tone and accuracy. When happy, click Export LoRA… for an Ollama Modelfile.",
+                "source_label": "Measured from your run",
+                "headline": f"Healthy smoothed trend ({early_mean:.4f} → {tail_mean:.4f})",
+                "advice": "Send a test prompt below to compare Base LLM vs Your LoRA's tone and accuracy, then Export LoRA… for an Ollama Modelfile.",
+                "takeaway": takeaway,
             }
         return {
             "status": "ok",
-            "headline": f"Healthy convergence (Final {final_loss:.4f} • Best {best_loss:.4f})",
-            "advice": "Compare checkpoints at Strength 0.6–1.0 in Base vs LoRA or Epoch Grid mode. If it looks sharp and follows new prompts, you're ready to Export!",
+            "source_label": "Measured from your run",
+            "headline": f"Healthy smoothed trend ({early_mean:.4f} → {tail_mean:.4f})",
+            "advice": "Compare checkpoints at Strength 0.6–1.0 in Base vs LoRA or Epoch Grid mode to confirm visual sharpness on new prompts.",
+            "takeaway": takeaway,
+        }
+
+    # 3. LEGACY RUNS (only scalar final_loss / best_loss, no history or validation split) — NEVER falsely claim overfitting!
+    smoothed_final = summary.get("smoothed_final_loss") or summary.get("final_loss")
+    if isinstance(smoothed_final, (int, float)):
+        if is_voice and not is_whisper:
+            return {
+                "status": "ok",
+                "source_label": "Rule of thumb",
+                "headline": f"Training finished (Smoothed/Final loss {smoothed_final:.4f})",
+                "advice": "Single-step loss is noisy, so listen to your voice below across checkpoints to judge real quality.",
+                "takeaway": f"Run finished at loss {smoothed_final:.4f} — compare checkpoints below.",
+            }
+        if is_voice and is_whisper:
+            return {
+                "status": "ok",
+                "source_label": "Rule of thumb",
+                "headline": f"Training finished (Loss {smoothed_final:.4f})",
+                "advice": "Pick a short .wav recording below to compare Base Whisper vs your fine-tuned LoRA.",
+                "takeaway": f"Run finished at loss {smoothed_final:.4f}.",
+            }
+        if is_text:
+            return {
+                "status": "ok",
+                "source_label": "Rule of thumb",
+                "headline": f"Training finished (Loss {smoothed_final:.4f})",
+                "advice": "Test brand-new prompts below that weren't in your training file to check generalization.",
+                "takeaway": f"Run finished at loss {smoothed_final:.4f}.",
+            }
+        return {
+            "status": "ok",
+            "source_label": "Rule of thumb",
+            "headline": f"Training finished (Loss {smoothed_final:.4f})",
+            "advice": "Compare checkpoints in Epoch Grid mode at Strength 0.6–1.0 — visual tests beat raw single-step loss numbers.",
+            "takeaway": f"Run finished at loss {smoothed_final:.4f} — compare checkpoints in Epoch Grid.",
         }
 
     if is_voice and not is_whisper:
         return {
             "status": "info",
+            "source_label": "Rule of thumb",
             "headline": "Ready to listen to your Voice LoRA",
             "advice": "Choose a test sentence below and click 'Speak & Compare' to hear your trained voice right inside LoRA Studio.",
+            "takeaway": takeaway,
         }
     if is_voice and is_whisper:
         return {
             "status": "info",
+            "source_label": "Rule of thumb",
             "headline": "Ready to test Whisper transcription",
             "advice": "Browse to a short .wav clip below and compare Base Whisper vs your fine-tuned LoRA side-by-side.",
+            "takeaway": takeaway,
         }
     if is_text:
         return {
             "status": "info",
+            "source_label": "Rule of thumb",
             "headline": "Ready to chat with your Text LoRA",
             "advice": "Type a prompt below to compare Base LLM vs Your LoRA side-by-side.",
+            "takeaway": takeaway,
         }
     return {
         "status": "info",
+        "source_label": "Rule of thumb",
         "headline": "Ready to evaluate",
         "advice": "Test your LoRA side-by-side against the base model or run an Epoch Grid to find the cleanest checkpoint.",
+        "takeaway": takeaway,
     }
 
 

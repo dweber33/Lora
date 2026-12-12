@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lora-studio"
-version = "0.12.0"
+version = "0.13.0"
 description = "A native, beginner-friendly desktop GUI for training Image, Text (LLM), and Voice LoRAs."
 readme = "README.md"
 license = "MIT"
@@ -45,6 +45,9 @@ lora-studio-worker = "lora_studio.worker:main"
 
 [tool.setuptools.packages.find]
 include = ["lora_studio*"]
+
+[tool.setuptools.package-data]
+"lora_studio.core" = ["*.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -24,19 +24,25 @@ def default_app_state_path() -> Path:
 
 def load_app_state(state_path: Optional[Path] = None) -> Dict[str, Any]:
     path = Path(state_path) if state_path is not None else default_app_state_path()
+    defaults: Dict[str, Any] = {
+        "schema_version": 1,
+        "last_project_path": "",
+        "recent_projects": [],
+        "custom_export_dir": "",
+        "learning_depth": "simple",
+        "explored_concepts": [],
+    }
     if not path.is_file():
-        return {"schema_version": 1, "last_project_path": "", "recent_projects": [], "custom_export_dir": ""}
+        return dict(defaults)
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
-            raw.setdefault("schema_version", 1)
-            raw.setdefault("last_project_path", "")
-            raw.setdefault("recent_projects", [])
-            raw.setdefault("custom_export_dir", "")
+            for k, v in defaults.items():
+                raw.setdefault(k, v)
             return raw
     except Exception:
         pass
-    return {"schema_version": 1, "last_project_path": "", "recent_projects": [], "custom_export_dir": ""}
+    return dict(defaults)
 
 
 def save_app_state(data: Dict[str, Any], state_path: Optional[Path] = None) -> Path:
@@ -90,6 +96,8 @@ class ProjectState(QObject):
     modality_changed = Signal(str)
     dataset_changed = Signal()
     project_saved = Signal(str)
+    learning_depth_changed = Signal(str)
+    concepts_progress_changed = Signal(int, int)
 
     def __init__(
         self,
@@ -102,6 +110,38 @@ class ProjectState(QObject):
         self.config = config
         self._app_state_path = app_state_path
         self._active_project_file: Optional[Path] = None
+        state = load_app_state(self._app_state_path)
+        depth = str(state.get("learning_depth", "simple") or "simple")
+        self._learning_depth = depth if depth in ("simple", "why", "under_the_hood") else "simple"
+        self._explored_concepts: List[str] = [str(c) for c in (state.get("explored_concepts") or [])]
+
+    @property
+    def learning_depth(self) -> str:
+        return self._learning_depth
+
+    def set_learning_depth(self, depth: str) -> None:
+        cleaned = depth if depth in ("simple", "why", "under_the_hood") else "simple"
+        if cleaned == self._learning_depth:
+            return
+        self._learning_depth = cleaned
+        state = load_app_state(self._app_state_path)
+        state["learning_depth"] = cleaned
+        save_app_state(state, self._app_state_path)
+        self.learning_depth_changed.emit(cleaned)
+
+    @property
+    def explored_concepts(self) -> List[str]:
+        return list(self._explored_concepts)
+
+    def mark_concept_explored(self, concept_id: str, total_concepts: int = 30) -> None:
+        cid = (concept_id or "").strip()
+        if not cid or cid in self._explored_concepts:
+            return
+        self._explored_concepts.append(cid)
+        state = load_app_state(self._app_state_path)
+        state["explored_concepts"] = list(self._explored_concepts)
+        save_app_state(state, self._app_state_path)
+        self.concepts_progress_changed.emit(len(self._explored_concepts), total_concepts)
 
     @property
     def active_project_file(self) -> Optional[Path]:

@@ -24,15 +24,17 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from lora_studio.core.concept_library import get_concept, render_concept_tooltip
 from lora_studio.core.config import FIELD_EXPLANATIONS, TrainingConfig
 from lora_studio.core.presets import Modality, ModelFamily, get_modality_spec, get_model_spec, get_preset_spec
 from lora_studio.core.system_info import detect_hf_token, save_hf_token, validate_hf_token_format
+from lora_studio.ui.edu_widgets import LoRAAnatomyWidget, LRScheduleWidget
 from lora_studio.ui.hf_token_dialog import HFTokenGuideDialog, _TokenVerifyWorker
 from lora_studio.ui.theme import PALETTE
 
 
-def _explained_block(field_key: str, widget: QWidget) -> QWidget:
-    """Wrap any form input with its plain-English label, subtitle, and hover tip."""
+def _explained_block(field_key: str, widget: QWidget, registry: list | None = None) -> QWidget:
+    """Wrap any form input with its 3-depth concept-backed label, subtitle, and hover tip."""
     exp = FIELD_EXPLANATIONS[field_key]
     box = QWidget()
     box.setStyleSheet("background: transparent;")
@@ -53,18 +55,22 @@ def _explained_block(field_key: str, widget: QWidget) -> QWidget:
         "background-color: #1E3A5F; color: #93C5FD; border-radius: 9px; "
         "font-size: 11px; font-weight: 700;"
     )
-    info_badge.setToolTip(f"{exp.plain_english}\n\nTip: {exp.tip}")
+    tip_text = render_concept_tooltip(field_key, "simple") or f"{exp.plain_english}\n\nTip: {exp.tip}"
+    info_badge.setToolTip(tip_text)
     title_row.addWidget(info_badge)
     title_row.addStretch()
     col.addLayout(title_row)
 
-    short_lbl = QLabel(exp.short_help)
+    concept = get_concept(field_key)
+    short_lbl = QLabel(concept.simple if concept else exp.short_help)
     short_lbl.setWordWrap(True)
     short_lbl.setStyleSheet("font-size: 11px; color: #94A3B8; background: transparent;")
     col.addWidget(short_lbl)
 
-    widget.setToolTip(f"{exp.plain_english}\n\nTip: {exp.tip}")
+    widget.setToolTip(tip_text)
     col.addWidget(widget)
+    if registry is not None:
+        registry.append((field_key, short_lbl, info_badge, widget))
     return box
 
 
@@ -80,6 +86,8 @@ class SettingsPage(QWidget):
         super().__init__(parent)
         self.config = config
         self._syncing = False
+        self._learning_depth = "simple"
+        self._explained_refs: list = []
         self._hf_verify_worker: _TokenVerifyWorker | None = None
 
         outer = QVBoxLayout(self)
@@ -266,6 +274,15 @@ class SettingsPage(QWidget):
         adv_header_layout.addWidget(self.toggle_adv_btn)
         layout.addWidget(adv_header_card)
 
+        # Live interactive educational visuals (LoRA Anatomy + LR Schedule Preview)
+        viz_row = QHBoxLayout()
+        viz_row.setSpacing(12)
+        self.lora_anatomy_widget = LoRAAnatomyWidget()
+        self.lr_schedule_widget = LRScheduleWidget()
+        viz_row.addWidget(self.lora_anatomy_widget, 1)
+        viz_row.addWidget(self.lr_schedule_widget, 1)
+        layout.addLayout(viz_row)
+
         # Collapsible Advanced Card
         self.adv_card = QFrame()
         self.adv_card.setObjectName("Card")
@@ -278,24 +295,24 @@ class SettingsPage(QWidget):
         self.rank_spin = QSpinBox()
         self.rank_spin.setRange(1, 128)
         self.rank_spin.valueChanged.connect(self._write_back)
-        adv_grid.addWidget(_explained_block("lora_rank", self.rank_spin), 0, 0)
+        adv_grid.addWidget(_explained_block("lora_rank", self.rank_spin, self._explained_refs), 0, 0)
 
         self.alpha_spin = QSpinBox()
         self.alpha_spin.setRange(1, 256)
         self.alpha_spin.valueChanged.connect(self._write_back)
-        adv_grid.addWidget(_explained_block("lora_alpha", self.alpha_spin), 0, 1)
+        adv_grid.addWidget(_explained_block("lora_alpha", self.alpha_spin, self._explained_refs), 0, 1)
 
         self.lr_spin = QDoubleSpinBox()
         self.lr_spin.setDecimals(6)
         self.lr_spin.setRange(0.000001, 0.01)
         self.lr_spin.setSingleStep(0.00002)
         self.lr_spin.valueChanged.connect(self._write_back)
-        adv_grid.addWidget(_explained_block("learning_rate", self.lr_spin), 1, 0)
+        adv_grid.addWidget(_explained_block("learning_rate", self.lr_spin, self._explained_refs), 1, 0)
 
         self.epochs_spin = QSpinBox()
         self.epochs_spin.setRange(1, 100)
         self.epochs_spin.valueChanged.connect(self._write_back)
-        adv_grid.addWidget(_explained_block("epochs", self.epochs_spin), 1, 1)
+        adv_grid.addWidget(_explained_block("epochs", self.epochs_spin, self._explained_refs), 1, 1)
 
         # Modality-specific primary sizing row (row 2, col 0)
         self.resolution_combo = QComboBox()
@@ -420,6 +437,17 @@ class SettingsPage(QWidget):
 
         self.refresh_from_config()
 
+    def set_learning_depth(self, depth: str) -> None:
+        self._learning_depth = depth
+        for key, short_lbl, badge, widget in self._explained_refs:
+            concept = get_concept(key)
+            if concept is not None:
+                short_lbl.setText(concept.text_for_depth(depth))
+            tip = render_concept_tooltip(key, depth)
+            if tip:
+                badge.setToolTip(tip)
+                widget.setToolTip(tip)
+
     def _toggle_advanced(self, checked: bool) -> None:
         self.adv_card.setVisible(checked)
         self.toggle_adv_btn.setText("Hide Advanced Settings ▴" if checked else "Show Advanced Settings ▾")
@@ -506,6 +534,19 @@ class SettingsPage(QWidget):
             f"Rank {self.config.lora_rank} • Alpha {self.config.lora_alpha} • "
             f"LR {self.config.learning_rate:.1e} • {self.config.epochs} Epochs • "
             f"{extra} • {self.config.mixed_precision.upper()}"
+        )
+        self.lora_anatomy_widget.update_anatomy(
+            self.config.get_model_family(),
+            self.config.lora_rank,
+            self.config.lora_alpha,
+        )
+        est_items = 20 if modality == Modality.IMAGE else (200 if modality == Modality.TEXT else 60)
+        est_steps = max(10, self.config.estimate_total_steps(est_items))
+        self.lr_schedule_widget.update_schedule(
+            self.config.learning_rate,
+            self.config.lr_scheduler,
+            self.config.lr_warmup_steps,
+            est_steps,
         )
 
     def _write_back(self) -> None:

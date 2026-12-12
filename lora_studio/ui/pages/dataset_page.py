@@ -54,6 +54,7 @@ from lora_studio.core.voice_dataset import (
     write_transcript,
 )
 from lora_studio.ui.dataset_builder_dialog import DatasetBuilderDialog
+from lora_studio.ui.edu_widgets import DatasetInsightWidget
 from lora_studio.ui.theme import PALETTE
 from lora_studio.ui.widgets import FolderDropZone
 
@@ -142,6 +143,9 @@ class DatasetPage(QWidget):
         self.builder_btn.clicked.connect(lambda _checked=False: self.open_dataset_builder())
         header_row.addWidget(self.builder_btn, 0, Qt.AlignmentFlag.AlignTop)
         root.addLayout(header_row)
+
+        self.insight_widget = DatasetInsightWidget()
+        root.addWidget(self.insight_widget)
 
         self.mode_stack = QStackedWidget()
         self.mode_stack.addWidget(self._build_image_panel())  # 0: IMAGE
@@ -708,6 +712,7 @@ class DatasetPage(QWidget):
                 trigger_word=self.config.trigger_word,
             )
         self.health_body.setText(_format_health_html(self.summary.checks))
+        self.insight_widget.update_image_stats(self.summary.items, self.config.trigger_word)
 
     def _on_image_selected(self, row: int) -> None:
         if row < 0 or row >= len(self.summary.items):
@@ -818,6 +823,7 @@ class DatasetPage(QWidget):
             self.save_text_btn.setEnabled(False)
 
         self.text_health_body.setText(_format_health_html(self.text_summary.checks))
+        self.insight_widget.update_text_stats(self.text_summary.items, self.config.max_seq_length)
 
     def _on_text_selected(self, row: int) -> None:
         if row < 0 or row >= len(self.text_summary.items):
@@ -924,6 +930,7 @@ class DatasetPage(QWidget):
             self.save_voice_btn.setEnabled(False)
 
         self.voice_health_body.setText(_format_health_html(self.voice_summary.checks))
+        self.insight_widget.update_voice_stats(self.voice_summary.items, self.config.max_audio_seconds)
 
     def _on_voice_selected(self, row: int) -> None:
         if row < 0 or row >= len(self.voice_summary.items):

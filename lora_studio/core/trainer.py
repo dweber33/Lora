@@ -66,6 +66,19 @@ def _flag_set(flag: Optional[Path]) -> bool:
     return bool(flag and flag.exists())
 
 
+def split_train_val(items: List[Any], val_ratio: float = 0.10, seed: int = 42) -> Tuple[List[Any], List[Any]]:
+    """Deterministically hold back ~10% of items for validation when dataset has >= 8 items."""
+    if len(items) < 8:
+        return list(items), []
+    n_val = max(1, min(len(items) // 5, int(round(len(items) * val_ratio))))
+    indices = list(range(len(items)))
+    random.Random(seed).shuffle(indices)
+    val_set = set(indices[:n_val])
+    train_items = [item for i, item in enumerate(items) if i not in val_set]
+    val_items = [item for i, item in enumerate(items) if i in val_set]
+    return train_items, val_items
+
+
 def _save_run_metadata(
     out_dir: Path,
     config: TrainingConfig,
@@ -81,9 +94,18 @@ def _save_run_metadata(
         "preset": config.preset,
         "base_model": config.base_model,
         "trigger_word": config.trigger_word if config.get_modality() == Modality.IMAGE else "",
+        "epochs": config.epochs,
         "completed_at": datetime.now(timezone.utc).isoformat(),
         **summary_extra,
     }
+    try:
+        from lora_studio.core.lab_notebook import generate_lab_notebook
+
+        nb_html, nb_md = generate_lab_notebook(out_dir, config, summary)
+        summary["lab_notebook_html"] = str(nb_html)
+        summary["lab_notebook_md"] = str(nb_md)
+    except Exception as exc:
+        emit_event("log", message=f"Note: Lab Notebook generation skipped ({exc}).")
     (out_dir / "training_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
 
@@ -251,10 +273,13 @@ def _run_training_loop(
     cancel_flag: Optional[Path] = None,
     save_cancel_flag: Optional[Path] = None,
     sample_fn: Optional[Callable[[Path, int], None]] = None,
+    val_fn: Optional[Callable[[int], Optional[float]]] = None,
+    run_metrics: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, int, float, Optional[float], float, List[str]]:
     """Shared gradient-accumulation loop for Image, Text, and Voice LoRA training.
 
     Returns (status: 'completed'|'cancelled'|'saved_and_stopped', global_step, final_loss, best_loss, elapsed_seconds, checkpoints).
+    Populates `run_metrics` (when provided) with full smoothed/raw loss, validation, and gradient histories.
     """
     import torch
 
@@ -274,16 +299,55 @@ def _run_training_loop(
     checkpoints: List[str] = []
     final_loss = 0.0
     best_loss: Optional[float] = None
+    ema_loss: Optional[float] = None
+    ema_alpha = 0.15
+    loss_history: List[float] = []
+    smoothed_history: List[float] = []
+    grad_norm_history: List[float] = []
+    val_loss_history: List[Dict[str, Any]] = []
+    clip_count = 0
+    peak_vram_gb = 0.0
     start_time = time.monotonic()
+
+    def _flush_metrics() -> None:
+        if run_metrics is None:
+            return
+        run_metrics.clear()
+        run_metrics.update(
+            {
+                "loss_history": [round(x, 5) for x in loss_history],
+                "smoothed_loss_history": [round(x, 5) for x in smoothed_history],
+                "smoothed_final_loss": round(smoothed_history[-1], 5) if smoothed_history else None,
+                "smoothed_best_loss": round(min(smoothed_history), 5) if smoothed_history else None,
+                "val_loss_history": list(val_loss_history),
+                "grad_norm_history": [round(x, 4) for x in grad_norm_history],
+                "clip_count": clip_count,
+                "peak_vram_gb": round(peak_vram_gb, 2),
+            }
+        )
+
+    def _eval_validation(ep: int) -> None:
+        if val_fn is None:
+            return
+        try:
+            vloss = val_fn(ep)
+            if vloss is not None and math.isfinite(float(vloss)):
+                vval = round(float(vloss), 5)
+                val_loss_history.append({"epoch": ep, "step": global_step, "loss": vval})
+                emit_event("val_metrics", epoch=ep, step=global_step, val_loss=vval)
+        except Exception as exc:
+            emit_event("log", message=f"Warning: validation pass at epoch {ep} skipped: {exc}")
 
     for epoch in range(1, config.epochs + 1):
         for batch_idx, batch in enumerate(dataloader):
             if _flag_set(save_cancel_flag):
                 emit_event("stage", stage=f"Stopping & saving LoRA at epoch {epoch}, step {global_step}...")
                 save_fn(out_dir)
+                _flush_metrics()
                 return ("saved_and_stopped", global_step, final_loss, best_loss, round(time.monotonic() - start_time, 2), checkpoints)
             if _flag_set(cancel_flag):
                 emit_event("cancelled", message=f"Training stopped by user at epoch {epoch}, step {global_step}.")
+                _flush_metrics()
                 return ("cancelled", global_step, final_loss, best_loss, round(time.monotonic() - start_time, 2), checkpoints)
 
             loss = forward_step(batch)
@@ -303,11 +367,11 @@ def _run_training_loop(
             if should_step:
                 if use_grad_scaler:
                     scaler.unscale_(optimizer)
-                    torch.nn.utils.clip_grad_norm_(trainable_params, config.max_grad_norm)
+                    gn = float(torch.nn.utils.clip_grad_norm_(trainable_params, config.max_grad_norm))
                     scaler.step(optimizer)
                     scaler.update()
                 else:
-                    torch.nn.utils.clip_grad_norm_(trainable_params, config.max_grad_norm)
+                    gn = float(torch.nn.utils.clip_grad_norm_(trainable_params, config.max_grad_norm))
                     optimizer.step()
 
                 lr_scheduler.step()
@@ -317,8 +381,23 @@ def _run_training_loop(
                 final_loss = accum_loss / max(1, accum_count)
                 if math.isfinite(final_loss):
                     best_loss = final_loss if best_loss is None else min(best_loss, final_loss)
+                    ema_loss = final_loss if ema_loss is None else (ema_alpha * final_loss + (1.0 - ema_alpha) * ema_loss)
+                    loss_history.append(final_loss)
+                    smoothed_history.append(ema_loss)
+                clipped = bool(math.isfinite(gn) and gn > config.max_grad_norm)
+                if math.isfinite(gn):
+                    grad_norm_history.append(gn)
+                if clipped:
+                    clip_count += 1
+                if torch.cuda.is_available():
+                    try:
+                        peak_vram_gb = max(peak_vram_gb, torch.cuda.max_memory_allocated() / (1024.0**3))
+                    except Exception:
+                        pass
+
                 accum_loss, accum_count = 0.0, 0
-                elapsed = time.monotonic() - start_time
+                elapsed = max(1e-6, time.monotonic() - start_time)
+                steps_per_sec = global_step / elapsed
                 eta = max(0.0, (elapsed / global_step) * max(0, total_steps - global_step))
 
                 emit_event(
@@ -328,29 +407,45 @@ def _run_training_loop(
                     epoch=epoch,
                     total_epochs=config.epochs,
                     loss=round(final_loss, 5),
+                    smoothed_loss=round(ema_loss if ema_loss is not None else final_loss, 5),
                     lr=optimizer.param_groups[0]["lr"],
                     eta_seconds=round(eta, 1),
                 )
+                emit_event(
+                    "metrics",
+                    step=global_step,
+                    epoch=epoch,
+                    loss=round(final_loss, 5),
+                    smoothed_loss=round(ema_loss if ema_loss is not None else final_loss, 5),
+                    grad_norm=round(gn, 4) if math.isfinite(gn) else 0.0,
+                    clipped=clipped,
+                    vram_gb=round(peak_vram_gb, 2),
+                    steps_per_sec=round(steps_per_sec, 3),
+                )
 
-        if config.save_every_n_epochs > 0 and epoch % config.save_every_n_epochs == 0 and epoch < config.epochs:
+        is_ckpt_ep = config.save_every_n_epochs > 0 and epoch % config.save_every_n_epochs == 0 and epoch < config.epochs
+        if is_ckpt_ep:
             ckpt_dir = out_dir / f"checkpoint_epoch_{epoch:02d}"
             ckpt_dir.mkdir(parents=True, exist_ok=True)
             save_fn(ckpt_dir)
             checkpoints.append(str(ckpt_dir))
             emit_event("checkpoint", path=str(ckpt_dir), epoch=epoch, step=global_step)
+            _eval_validation(epoch)
             if sample_fn is not None:
                 try:
                     sample_fn(out_dir / "samples", epoch)
                 except Exception as exc:
                     emit_event("log", message=f"Warning: checkpoint sample preview failed: {exc}")
 
-    # Generate final-epoch preview samples if configured
+    # Final epoch validation & preview samples
+    _eval_validation(config.epochs)
     if sample_fn is not None:
         try:
             sample_fn(out_dir / "samples", config.epochs)
         except Exception as exc:
             emit_event("log", message=f"Warning: final sample preview failed: {exc}")
 
+    _flush_metrics()
     return ("completed", global_step, final_loss, best_loss, round(time.monotonic() - start_time, 2), checkpoints)
 
 
@@ -389,6 +484,11 @@ def _run_dry_run(
     rng = random.Random(config.seed)
     start_time = time.monotonic()
     losses: List[float] = []
+    smoothed_losses: List[float] = []
+    grad_norms: List[float] = []
+    val_loss_history: List[Dict[str, Any]] = []
+    clip_count = 0
+    ema_val: Optional[float] = None
     checkpoints: List[str] = []
     stopped_and_saved = False
 
@@ -407,10 +507,17 @@ def _run_dry_run(
 
         base_loss = (start_loss - floor_loss) * math.exp(-2.1 * progress_ratio) + floor_loss
         loss = max(0.02, base_loss + rng.uniform(-jitter, jitter))
+        ema_val = loss if ema_val is None else (0.15 * loss + 0.85 * ema_val)
         losses.append(loss)
+        smoothed_losses.append(ema_val)
+        gn = round(max(0.12, rng.gauss(0.55, 0.25)), 4)
+        clipped = gn > config.max_grad_norm
+        grad_norms.append(gn)
+        if clipped:
+            clip_count += 1
 
         lr = config.learning_rate * (0.5 * (1.0 + math.cos(math.pi * progress_ratio)))
-        elapsed = time.monotonic() - start_time
+        elapsed = max(1e-6, time.monotonic() - start_time)
         eta = max(0.0, (elapsed / step) * (total_steps - step))
 
         emit_event(
@@ -420,12 +527,27 @@ def _run_dry_run(
             epoch=epoch,
             total_epochs=epochs,
             loss=round(loss, 5),
+            smoothed_loss=round(ema_val, 5),
             lr=lr,
             eta_seconds=round(eta, 1),
+        )
+        emit_event(
+            "metrics",
+            step=step,
+            epoch=epoch,
+            loss=round(loss, 5),
+            smoothed_loss=round(ema_val, 5),
+            grad_norm=gn,
+            clipped=clipped,
+            vram_gb=0.0,
+            steps_per_sec=round(step / elapsed, 2),
         )
 
         if step % steps_per_epoch == 0 and config.save_every_n_epochs > 0:
             if epoch % config.save_every_n_epochs == 0 and epoch < epochs:
+                v_loss = round(max(0.02, base_loss * 1.04 + rng.uniform(-jitter * 0.3, jitter * 0.3)), 5)
+                val_loss_history.append({"epoch": epoch, "step": step, "loss": v_loss})
+                emit_event("val_metrics", epoch=epoch, step=step, val_loss=v_loss)
                 ckpt_file = out_dir / f"{config.safe_project_slug()}_epoch{epoch:02d}_dryrun.txt"
                 ckpt_file.write_text(
                     f"Dry-run {modality.value} checkpoint at epoch {epoch}, step {step}, loss {loss:.5f}\n",
@@ -444,6 +566,11 @@ def _run_dry_run(
                     draw.text((18, 56), config.sample_prompts[0][:44], fill=(147, 197, 253))
                     im.save(sample_img)
                     emit_event("sample", path=str(sample_img), epoch=epoch, prompt=config.sample_prompts[0])
+
+    if losses and not stopped_and_saved:
+        final_v = round(max(0.02, smoothed_losses[-1] * 1.03), 5)
+        val_loss_history.append({"epoch": epochs, "step": len(losses), "loss": final_v})
+        emit_event("val_metrics", epoch=epochs, step=len(losses), val_loss=final_v)
 
     if modality == Modality.IMAGE and config.sample_prompts and not stopped_and_saved:
         samples_dir = out_dir / "samples"
@@ -471,9 +598,18 @@ def _run_dry_run(
             "dry_run": True,
             "stopped_early_saved": stopped_and_saved,
             "items": item_count,
+            "val_items": max(1, int(round(item_count * 0.1))) if item_count >= 8 else 0,
             "total_steps": len(losses),
             "final_loss": round(losses[-1], 5) if losses else None,
             "best_loss": best_loss,
+            "smoothed_final_loss": round(smoothed_losses[-1], 5) if smoothed_losses else None,
+            "smoothed_best_loss": round(min(smoothed_losses), 5) if smoothed_losses else None,
+            "loss_history": [round(x, 5) for x in losses],
+            "smoothed_loss_history": [round(x, 5) for x in smoothed_losses],
+            "val_loss_history": val_loss_history,
+            "grad_norm_history": grad_norms,
+            "clip_count": clip_count,
+            "peak_vram_gb": 0.0,
             "elapsed_seconds": elapsed_seconds,
             "checkpoints": checkpoints,
             "output_file": str(final_note),
@@ -603,14 +739,36 @@ def _run_image_training(
                 "caption": item.caption.strip() or self.default_caption,
             }
 
+    train_img_items, val_img_items = split_train_val(ds_summary.items, val_ratio=0.10, seed=config.seed)
+    if val_img_items:
+        emit_event(
+            "log",
+            message=f"Held back {len(val_img_items)} image(s) ({len(train_img_items)} train / {len(val_img_items)} val) for low-variance fixed-seed validation.",
+        )
+
     dataset = ImageCaptionDataset(
-        ds_summary.items,
+        train_img_items,
         resolution=config.resolution,
         default_caption=config.trigger_word,
         center_crop=config.center_crop,
         random_flip=config.random_flip,
     )
     dataloader = DataLoader(dataset, batch_size=config.batch_size, shuffle=True, drop_last=False)
+    val_img_loader = (
+        DataLoader(
+            ImageCaptionDataset(
+                val_img_items,
+                resolution=config.resolution,
+                default_caption=config.trigger_word,
+                center_crop=True,
+                random_flip=False,
+            ),
+            batch_size=1,
+            shuffle=False,
+        )
+        if val_img_items and model_family != ModelFamily.FLUX
+        else None
+    )
 
     emit_event("stage", stage=f"Loading {model_spec.short_name} base model...")
     base_source = config.base_model.strip()
@@ -953,6 +1111,29 @@ def _run_image_training(
     emit_event("stage", stage=f"Training {model_spec.short_name} LoRA...")
     trainable_model.train()
 
+    img_run_metrics: Dict[str, Any] = {}
+
+    def _image_val_fn(_ep: int) -> Optional[float]:
+        if val_img_loader is None:
+            return None
+        # Save/restore RNG so validation evaluates identical deterministic noise levels every epoch (eliminating Monte Carlo jitter)
+        cpu_state = torch.get_rng_state()
+        cuda_state = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+        try:
+            torch.manual_seed(config.seed + 1337)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(config.seed + 1337)
+            vals: List[float] = []
+            with torch.no_grad():
+                for vb in val_img_loader:
+                    vloss = forward_step(vb)
+                    vals.append(float(vloss.detach().item()))
+            return (sum(vals) / len(vals)) if vals else None
+        finally:
+            torch.set_rng_state(cpu_state)
+            if cuda_state is not None:
+                torch.cuda.set_rng_state_all(cuda_state)
+
     status, global_step, final_loss, best_loss, elapsed_seconds, checkpoints = _run_training_loop(
         config=config,
         out_dir=out_dir,
@@ -964,6 +1145,8 @@ def _run_image_training(
         cancel_flag=cancel_flag,
         save_cancel_flag=save_cancel_flag,
         sample_fn=sample_fn,
+        val_fn=_image_val_fn if val_img_loader is not None else None,
+        run_metrics=img_run_metrics,
     )
     if status == "cancelled":
         return 0
@@ -983,13 +1166,15 @@ def _run_image_training(
         {
             "dry_run": False,
             "stopped_early_saved": status == "saved_and_stopped",
-            "items": ds_summary.image_count,
+            "items": len(train_img_items),
+            "val_items": len(val_img_items) if val_img_loader is not None else 0,
             "total_steps": global_step,
             "final_loss": round(final_loss, 5),
             "best_loss": round(best_loss, 5) if best_loss is not None else None,
             "elapsed_seconds": elapsed_seconds,
             "checkpoints": checkpoints,
             "output_file": str(friendly_weights if friendly_weights.exists() else out_dir),
+            **img_run_metrics,
         },
     )
     emit_event(
@@ -1119,12 +1304,19 @@ def _run_text_training(
         )
         return 1
 
+    train_rows, val_rows = split_train_val(encoded_rows, val_ratio=0.10, seed=config.seed)
+    if val_rows:
+        emit_event("log", message=f"Held back {len(val_rows)} text example(s) ({len(train_rows)} train / {len(val_rows)} val) for validation.")
+
     class EncodedTextDataset(Dataset):
+        def __init__(self, rows: List[Dict[str, List[int]]]) -> None:
+            self._rows = rows
+
         def __len__(self) -> int:
-            return len(encoded_rows)
+            return len(self._rows)
 
         def __getitem__(self, idx: int) -> Dict[str, List[int]]:
-            return encoded_rows[idx]
+            return self._rows[idx]
 
     pad_id = tokenizer.pad_token_id or 0
 
@@ -1142,7 +1334,8 @@ def _run_text_training(
             "labels": torch.tensor(labels, dtype=torch.long),
         }
 
-    dataloader = DataLoader(EncodedTextDataset(), batch_size=config.batch_size, shuffle=True, collate_fn=_collate)
+    dataloader = DataLoader(EncodedTextDataset(train_rows), batch_size=config.batch_size, shuffle=True, collate_fn=_collate)
+    val_loader = DataLoader(EncodedTextDataset(val_rows), batch_size=1, shuffle=False, collate_fn=_collate) if val_rows else None
     trainable_params = [p for p in model.parameters() if p.requires_grad]
 
     def save_fn(path: Path) -> None:
@@ -1153,16 +1346,30 @@ def _run_text_training(
         moved = {k: v.to(device) for k, v in batch.items()}
         return model(**moved).loss
 
+    def _text_val_fn(_ep: int) -> Optional[float]:
+        if val_loader is None:
+            return None
+        model.eval()
+        vals: List[float] = []
+        try:
+            with torch.no_grad():
+                for vb in val_loader:
+                    vals.append(float(forward_step(vb).detach().item()))
+        finally:
+            model.train()
+        return (sum(vals) / len(vals)) if vals else None
+
     emit_event(
         "log",
         message=(
             f"Starting {model_spec.name} Text LoRA training on {device} "
-            f"(examples={len(encoded_rows)}, rank={config.lora_rank}, max_seq={config.max_seq_length}, out={out_dir})."
+            f"(examples={len(train_rows)}, val={len(val_rows)}, rank={config.lora_rank}, max_seq={config.max_seq_length}, out={out_dir})."
         ),
     )
     emit_event("stage", stage=f"Training {model_spec.short_name} Text LoRA...")
     model.train()
 
+    txt_run_metrics: Dict[str, Any] = {}
     status, global_step, final_loss, best_loss, elapsed_seconds, checkpoints = _run_training_loop(
         config=config,
         out_dir=out_dir,
@@ -1173,6 +1380,8 @@ def _run_text_training(
         use_grad_scaler=use_grad_scaler,
         cancel_flag=cancel_flag,
         save_cancel_flag=save_cancel_flag,
+        val_fn=_text_val_fn if val_loader is not None else None,
+        run_metrics=txt_run_metrics,
     )
     if status == "cancelled":
         return 0
@@ -1188,7 +1397,8 @@ def _run_text_training(
         {
             "dry_run": False,
             "stopped_early_saved": status == "saved_and_stopped",
-            "items": len(encoded_rows),
+            "items": len(train_rows),
+            "val_items": len(val_rows),
             "dropped_overlong": dropped_overlong,
             "total_steps": global_step,
             "final_loss": round(final_loss, 5),
@@ -1196,6 +1406,7 @@ def _run_text_training(
             "elapsed_seconds": elapsed_seconds,
             "checkpoints": checkpoints,
             "output_file": str(out_dir),
+            **txt_run_metrics,
         },
     )
     emit_event(
@@ -1412,10 +1623,18 @@ def _run_voice_training(
         )
         return 1
 
+    transcribed, val_voice_clips = split_train_val(transcribed, val_ratio=0.10, seed=config.seed)
+    if val_voice_clips:
+        emit_event(
+            "log",
+            message=f"Held back {len(val_voice_clips)} voice clip(s) ({len(transcribed)} train / {len(val_voice_clips)} val) for validation.",
+        )
+
     device, weight_dtype = _select_device_and_dtype(config)
     use_grad_scaler = device.type == "cuda" and weight_dtype == torch.float16
     model_spec = get_model_spec(model_family)
     out_dir = config.create_run_output_path()
+    val_voice_loader = None
 
     emit_event("stage", stage=f"Loading {model_spec.short_name} voice model...")
 
@@ -1453,11 +1672,14 @@ def _run_voice_training(
         bos_id = getattr(base_model.config, "decoder_start_token_id", None)
 
         class WhisperDataset(Dataset):
+            def __init__(self, clips_list) -> None:
+                self._clips = clips_list
+
             def __len__(self) -> int:
-                return len(transcribed)
+                return len(self._clips)
 
             def __getitem__(self, idx: int):
-                clip = transcribed[idx]
+                clip = self._clips[idx]
                 wav = _load_audio_mono(clip.audio_path, config.sample_rate, effective_max_sec)
                 feats = processor.feature_extractor(wav, sampling_rate=config.sample_rate, return_tensors="pt").input_features[0]
                 raw_ids = processor.tokenizer(clip.transcript, truncation=True, max_length=256).input_ids
@@ -1470,7 +1692,9 @@ def _run_voice_training(
             labels = [b["labels"] + [-100] * (max_l - len(b["labels"])) for b in batch]
             return {"input_features": feats, "labels": torch.tensor(labels, dtype=torch.long)}
 
-        dataloader = DataLoader(WhisperDataset(), batch_size=config.batch_size, shuffle=True, collate_fn=_collate_whisper)
+        dataloader = DataLoader(WhisperDataset(transcribed), batch_size=config.batch_size, shuffle=True, collate_fn=_collate_whisper)
+        if val_voice_clips:
+            val_voice_loader = DataLoader(WhisperDataset(val_voice_clips), batch_size=1, shuffle=False, collate_fn=_collate_whisper)
 
         def forward_step(b):
             return model(
@@ -1506,11 +1730,14 @@ def _run_voice_training(
         )
 
         class SpeechT5Dataset(Dataset):
+            def __init__(self, clips_list) -> None:
+                self._clips = clips_list
+
             def __len__(self) -> int:
-                return len(transcribed)
+                return len(self._clips)
 
             def __getitem__(self, idx: int):
-                clip = transcribed[idx]
+                clip = self._clips[idx]
                 wav = _load_audio_mono(clip.audio_path, config.sample_rate, config.max_audio_seconds)
                 norm_text = normalize_text_for_speecht5(clip.transcript) or clip.transcript
                 enc = processor(text=norm_text, audio_target=wav, sampling_rate=config.sample_rate, return_tensors="pt")
@@ -1532,7 +1759,9 @@ def _run_voice_training(
                 mels.append(torch.nn.functional.pad(b["labels"], (0, 0, 0, m_pad), value=-100.0))
             return {"input_ids": torch.stack(in_ids), "attention_mask": torch.stack(attn), "labels": torch.stack(mels)}
 
-        dataloader = DataLoader(SpeechT5Dataset(), batch_size=config.batch_size, shuffle=True, collate_fn=_collate_t5)
+        dataloader = DataLoader(SpeechT5Dataset(transcribed), batch_size=config.batch_size, shuffle=True, collate_fn=_collate_t5)
+        if val_voice_clips:
+            val_voice_loader = DataLoader(SpeechT5Dataset(val_voice_clips), batch_size=1, shuffle=False, collate_fn=_collate_t5)
 
         def forward_step(b):
             return model(
@@ -1568,6 +1797,13 @@ def _run_voice_training(
             encoded_audio.append((clip.transcript, audio_tokens))
             if (idx + 1) % 10 == 0 or (idx + 1) == len(transcribed):
                 emit_event("log", message=f"Encoded {idx + 1}/{len(transcribed)} voice clips into 24 kHz SNAC tokens.")
+
+        encoded_audio_val: List[Tuple[str, List[int]]] = []
+        for clip in val_voice_clips:
+            wav_24k = _load_audio_mono(clip.audio_path, ORPHEUS_SAMPLE_RATE, effective_max_sec)
+            audio_tokens = encode_waveform_to_orpheus_tokens(wav_24k, snac_model, device)
+            if len(audio_tokens) >= ORPHEUS_TOKENS_PER_FRAME:
+                encoded_audio_val.append((clip.transcript, audio_tokens))
 
         del snac_model
         gc.collect()
@@ -1637,31 +1873,38 @@ def _run_voice_training(
 
         max_seq = max(512, int(config.max_seq_length or 2048))
         speaker_label = (config.speaker_name or config.safe_project_slug()).strip()
-        orpheus_rows: List[Tuple[List[int], List[int]]] = []
-        for transcript, audio_tokens in encoded_audio:
-            prompt_str = format_orpheus_prompt_text(transcript, speaker_label)
-            text_ids = list(tokenizer(prompt_str, add_special_tokens=False).input_ids)
-            in_ids, lbls = build_orpheus_training_sequence(text_ids, audio_tokens)
-            if len(in_ids) > max_seq:
-                # Truncate cleanly at a 7-token SNAC frame boundary, keeping END_OF_SPEECH + END_OF_AI
-                prompt_len = len(in_ids) - len(audio_tokens) - 2
-                avail_audio = max(0, max_seq - prompt_len - 2)
-                avail_audio -= avail_audio % ORPHEUS_TOKENS_PER_FRAME
-                if avail_audio < ORPHEUS_TOKENS_PER_FRAME:
-                    continue
-                in_ids, lbls = build_orpheus_training_sequence(text_ids, audio_tokens[:avail_audio])
-            orpheus_rows.append((in_ids, lbls))
+        def _build_orpheus_rows(pairs: List[Tuple[str, List[int]]]) -> List[Tuple[List[int], List[int]]]:
+            rows: List[Tuple[List[int], List[int]]] = []
+            for transcript, audio_tokens in pairs:
+                prompt_str = format_orpheus_prompt_text(transcript, speaker_label)
+                text_ids = list(tokenizer(prompt_str, add_special_tokens=False).input_ids)
+                in_ids, lbls = build_orpheus_training_sequence(text_ids, audio_tokens)
+                if len(in_ids) > max_seq:
+                    prompt_len = len(in_ids) - len(audio_tokens) - 2
+                    avail_audio = max(0, max_seq - prompt_len - 2)
+                    avail_audio -= avail_audio % ORPHEUS_TOKENS_PER_FRAME
+                    if avail_audio < ORPHEUS_TOKENS_PER_FRAME:
+                        continue
+                    in_ids, lbls = build_orpheus_training_sequence(text_ids, audio_tokens[:avail_audio])
+                rows.append((in_ids, lbls))
+            return rows
+
+        orpheus_rows = _build_orpheus_rows(encoded_audio)
+        orpheus_val_rows = _build_orpheus_rows(encoded_audio_val)
 
         if not orpheus_rows:
             emit_event("error", message="All Orpheus training examples exceeded max sequence length. Raise Max Sequence Length or shorten clips.")
             return 1
 
         class OrpheusDataset(Dataset):
+            def __init__(self, rows: List[Tuple[List[int], List[int]]]) -> None:
+                self._rows = rows
+
             def __len__(self) -> int:
-                return len(orpheus_rows)
+                return len(self._rows)
 
             def __getitem__(self, idx: int):
-                ids, lbls = orpheus_rows[idx]
+                ids, lbls = self._rows[idx]
                 return {"input_ids": ids, "labels": lbls}
 
         def _collate_orpheus(batch):
@@ -1678,7 +1921,9 @@ def _run_voice_training(
                 "labels": torch.tensor(lbls, dtype=torch.long),
             }
 
-        dataloader = DataLoader(OrpheusDataset(), batch_size=config.batch_size, shuffle=True, collate_fn=_collate_orpheus)
+        dataloader = DataLoader(OrpheusDataset(orpheus_rows), batch_size=config.batch_size, shuffle=True, collate_fn=_collate_orpheus)
+        if orpheus_val_rows:
+            val_voice_loader = DataLoader(OrpheusDataset(orpheus_val_rows), batch_size=1, shuffle=False, collate_fn=_collate_orpheus)
         target_dev = next(model.parameters()).device
 
         def forward_step(b):
@@ -1695,6 +1940,21 @@ def _run_voice_training(
         emit_event("error", message=f"Unsupported voice model family: {config.model_family}")
         return 1
 
+    def _voice_val_fn(_ep: int) -> Optional[float]:
+        if val_voice_loader is None:
+            return None
+        model.eval()
+        vals: List[float] = []
+        try:
+            with torch.no_grad():
+                for vb in val_voice_loader:
+                    vals.append(float(forward_step(vb).detach().item()))
+        finally:
+            model.train()
+        return (sum(vals) / len(vals)) if vals else None
+
+    voice_val_fn = _voice_val_fn if val_voice_loader is not None else None
+
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     emit_event(
         "log",
@@ -1706,6 +1966,7 @@ def _run_voice_training(
     emit_event("stage", stage=f"Training {model_spec.short_name} Voice LoRA...")
     model.train()
 
+    voice_run_metrics: Dict[str, Any] = {}
     status, global_step, final_loss, best_loss, elapsed_seconds, checkpoints = _run_training_loop(
         config=config,
         out_dir=out_dir,
@@ -1716,6 +1977,8 @@ def _run_voice_training(
         use_grad_scaler=use_grad_scaler,
         cancel_flag=cancel_flag,
         save_cancel_flag=save_cancel_flag,
+        val_fn=voice_val_fn,
+        run_metrics=voice_run_metrics,
     )
     if status == "cancelled":
         return 0
@@ -1732,12 +1995,14 @@ def _run_voice_training(
             "dry_run": False,
             "stopped_early_saved": status == "saved_and_stopped",
             "items": len(transcribed),
+            "val_items": len(val_voice_clips),
             "total_steps": global_step,
             "final_loss": round(final_loss, 5),
             "best_loss": round(best_loss, 5) if best_loss is not None else None,
             "elapsed_seconds": elapsed_seconds,
             "checkpoints": checkpoints,
             "output_file": str(out_dir),
+            **voice_run_metrics,
         },
     )
     emit_event(

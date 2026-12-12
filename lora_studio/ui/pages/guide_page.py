@@ -19,8 +19,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from lora_studio.core.concept_library import list_concepts
 from lora_studio.core.dependencies import CUDA_TORCH_INDEX_URL, ML_CORE_PACKAGES, TORCH_PACKAGES
 from lora_studio.core.system_info import inspect_environment
+from lora_studio.ui.edu_widgets import ConceptCard, DepthSwitchBar
 from lora_studio.ui.theme import PALETTE
 
 
@@ -59,14 +61,20 @@ GLOSSARY_CARDS = [
 
 
 class GuidePage(QWidget):
-    """Hardware & ML Dependency checker, 1-click installer, and Plain-English Multi-Modal LoRA Guide."""
+    """Hardware & ML Dependency checker, 1-click installer, and 3-Depth Interactive Concepts Explorer."""
 
     environment_updated = Signal()
+    concept_explored = Signal(str, int)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._install_proc: Optional[QProcess] = None
         self._install_stage = 0
+        self._learning_depth = "simple"
+        self._active_category = "All"
+        self._explored_ids: set[str] = set()
+        self._concept_cards: list[ConceptCard] = []
+        self._category_btns: dict[str, QPushButton] = {}
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -135,29 +143,79 @@ class GuidePage(QWidget):
 
         layout.addWidget(env_card)
 
-        guide_heading = QLabel("Plain-English Multi-Modal LoRA Field Guide")
+        # Interactive 3-Depth Concepts Explorer (reads directly from concepts.yaml)
+        concepts_all = list_concepts()
+        self._total_concepts = len(concepts_all)
+
+        exp_hdr_row = QHBoxLayout()
+        guide_heading = QLabel("Interactive LoRA Concepts Library (3 Depths)")
         guide_heading.setObjectName("SectionTitle")
-        layout.addWidget(guide_heading)
+        exp_hdr_row.addWidget(guide_heading)
 
-        for card_title, card_body in GLOSSARY_CARDS:
-            card = QFrame()
-            card.setObjectName("Card")
-            cl = QVBoxLayout(card)
-            cl.setContentsMargins(16, 14, 16, 14)
-            cl.setSpacing(6)
+        self.progress_pill = QLabel(f"0 of {self._total_concepts} concepts explored")
+        self.progress_pill.setStyleSheet(
+            f"background-color: #1D3557; color: {PALETTE['accent_soft']}; border: 1px solid #3B82F6; "
+            "border-radius: 9px; padding: 2px 10px; font-size: 11px; font-weight: 700;"
+        )
+        exp_hdr_row.addWidget(self.progress_pill)
+        exp_hdr_row.addStretch()
 
-            t = QLabel(card_title)
-            t.setStyleSheet("font-size: 14px; font-weight: 700; color: #93C5FD; background: transparent;")
-            cl.addWidget(t)
+        self.guide_depth_switch = DepthSwitchBar(self._learning_depth)
+        self.guide_depth_switch.depth_changed.connect(self.set_learning_depth)
+        exp_hdr_row.addWidget(self.guide_depth_switch)
+        layout.addLayout(exp_hdr_row)
 
-            b = QLabel(card_body)
-            b.setWordWrap(True)
-            b.setStyleSheet("font-size: 13px; color: #CBD5E1; background: transparent; line-height: 1.4;")
-            cl.addWidget(b)
+        # Category filter chips
+        cat_row = QHBoxLayout()
+        cat_row.setSpacing(6)
+        categories = ["All"] + sorted({c.category for c in concepts_all})
+        for cat in categories:
+            cbtn = QPushButton(cat)
+            cbtn.setObjectName("FilterChip")
+            cbtn.setCheckable(True)
+            cbtn.setChecked(cat == "All")
+            cbtn.setCursor(Qt.CursorShape.PointingHandCursor)
+            cbtn.clicked.connect(lambda _chk=False, k=cat: self._set_category_filter(k))
+            self._category_btns[cat] = cbtn
+            cat_row.addWidget(cbtn)
+        cat_row.addStretch()
+        layout.addLayout(cat_row)
+
+        for concept in concepts_all:
+            card = ConceptCard(concept, initial_depth=self._learning_depth)
+            card.explored.connect(self._on_card_explored)
+            self._concept_cards.append(card)
             layout.addWidget(card)
 
         layout.addStretch()
         self.refresh_status()
+
+    def _set_category_filter(self, category: str) -> None:
+        self._active_category = category
+        for cat, btn in self._category_btns.items():
+            btn.blockSignals(True)
+            btn.setChecked(cat == category)
+            btn.blockSignals(False)
+        for card in self._concept_cards:
+            card.setVisible(category == "All" or card.concept.category == category)
+
+    def _on_card_explored(self, concept_id: str) -> None:
+        self._explored_ids.add(concept_id)
+        self.set_explored_progress(len(self._explored_ids), self._total_concepts)
+        self.concept_explored.emit(concept_id, self._total_concepts)
+
+    def set_explored_ids(self, ids: list[str]) -> None:
+        self._explored_ids = set(ids)
+        self.set_explored_progress(len(self._explored_ids), self._total_concepts)
+
+    def set_explored_progress(self, count: int, total: int) -> None:
+        self.progress_pill.setText(f"{count} of {max(1, total)} concepts explored")
+
+    def set_learning_depth(self, depth: str) -> None:
+        self._learning_depth = depth
+        self.guide_depth_switch.set_depth(depth, emit_signal=False)
+        for card in self._concept_cards:
+            card.set_depth(depth)
 
     def refresh_status(self) -> None:
         env = inspect_environment()

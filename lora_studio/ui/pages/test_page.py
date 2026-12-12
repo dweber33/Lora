@@ -199,6 +199,13 @@ class TestLoRAPage(QWidget):
         retrain_btn.clicked.connect(lambda: self.jump_to_page.emit(3))
         loop_row.addWidget(retrain_btn)
 
+        self.notebook_btn = QPushButton("Lab Notebook")
+        self.notebook_btn.setObjectName("SecondaryButton")
+        self.notebook_btn.setToolTip("Open this run's auto-generated Lab Notebook (HTML) with smoothed loss, LR, and concept notes.")
+        self.notebook_btn.setVisible(False)
+        self.notebook_btn.clicked.connect(self._open_run_notebook)
+        loop_row.addWidget(self.notebook_btn)
+
         self.export_btn = QPushButton("Export LoRA…")
         self.export_btn.setObjectName("SuccessButton")
         self.export_btn.setToolTip("Copy to ComfyUI / Forge / A1111, generate an Ollama Modelfile, or export a Voice script")
@@ -789,7 +796,28 @@ class TestLoRAPage(QWidget):
         self.advice_banner.setObjectName(banner_name)
         self.advice_banner.style().unpolish(self.advice_banner)
         self.advice_banner.style().polish(self.advice_banner)
-        self.advice_lbl.setText(f"<b>{adv['headline']}:</b> {adv['advice']}")
+        src = adv.get("source_label", "Rule of thumb")
+        self.advice_lbl.setText(
+            f"<span style='color:{PALETTE['text_muted']}; font-size:10px; font-weight:700;'>[{src.upper()}]</span>  "
+            f"<b>{adv['headline']}:</b> {adv['advice']}"
+        )
+        nb = self._find_run_notebook(lora_path)
+        self.notebook_btn.setVisible(nb is not None)
+
+    def _find_run_notebook(self, lora_path: str) -> Optional[Path]:
+        if not lora_path:
+            return None
+        p = Path(lora_path)
+        rdir = p if p.is_dir() else p.parent
+        for cand in (rdir / "lab_notebook.html", rdir.parent / "lab_notebook.html"):
+            if cand.is_file():
+                return cand
+        return None
+
+    def _open_run_notebook(self) -> None:
+        nb = self._find_run_notebook(self.lora_path_edit.text().strip())
+        if nb is not None:
+            self._open_file(nb)
 
     def _on_export_clicked(self) -> None:
         path = self.lora_path_edit.text().strip()
