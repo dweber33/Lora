@@ -1622,7 +1622,7 @@ class DatasetBuilderDialog(QDialog):
         self.v_phonetic_check.setChecked(True)
         self.v_phonetic_check.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.v_phonetic_check.setToolTip(
-            "Display plain-English pronunciation hints, light '/' pause markers, and sounds practiced below the line (display-only — never changes saved transcripts)."
+            "Display an easy-to-read phonetic reading line plus rhythm & style coaching below the prompt (display-only — never changes saved transcripts)."
         )
         self.v_phonetic_check.toggled.connect(self._on_phonetic_helper_toggled)
         tp_top.addWidget(self.v_phonetic_check)
@@ -1659,33 +1659,31 @@ class DatasetBuilderDialog(QDialog):
         )
         tp_lay.addWidget(self.tp_sentence_lbl, 1)
 
-        # Toggleable Display-Only Phonetic Helper Card (never modifies saved transcripts)
+        # Toggleable Display-Only Phonetic Coach Card: (1) How to say it phonetically, (2) Rhythm & Style
         self.tp_phonetic_card = QFrame()
         self.tp_phonetic_card.setObjectName("PhoneticHelperCard")
         self.tp_phonetic_card.setStyleSheet(
-            "QFrame#PhoneticHelperCard { background-color: rgba(15, 23, 42, 220); "
-            "border: 1px solid #334155; border-radius: 9px; }"
+            "QFrame#PhoneticHelperCard { background-color: #0D1526; "
+            "border: 1px solid #26344C; border-left: 3px solid #38BDF8; border-radius: 8px; }"
         )
         ph_lay = QVBoxLayout(self.tp_phonetic_card)
-        ph_lay.setContentsMargins(12, 8, 12, 8)
-        ph_lay.setSpacing(5)
+        ph_lay.setContentsMargins(14, 10, 14, 10)
+        ph_lay.setSpacing(7)
 
-        self.tp_phonetic_chips_lbl = QLabel("Phonetic helper ready — pronunciation hints appear here.")
+        self.tp_phonetic_chips_lbl = QLabel("Say it: Your phonetic reading guide will appear here.")
         self.tp_phonetic_chips_lbl.setWordWrap(True)
         self.tp_phonetic_chips_lbl.setTextFormat(Qt.TextFormat.RichText)
-        self.tp_phonetic_chips_lbl.setStyleSheet("font-size: 12px; color: #E2E8F0; background: transparent;")
+        self.tp_phonetic_chips_lbl.setStyleSheet("font-size: 13px; color: #E2E8F0; background: transparent;")
         ph_lay.addWidget(self.tp_phonetic_chips_lbl)
 
         self.tp_pacing_lbl = QLabel("")
         self.tp_pacing_lbl.setWordWrap(True)
-        self.tp_pacing_lbl.setStyleSheet("font-size: 11px; color: #CBD5E1; background: transparent;")
-        self.tp_pacing_lbl.setVisible(False)
+        self.tp_pacing_lbl.setTextFormat(Qt.TextFormat.RichText)
+        self.tp_pacing_lbl.setStyleSheet("font-size: 12px; color: #CBD5E1; background: transparent;")
         ph_lay.addWidget(self.tp_pacing_lbl)
 
         self.tp_sounds_lbl = QLabel("")
-        self.tp_sounds_lbl.setWordWrap(True)
-        self.tp_sounds_lbl.setStyleSheet("font-size: 11px; color: #94A3B8; background: transparent;")
-        ph_lay.addWidget(self.tp_sounds_lbl)
+        self.tp_sounds_lbl.setVisible(False)
         tp_lay.addWidget(self.tp_phonetic_card)
 
         # Live Input Volume / Clipping Meter section
@@ -3352,7 +3350,7 @@ class DatasetBuilderDialog(QDialog):
             )
             self.tp_cue_badge.setText(f"🎙 Delivery Cue: {cue}")
         self.tp_sentence_lbl.setText(draft.line.text)
-        self._refresh_phonetic_helper(draft.line.text)
+        self._refresh_phonetic_helper(draft.line.text, delivery_cue=draft.line.delivery_cue)
         self._update_recording_ui_state()
         if save_session:
             self._save_voice_session_if_active()
@@ -3432,57 +3430,45 @@ class DatasetBuilderDialog(QDialog):
         if self.modality != Modality.VOICE or not self._voice_drafts:
             return
         if 0 <= self._voice_line_idx < len(self._voice_drafts):
-            self._refresh_phonetic_helper(self._voice_drafts[self._voice_line_idx].line.text)
+            cur = self._voice_drafts[self._voice_line_idx].line
+            self._refresh_phonetic_helper(cur.text, delivery_cue=cur.delivery_cue)
 
-    def _refresh_phonetic_helper(self, line_text: str) -> None:
+    def _refresh_phonetic_helper(self, line_text: str, delivery_cue: str = "") -> None:
         if not hasattr(self, "tp_phonetic_card"):
             return
         _, custom_hints = parse_custom_terms(self.v_terms_edit.text() if hasattr(self, "v_terms_edit") else "")
-        analysis = analyze_line_phonetics(line_text, custom_pronunciations=custom_hints)
+        analysis = analyze_line_phonetics(
+            line_text,
+            custom_pronunciations=custom_hints,
+            delivery_cue=delivery_cue,
+        )
         self._current_phonetic_analysis = analysis
 
-        if analysis.hints:
-            chip_parts: List[str] = []
-            for h in analysis.hints:
-                w_esc = html.escape(h.word)
-                r_esc = html.escape(h.respelling)
-                if h.source == "custom":
-                    bg, fg = "#064E3B", "#A7F3D0"
-                elif h.source == "number":
-                    bg, fg = "#1E3A5F", "#BAE6FD"
-                else:
-                    bg, fg = "#312E81", "#E0E7FF"
-                chip_parts.append(
-                    f'<span style="background-color:{bg}; color:{fg}; padding:2px 6px; border-radius:5px;">'
-                    f"<b>{w_esc}</b> → {r_esc}</span>"
-                )
-            self.tp_phonetic_chips_lbl.setText(
-                '<span style="color:#94A3B8; font-weight:700;">Pronunciation:</span>&nbsp;&nbsp;'
-                + "&nbsp;&nbsp;".join(chip_parts)
-            )
-        else:
-            self.tp_phonetic_chips_lbl.setText(
-                '<span style="color:#94A3B8; font-weight:700;">Pronunciation:</span> '
-                '<span style="color:#94A3B8;">Straightforward phrasing — read smoothly in your natural voice.</span>'
-            )
+        # Row 1: Clean inline phonetic reading ("Say it:") without cluttered badge boxes
+        seg_html: List[str] = []
+        for piece, kind in analysis.spoken_segments:
+            esc = html.escape(piece)
+            if kind == "phonetic":
+                seg_html.append(f'<b style="color:#7DD3FC;">{esc}</b>')
+            elif kind == "tag":
+                seg_html.append(f'<i style="color:#6EE7B7;">{esc}</i>')
+            elif kind == "pause":
+                seg_html.append('<span style="color:#64748B;">&nbsp;/&nbsp;</span>')
+            else:
+                seg_html.append(esc)
+        spoken_markup = "".join(seg_html) if seg_html else html.escape(line_text)
+        self.tp_phonetic_chips_lbl.setText(
+            '<span style="color:#94A3B8; font-weight:700;">Say it:</span>&nbsp;&nbsp;'
+            f'<span style="color:#E2E8F0;">{spoken_markup}</span>'
+        )
 
-        pacing_parts: List[str] = []
-        if analysis.has_pauses:
-            pacing_parts.append(f"Pacing (/ = light breath): {analysis.pacing_guide}")
-        if analysis.tag_tips:
-            pacing_parts.extend(analysis.tag_tips)
-        if pacing_parts:
-            self.tp_pacing_lbl.setText("   •   ".join(pacing_parts))
-            self.tp_pacing_lbl.setVisible(True)
-        else:
-            self.tp_pacing_lbl.setText("")
-            self.tp_pacing_lbl.setVisible(False)
-
-        if analysis.sound_group_labels:
-            self.tp_sounds_lbl.setText("Sounds practiced: " + "  •  ".join(analysis.sound_group_labels))
-        else:
-            self.tp_sounds_lbl.setText("Sounds practiced: Everyday conversational vowels & cadence")
-
+        # Row 2: Natural rhythm & style coaching
+        tip_esc = html.escape(analysis.rhythm_and_style_tip)
+        self.tp_pacing_lbl.setText(
+            '<span style="color:#FCD34D; font-weight:700;">Rhythm &amp; Style:</span>&nbsp;&nbsp;'
+            f'<span style="color:#CBD5E1;">{tip_esc}</span>'
+        )
+        self.tp_pacing_lbl.setVisible(bool(analysis.rhythm_and_style_tip))
         self.tp_phonetic_card.setVisible(self.v_phonetic_check.isChecked())
 
     def _step_voice_line(self, delta: int) -> None:

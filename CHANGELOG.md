@@ -2,6 +2,14 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.15.2] — 2026-12-12
+
+### Changed
+- **Cleaner, Calm 2-Row Voice Phonetic Coach Card (`lora_studio/core/phonetics.py`, `lora_studio/ui/dataset_builder_dialog.py`):**
+  - Replaced cluttered colored pronunciation badges and textbook sound-group labels inside the Teleprompter card with a sleek, readable 2-row layout:
+    - **Say it:** Inline phonetic reading of the sentence (softly highlighting tricky words, acronyms, years, times, prices, and custom `Term = Hint` respellings in sky-blue, subtle `/` breath spots, and inline cues like *(soft chuckle)* — while skipping trivial standalone numbers like `12` or `80`).
+    - **Rhythm & Style:** Plain-English coaching on tempo, pauses, pitch lift, and vocal delivery style tailored to each line's punctuation, delivery cue, and expressive tags.
+
 ## [0.15.1] — 2026-12-12
 
 ### Fixed

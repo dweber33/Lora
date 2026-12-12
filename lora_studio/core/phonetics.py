@@ -51,6 +51,9 @@ class LinePhoneticAnalysis:
     sound_groups: List[str] = field(default_factory=list)
     sound_group_labels: List[str] = field(default_factory=list)
     tts_clean_text: str = ""
+    spoken_guide: str = ""
+    spoken_segments: List[Tuple[str, str]] = field(default_factory=list)
+    rhythm_and_style_tip: str = ""
 
 
 @dataclass
@@ -593,7 +596,7 @@ def _format_number_or_symbol_token(raw_token: str) -> Optional[str]:
     if m_dec:
         return _speak_decimal_str(tok)
 
-    # 10. Plain integer (skip single trivial 1-9 unless negative; speak 2+ digit numbers & years)
+    # 10. Plain integer (skip trivial 1-99 everyday numbers like 12 or 80; speak negatives, years, and 100+)
     m_int = re.fullmatch(r"(-?)(\d{1,3}(?:,\d{3})*|\d+)", tok)
     if m_int:
         sign = m_int.group(1)
@@ -603,7 +606,7 @@ def _format_number_or_symbol_token(raw_token: str) -> Optional[str]:
             return f"minus {int_to_spoken_words(val)}"
         if 1900 <= val <= 2099 and "," not in m_int.group(2):
             return _year_to_words(val)
-        if val >= 10:
+        if val >= 100:
             return int_to_spoken_words(val)
 
     return None
@@ -765,13 +768,147 @@ _TOKEN_RE = re.compile(
 _COMMON_UPPER_IGNORE = {"I", "A", "OK", "AM", "PM", "US", "UK", "TV", "ID", "DO", "NO", "SO", "GO", "TO", "IN", "ON", "OR", "IF", "IT", "IS", "AT", "BY", "OF", "AN", "AS", "BE", "WE", "HE", "ME", "MY", "UP"}
 
 
+_INLINE_TAG_CUES: Dict[str, str] = {
+    "<chuckle>": "(soft chuckle)",
+    "<laugh>": "(natural laugh)",
+    "<sigh>": "(gentle sigh)",
+    "<gasp>": "(quick gasp)",
+    "<yawn>": "(soft yawn)",
+    "<cough>": "(light cough)",
+    "<snicker>": "(playful snicker)",
+    "<groan>": "(light groan)",
+}
+
+
+def build_spoken_phonetic_guide(
+    text: str,
+    hints: Sequence[PronunciationHint],
+) -> Tuple[str, List[Tuple[str, str]]]:
+    """Rewrite a sentence inline for natural reading aloud, with subtle `/` pauses and phonetic respellings.
+
+    Returns `(plain_spoken_guide, segments)` where each segment is `(piece, kind)` with `kind` in:
+      - `"plain"`: ordinary sentence words
+      - `"phonetic"`: plain-English respelling substituted for a tricky word / acronym / time / price / custom term
+      - `"pause"`: subtle `/` breath marker
+      - `"tag"`: inline stage direction for expressive tags like `(soft chuckle)`
+    """
+    if not text or not text.strip():
+        return ("", [])
+
+    # First insert subtle `/` breath markers at natural pauses
+    guided, _ = build_pacing_guide(text)
+
+    # Build ordered replacement map: custom multi-word first, then longest surface form first
+    repl_map: Dict[str, str] = {}
+    for h in hints:
+        if h.word.strip() and h.respelling.strip():
+            repl_map[h.word.strip().lower()] = h.respelling.strip()
+
+    # Build a single combined regex matching tags, pause markers, and any hinted words/symbols
+    patterns: List[str] = [r"<[a-zA-Z]+>", r"\s+/\s+"]
+    if repl_map:
+        sorted_terms = sorted(repl_map.keys(), key=len, reverse=True)
+        for term in sorted_terms:
+            esc = re.escape(term)
+            # Only anchor word boundaries when the start/end characters are alphanumeric
+            prefix = r"(?<!\w)" if term[0].isalnum() else ""
+            suffix = r"(?!\w)" if term[-1].isalnum() else ""
+            patterns.append(f"{prefix}{esc}{suffix}")
+
+    combined_re = re.compile("|".join(patterns), re.IGNORECASE)
+    segments: List[Tuple[str, str]] = []
+    pos = 0
+    for m in combined_re.finditer(guided):
+        if m.start() > pos:
+            segments.append((guided[pos : m.start()], "plain"))
+        matched = m.group(0)
+        low = matched.lower()
+        if matched.startswith("<") and matched.endswith(">"):
+            cue_label = _INLINE_TAG_CUES.get(low, f"({matched[1:-1].lower()})")
+            segments.append((cue_label, "tag"))
+        elif matched.strip() == "/":
+            segments.append((" / ", "pause"))
+        elif low in repl_map:
+            segments.append((repl_map[low], "phonetic"))
+        else:
+            segments.append((matched, "plain"))
+        pos = m.end()
+    if pos < len(guided):
+        segments.append((guided[pos:], "plain"))
+
+    plain_out = "".join(piece for piece, _kind in segments)
+    plain_out = re.sub(r"\s{2,}", " ", plain_out).strip()
+    return (plain_out, segments)
+
+
+def build_rhythm_and_style_tip(
+    text: str,
+    hints: Sequence[PronunciationHint],
+    *,
+    delivery_cue: str = "",
+) -> str:
+    """Generate concise, natural coaching on rhythm (pace, pauses, intonation) and vocal style."""
+    original = (text or "").strip()
+    if not original:
+        return ""
+
+    plain = clean_text_for_tts(original)
+    word_count = len(plain.split())
+    has_question = "?" in plain
+    has_exclaim = "!" in plain
+    has_dash_or_ellipsis = any(m in original for m in ("—", "--", "...", "…"))
+    comma_count = plain.count(",")
+    has_nums_or_acronyms = any(h.source in ("number", "acronym") for h in hints)
+    tags = extract_tag_tips(original)
+
+    # 1. Rhythm guidance (pace, breath pauses, pitch movement)
+    if has_question and has_exclaim:
+        rhythm = "Lively, surprised rhythm — pause a half-beat at `/` and lift your pitch sharply at the end."
+    elif has_question:
+        rhythm = "Conversational pace — lift your pitch naturally on the final words so it sounds like a real question."
+    elif has_dash_or_ellipsis:
+        rhythm = "Unrushed timing — pause a half-beat at the dash or ellipsis (`/`) so the next thought lands cleanly."
+    elif has_nums_or_acronyms:
+        rhythm = "Steady pace — slow down slightly on numbers and acronyms" + (
+            " and take a light breath at `/`." if comma_count > 0 else " so every digit and letter lands clearly."
+        )
+    elif comma_count >= 2:
+        rhythm = "Easy, unhurried rhythm — take a tiny light breath at each `/` instead of rushing straight through."
+    elif word_count >= 16:
+        rhythm = "Smooth, steady pace — take a light breath midway (`/`) and keep the final words clear."
+    else:
+        rhythm = "Relaxed, natural rhythm — speak in one smooth breath like you're talking to a friend."
+
+    # 2. Style guidance (delivery color / emotion / expressive tag direction)
+    style_parts: List[str] = []
+    if tags:
+        # Concise inline direction for the first expressive tag in the line
+        first_tag_tip = tags[0]
+        if ":" in first_tag_tip:
+            tag_name, tag_body = first_tag_tip.split(":", 1)
+            style_parts.append(f"{_INLINE_TAG_CUES.get(tag_name.strip().lower(), tag_name.strip())}: {tag_body.strip()}")
+        else:
+            style_parts.append(first_tag_tip)
+    elif has_exclaim:
+        style_parts.append("Bright, upbeat energy — smile slightly as you speak and lean into the key word.")
+
+    cue_clean = (delivery_cue or "").strip()
+    if cue_clean and not tags:
+        style_parts.append(f"Style: {cue_clean}.")
+    elif not style_parts:
+        style_parts.append("Warm, conversational tone — relaxed and natural, not robotic.")
+
+    return "  ·  ".join([rhythm] + style_parts)
+
+
 def analyze_line_phonetics(
     text: str,
     custom_pronunciations: Optional[Dict[str, str]] = None,
     *,
     max_hints: int = 8,
+    delivery_cue: str = "",
 ) -> LinePhoneticAnalysis:
-    """Analyze a teleprompter sentence into plain-English pronunciation hints, pacing guide, and sound groups."""
+    """Analyze a teleprompter sentence into inline phonetic reading, rhythm/style coaching, and sound groups."""
     original = (text or "").strip()
     plain = clean_text_for_tts(original)
     custom_map = {k.strip().lower(): v.strip() for k, v in (custom_pronunciations or {}).items() if k.strip() and v.strip()}
@@ -841,6 +978,8 @@ def analyze_line_phonetics(
     tag_tips = extract_tag_tips(original)
     groups = detect_sound_groups(original)
     group_labels = [SOUND_GROUP_MAP[k].short_label for k in groups if k in SOUND_GROUP_MAP]
+    spoken_guide, spoken_segments = build_spoken_phonetic_guide(original, hints)
+    rhythm_style = build_rhythm_and_style_tip(original, hints, delivery_cue=delivery_cue)
 
     return LinePhoneticAnalysis(
         original_text=original,
@@ -851,4 +990,7 @@ def analyze_line_phonetics(
         sound_groups=groups,
         sound_group_labels=group_labels,
         tts_clean_text=plain,
+        spoken_guide=spoken_guide,
+        spoken_segments=spoken_segments,
+        rhythm_and_style_tip=rhythm_style,
     )

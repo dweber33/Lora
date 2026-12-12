@@ -85,6 +85,23 @@ def test_pacing_guide_and_expressive_tag_tips():
     assert "café espresso machine" in tts_txt
     assert analysis.tts_clean_text == tts_txt
 
+    # Inline spoken reading guide rewrites tricky words + tags cleanly for speaking aloud
+    assert "ka-FAY" in analysis.spoken_guide
+    assert "es-PRES-oh" in analysis.spoken_guide
+    assert "(quick gasp)" in analysis.spoken_guide
+    assert "(soft chuckle)" in analysis.spoken_guide
+    assert analysis.rhythm_and_style_tip != ""
+
+    # Trivial standalone 2-digit numbers (like 12 or 80) shouldn't clutter the helper
+    tech_line = "Introduced in 2021, low-rank adaptation lets you save an 80 MB adapter instead of duplicating a full 12 GB fine-tuned model."
+    tech_an = analyze_line_phonetics(tech_line, delivery_cue="Clear Tech Narration — clean contrast")
+    hint_words = {h.word for h in tech_an.hints}
+    assert "2021" in hint_words and "MB" in hint_words and "GB" in hint_words
+    assert "12" not in hint_words and "80" not in hint_words
+    assert "twenty twenty-one" in tech_an.spoken_guide
+    assert "MEG-uh-bytes" in tech_an.spoken_guide
+    assert "Clear Tech Narration" in tech_an.rhythm_and_style_tip
+
 
 def test_custom_term_hint_parsing_and_transcripts_stay_unmodified(tmp_path: Path):
     raw_input = "Zyphra = ZY-fruh, LoRA Studio = LOH-rah STOO-dee-oh, PlainBrand"
@@ -196,7 +213,10 @@ def test_gui_teleprompter_phonetic_helper_hear_line_and_coverage_pill(tmp_path: 
     dlg._run_voice_workspace_build()
     assert dlg._current_phonetic_analysis is not None
     assert any(h.word == "Zyphra" and h.respelling == "ZY-fruh" for h in dlg._current_phonetic_analysis.hints)
+    assert "Say it:" in dlg.tp_phonetic_chips_lbl.text()
     assert "ZY-fruh" in dlg.tp_phonetic_chips_lbl.text()
+    assert "Rhythm &amp; Style:" in dlg.tp_pacing_lbl.text()
+    assert dlg.tp_sounds_lbl.isHidden()
     # Saved .txt must NOT contain '= ZY-fruh' or phonetic markup
     saved_txt = (ws / "phoneticsmoke_001.txt").read_text(encoding="utf-8")
     assert "Zyphra" in saved_txt
