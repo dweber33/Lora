@@ -1,18 +1,20 @@
-"""Step 5: 'Try Your LoRA' playground — side-by-side Base vs Trained LoRA testing in an isolated worker."""
+"""Step 5: Evaluate & Export — intuitive modality-aware testing, built-in Voice player, Epoch Grid & 1-click export."""
 
 from __future__ import annotations
 
-import os
+import shutil
 import sys
 import tempfile
 import uuid
+import wave
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QProcess, QProcessEnvironment, QSize, Qt, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QImageReader, QPixmap
+from PySide6.QtCore import QProcess, QProcessEnvironment, QRectF, QSize, Qt, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QImageReader, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -30,16 +32,111 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from lora_studio.core.config import TrainingConfig
+from lora_studio.core.config import TrainingConfig, default_output_dir
+from lora_studio.core.dataset_builder import pcm_bytes_to_mono_floats
 from lora_studio.core.export_tools import CheckpointEntry, analyze_training_advice, discover_run_checkpoints
-from lora_studio.core.inference import InferenceRequest, resolve_lora_run_metadata
+from lora_studio.core.inference import InferenceRequest, resolve_lora_run_metadata, resolve_peft_adapter_dir
 from lora_studio.core.presets import Modality, ModelFamily, get_model_spec
+from lora_studio.core.project_tracker import scan_training_runs
 from lora_studio.core.trainer import parse_event_line
+from lora_studio.ui.dataset_builder_dialog import VoiceAudioController
 from lora_studio.ui.theme import PALETTE
 
 
+VOICE_TEST_PRESETS: List[Tuple[str, str]] = [
+    ("Greeting", "Hello! This is a quick test of my custom trained voice. How natural and clear does it sound?"),
+    ("Question", "Have you ever wondered how fast a custom voice model can learn your natural rhythm and tone?"),
+    ("Numbers && Dates", "On December eleventh, two thousand twenty-six, the total came to forty-two dollars and fifty cents."),
+    ("Storytelling", "The morning sun broke over the quiet hills as fresh coffee brewed softly in the kitchen."),
+]
+
+DEFAULT_TEXT_PROMPT = "Explain how to get started in two short, clear sentences."
+
+
+class WaveformPreviewWidget(QFrame):
+    """Compact studio waveform visualizer for synthesized or recorded WAV clips."""
+
+    def __init__(self, accent_hex: str = PALETTE["accent"], parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._accent = accent_hex
+        self._bars: List[float] = []
+        self._empty_text = "Run a test above to generate audio"
+        self.setMinimumHeight(76)
+        self.setMaximumHeight(92)
+        self.setStyleSheet(
+            f"background-color: {PALETTE['bg_canvas']}; border: 1px solid {PALETTE['border']}; border-radius: 8px;"
+        )
+
+    def clear(self, message: str = "Run a test above to generate audio") -> None:
+        self._bars = []
+        self._empty_text = message
+        self.update()
+
+    def load_wav(self, wav_path: Optional[Path], num_bars: int = 64) -> Tuple[float, int]:
+        """Load WAV peak envelope bars and return (duration_sec, sample_rate)."""
+        if wav_path is None or not wav_path.is_file():
+            self.clear("No audio clip generated")
+            return 0.0, 0
+        try:
+            with wave.open(str(wav_path), "rb") as wf:
+                channels = wf.getnchannels() or 1
+                sampwidth = wf.getsampwidth()
+                rate = wf.getframerate() or 16000
+                frames = wf.getnframes()
+                raw = wf.readframes(frames)
+            fmt_map = {1: "uint8", 2: "int16", 4: "int32"}
+            floats = pcm_bytes_to_mono_floats(raw, sample_format=fmt_map.get(sampwidth, "int16"), channels=channels)
+            dur = len(floats) / float(max(1, rate))
+            if not floats:
+                self.clear("Empty audio clip")
+                return 0.0, rate
+            chunk = max(1, len(floats) // num_bars)
+            bars: List[float] = []
+            for idx in range(0, len(floats), chunk):
+                seg = floats[idx : idx + chunk]
+                if seg:
+                    bars.append(max(abs(s) for s in seg))
+                if len(bars) >= num_bars:
+                    break
+            peak = max(bars) if bars else 1.0
+            norm = max(peak, 0.05)
+            self._bars = [min(1.0, b / norm) for b in bars]
+            self.update()
+            return dur, rate
+        except Exception:
+            self.clear("Audio ready — click Play to listen")
+            return 0.0, 0
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if not self._bars:
+            painter.setPen(QColor(PALETTE["text_muted"]))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self._empty_text)
+            return
+
+        pad_x = 12.0
+        pad_y = 10.0
+        w = max(10.0, self.width() - 2 * pad_x)
+        h = max(10.0, self.height() - 2 * pad_y)
+        mid_y = pad_y + h / 2.0
+        n = len(self._bars)
+        slot = w / float(max(1, n))
+        bar_w = max(2.0, slot * 0.62)
+
+        color = QColor(self._accent)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        for i, amp in enumerate(self._bars):
+            bh = max(4.0, amp * h)
+            x = pad_x + i * slot + (slot - bar_w) / 2.0
+            y = mid_y - bh / 2.0
+            painter.drawRoundedRect(QRectF(x, y, bar_w, bh), 2.0, 2.0)
+
+
 class TestLoRAPage(QWidget):
-    """Step 5: Evaluate & Export — Base vs LoRA comparison, Epoch × Strength grid, next-step advice & 1-click export."""
+    """Step 5: Evaluate & Export — modality-aware comparison, built-in Voice player, Epoch Grid & 1-click export."""
 
     jump_to_page = Signal(int)
     export_lora_requested = Signal(str)
@@ -52,14 +149,21 @@ class TestLoRAPage(QWidget):
         self._stdout_buffer = ""
         self._last_lora_audio: Optional[Path] = None
         self._last_base_audio: Optional[Path] = None
+        self._playing_side: str = ""  # "base" | "lora" | ""
         self._detected_run_meta: Optional[Dict[str, Any]] = None
         self._gpu_busy_checker: Optional[Callable[[], str]] = None
+        self._last_prompt_modality: Optional[Modality] = None
+        self._syncing_pickers: bool = False
         self._grid_mode: bool = False
         self._grid_queue: List[Tuple[CheckpointEntry, float]] = []
         self._grid_active_job: Optional[Tuple[CheckpointEntry, float]] = None
         self._grid_total_jobs: int = 0
         self._grid_cells: Dict[Tuple[str, float], QLabel] = {}
         self._discovered_checkpoints: List[CheckpointEntry] = []
+
+        self._audio_player = VoiceAudioController(self)
+        self._audio_player.playback_finished.connect(self._on_audio_playback_finished)
+        self._audio_player.audio_error.connect(lambda msg: self.status_lbl.setText(f"Audio playback: {msg}"))
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 18, 24, 18)
@@ -68,16 +172,16 @@ class TestLoRAPage(QWidget):
         hdr_row = QHBoxLayout()
         hdr_col = QVBoxLayout()
         hdr_col.setSpacing(2)
-        title = QLabel("Step 5 — Evaluate & Export Your LoRA")
-        title.setObjectName("PageTitle")
-        hdr_col.addWidget(title)
+        self.page_title = QLabel("Step 5 — Evaluate & Export Your LoRA")
+        self.page_title.setObjectName("PageTitle")
+        hdr_col.addWidget(self.page_title)
 
-        subtitle = QLabel(
-            "Compare Base vs LoRA side-by-side or run an Epoch × Strength grid to pick your best checkpoint, then export straight to your tools."
+        self.page_subtitle = QLabel(
+            "Compare Base vs LoRA side-by-side to verify quality, then export straight to your tools."
         )
-        subtitle.setObjectName("PageSubtitle")
-        subtitle.setWordWrap(True)
-        hdr_col.addWidget(subtitle)
+        self.page_subtitle.setObjectName("PageSubtitle")
+        self.page_subtitle.setWordWrap(True)
+        hdr_col.addWidget(self.page_subtitle)
         hdr_row.addLayout(hdr_col, 1)
 
         # Workspace Loop & 1-Click Export Buttons
@@ -103,7 +207,7 @@ class TestLoRAPage(QWidget):
         hdr_row.addLayout(loop_row)
         layout.addLayout(hdr_row)
 
-        # Next-Step Training Advice Banner
+        # Modality-Aware Training Advice Banner
         self.advice_banner = QFrame()
         self.advice_banner.setObjectName("InfoBanner")
         adv_lay = QHBoxLayout(self.advice_banner)
@@ -118,45 +222,94 @@ class TestLoRAPage(QWidget):
         cfg_card = QFrame()
         cfg_card.setObjectName("Card")
         cfg_col = QVBoxLayout(cfg_card)
-        cfg_col.setContentsMargins(16, 14, 16, 14)
-        cfg_col.setSpacing(10)
+        cfg_col.setContentsMargins(16, 12, 16, 12)
+        cfg_col.setSpacing(8)
 
-        # LoRA path row
-        lora_row = QHBoxLayout()
-        lora_row.addWidget(QLabel("Trained LoRA Path:"))
-        self.lora_path_edit = QLineEdit()
-        self.lora_path_edit.setPlaceholderText("Auto-fills after training, or browse a .safetensors file / adapter folder...")
-        self.lora_path_edit.textChanged.connect(self._on_lora_path_changed)
-        lora_row.addWidget(self.lora_path_edit, 1)
+        # Quick-Pick Trained LoRA Dropdown + Checkpoint Selector
+        picker_row = QHBoxLayout()
+        picker_row.setSpacing(8)
+        picker_row.addWidget(QLabel("Trained LoRA:"))
 
-        browse_file_btn = QPushButton("Browse File…")
-        browse_file_btn.setObjectName("SecondaryButton")
-        browse_file_btn.clicked.connect(self._browse_lora_file)
-        lora_row.addWidget(browse_file_btn)
+        self.lora_picker_combo = QComboBox()
+        self.lora_picker_combo.setMinimumWidth(240)
+        self.lora_picker_combo.setToolTip("Pick any LoRA you trained in LoRA Studio, or browse a custom path below.")
+        self.lora_picker_combo.currentIndexChanged.connect(self._on_lora_picker_selected)
+        picker_row.addWidget(self.lora_picker_combo, 2)
+
+        self.ckpt_lbl = QLabel("Checkpoint:")
+        picker_row.addWidget(self.ckpt_lbl)
+        self.checkpoint_combo = QComboBox()
+        self.checkpoint_combo.setMinimumWidth(140)
+        self.checkpoint_combo.setToolTip("Switch between intermediate epoch checkpoints and the Final adapter.")
+        self.checkpoint_combo.currentIndexChanged.connect(self._on_checkpoint_selected)
+        picker_row.addWidget(self.checkpoint_combo, 1)
 
         browse_dir_btn = QPushButton("Browse Folder…")
         browse_dir_btn.setObjectName("SecondaryButton")
         browse_dir_btn.clicked.connect(self._browse_lora_dir)
-        lora_row.addWidget(browse_dir_btn)
-        cfg_col.addLayout(lora_row)
+        picker_row.addWidget(browse_dir_btn)
+
+        browse_file_btn = QPushButton("Browse File…")
+        browse_file_btn.setObjectName("SecondaryButton")
+        browse_file_btn.clicked.connect(self._browse_lora_file)
+        picker_row.addWidget(browse_file_btn)
+        cfg_col.addLayout(picker_row)
+
+        # Editable path line (supports pasting any folder or .safetensors path; auto-normalizes PEFT paths)
+        path_row = QHBoxLayout()
+        path_row.setSpacing(8)
+        p_lbl = QLabel("Adapter Path:")
+        p_lbl.setObjectName("MutedText")
+        path_row.addWidget(p_lbl)
+        self.lora_path_edit = QLineEdit()
+        self.lora_path_edit.setPlaceholderText("Auto-fills after training, or pick a trained LoRA above...")
+        self.lora_path_edit.textChanged.connect(self._on_lora_path_changed)
+        path_row.addWidget(self.lora_path_edit, 1)
+        cfg_col.addLayout(path_row)
 
         self.detected_meta_lbl = QLabel("")
-        self.detected_meta_lbl.setStyleSheet("font-size: 11px; color: #93C5FD; background: transparent;")
+        self.detected_meta_lbl.setStyleSheet(f"font-size: 11px; color: {PALETTE['accent_soft']}; background: transparent;")
         self.detected_meta_lbl.setWordWrap(True)
         cfg_col.addWidget(self.detected_meta_lbl)
 
-        # Prompt / Audio input row
+        # Prompt / Sentence to Speak row
         self.prompt_row_widget = QWidget()
         self.prompt_row_widget.setStyleSheet("background: transparent;")
-        pr_lay = QHBoxLayout(self.prompt_row_widget)
+        pr_col = QVBoxLayout(self.prompt_row_widget)
+        pr_col.setContentsMargins(0, 0, 0, 0)
+        pr_col.setSpacing(6)
+
+        pr_lay = QHBoxLayout()
         pr_lay.setContentsMargins(0, 0, 0, 0)
         self.prompt_label = QLabel("Test Prompt:")
         pr_lay.addWidget(self.prompt_label)
         self.prompt_edit = QLineEdit()
-        self.prompt_edit.setPlaceholderText("e.g. ohwx_subject portrait in warm golden hour lighting")
+        self.prompt_edit.setPlaceholderText("Type a test prompt or sentence...")
         pr_lay.addWidget(self.prompt_edit, 1)
+        pr_col.addLayout(pr_lay)
+
+        # Voice TTS 1-click sample sentence chips
+        self.voice_presets_row = QWidget()
+        self.voice_presets_row.setStyleSheet("background: transparent;")
+        vp_lay = QHBoxLayout(self.voice_presets_row)
+        vp_lay.setContentsMargins(0, 0, 0, 0)
+        vp_lay.setSpacing(6)
+        vp_lbl = QLabel("Quick sample sentences:")
+        vp_lbl.setObjectName("MutedText")
+        vp_lay.addWidget(vp_lbl)
+        for chip_lbl, sentence in VOICE_TEST_PRESETS:
+            chip = QPushButton(chip_lbl)
+            chip.setObjectName("CompactSecondary")
+            chip.setCursor(Qt.CursorShape.PointingHandCursor)
+            chip.setToolTip(sentence)
+            chip.clicked.connect(lambda _c=False, s=sentence: self.prompt_edit.setText(s))
+            vp_lay.addWidget(chip)
+        vp_lay.addStretch()
+        self.voice_presets_row.setVisible(False)
+        pr_col.addWidget(self.voice_presets_row)
         cfg_col.addWidget(self.prompt_row_widget)
 
+        # Whisper ASR test audio input row
         self.audio_row_widget = QWidget()
         self.audio_row_widget.setStyleSheet("background: transparent;")
         ar_lay = QHBoxLayout(self.audio_row_widget)
@@ -172,7 +325,7 @@ class TestLoRAPage(QWidget):
         self.audio_row_widget.setVisible(False)
         cfg_col.addWidget(self.audio_row_widget)
 
-        # Strength slider + Compare / Epoch×Strength Grid toggle + Run button
+        # Action row: Mode toggle (Image), Strength slider (Image), Compare Base, 4-bit, Dry-Run, Cancel, Run
         action_row = QHBoxLayout()
         action_row.setSpacing(8)
 
@@ -207,7 +360,7 @@ class TestLoRAPage(QWidget):
         action_row.addWidget(self.strength_slider)
 
         self.compare_check = QCheckBox("Compare Base")
-        self.compare_check.setToolTip("Generate both Base Model and Trained LoRA outputs side-by-side with the same seed.")
+        self.compare_check.setToolTip("Generate both Base Model and Trained LoRA outputs side-by-side.")
         self.compare_check.setChecked(True)
         action_row.addWidget(self.compare_check)
 
@@ -233,13 +386,14 @@ class TestLoRAPage(QWidget):
         action_row.addWidget(self.run_btn)
         cfg_col.addLayout(action_row)
 
-        self.status_lbl = QLabel("Ready — choose a trained LoRA and click 'Test LoRA'.")
+        self.status_lbl = QLabel("Ready — choose a trained LoRA and click the button above to test.")
         self.status_lbl.setObjectName("HelperText")
+        self.status_lbl.setWordWrap(True)
         cfg_col.addWidget(self.status_lbl)
 
         layout.addWidget(cfg_card)
 
-        # Output comparison stack (0 = Images, 1 = Text / ASR, 2 = Voice TTS audio)
+        # Output comparison stack (0 = Images, 1 = Text / ASR, 2 = Voice TTS Side-by-Side Player, 3 = Image Epoch Grid)
         self.out_stack = QStackedWidget()
 
         # 0: Side-by-side image comparison
@@ -280,33 +434,95 @@ class TestLoRAPage(QWidget):
         txt_row.addWidget(lora_t_card, 1)
         self.out_stack.addWidget(txt_panel)
 
-        # 2: Voice TTS audio comparison
-        tts_card = QFrame()
-        tts_card.setObjectName("Card")
-        tts_lay = QVBoxLayout(tts_card)
-        tts_lay.setContentsMargins(18, 18, 18, 18)
-        tts_lay.setSpacing(12)
-        tts_lay.addWidget(QLabel("Synthesized Speech Comparison"))
-        self.tts_result_lbl = QLabel("Run a test above to generate base and LoRA voice clips (.wav).")
-        self.tts_result_lbl.setWordWrap(True)
-        tts_lay.addWidget(self.tts_result_lbl)
+        # 2: Side-by-side built-in Voice TTS Player (Base Voice vs Your Trained Voice LoRA)
+        tts_panel = QWidget()
+        tts_outer = QVBoxLayout(tts_panel)
+        tts_outer.setContentsMargins(0, 0, 0, 0)
+        tts_outer.setSpacing(10)
 
-        btn_row = QHBoxLayout()
-        self.play_base_btn = QPushButton("Open Base Voice (.wav)")
-        self.play_base_btn.setObjectName("SecondaryButton")
+        voice_cards_row = QHBoxLayout()
+        voice_cards_row.setSpacing(14)
+
+        # Base Voice Card
+        base_v_card = QFrame()
+        base_v_card.setObjectName("Card")
+        bvl = QVBoxLayout(base_v_card)
+        bvl.setContentsMargins(16, 14, 16, 14)
+        bvl.setSpacing(10)
+        bv_hdr = QLabel("Base Voice (Default SpeechT5)")
+        bv_hdr.setObjectName("SectionTitle")
+        bvl.addWidget(bv_hdr)
+
+        self.base_voice_meta = QLabel("Click 'Speak & Compare' above to synthesize the base reference voice.")
+        self.base_voice_meta.setObjectName("MutedText")
+        self.base_voice_meta.setWordWrap(True)
+        bvl.addWidget(self.base_voice_meta)
+
+        self.base_waveform = WaveformPreviewWidget(PALETTE["accent"])
+        bvl.addWidget(self.base_waveform)
+
+        bv_btns = QHBoxLayout()
+        bv_btns.setSpacing(8)
+        self.play_base_btn = QPushButton("▶  Play Base Voice")
+        self.play_base_btn.setObjectName("PrimaryButton")
         self.play_base_btn.setEnabled(False)
-        self.play_base_btn.clicked.connect(lambda: self._open_file(self._last_base_audio))
-        btn_row.addWidget(self.play_base_btn)
+        self.play_base_btn.clicked.connect(lambda: self._toggle_voice_playback("base"))
+        bv_btns.addWidget(self.play_base_btn)
 
-        self.play_lora_btn = QPushButton("Open Trained LoRA Voice (.wav)")
-        self.play_lora_btn.setObjectName("PrimaryButton")
+        self.open_base_wav_btn = QPushButton("Open .wav")
+        self.open_base_wav_btn.setObjectName("SecondaryButton")
+        self.open_base_wav_btn.setEnabled(False)
+        self.open_base_wav_btn.clicked.connect(lambda: self._open_file(self._last_base_audio))
+        bv_btns.addWidget(self.open_base_wav_btn)
+        bv_btns.addStretch()
+        bvl.addLayout(bv_btns)
+        bvl.addStretch()
+        voice_cards_row.addWidget(base_v_card, 1)
+
+        # Trained Voice Card
+        lora_v_card = QFrame()
+        lora_v_card.setObjectName("Card")
+        lvl = QVBoxLayout(lora_v_card)
+        lvl.setContentsMargins(16, 14, 16, 14)
+        lvl.setSpacing(10)
+        self.lora_voice_hdr = QLabel("Your Trained Voice LoRA")
+        self.lora_voice_hdr.setObjectName("SectionTitle")
+        lvl.addWidget(self.lora_voice_hdr)
+
+        self.tts_result_lbl = QLabel("Click 'Speak & Compare' above to hear your trained voice right inside LoRA Studio.")
+        self.tts_result_lbl.setObjectName("MutedText")
+        self.tts_result_lbl.setWordWrap(True)
+        lvl.addWidget(self.tts_result_lbl)
+
+        self.lora_waveform = WaveformPreviewWidget(PALETTE["success"])
+        lvl.addWidget(self.lora_waveform)
+
+        lv_btns = QHBoxLayout()
+        lv_btns.setSpacing(8)
+        self.play_lora_btn = QPushButton("▶  Play Trained Voice")
+        self.play_lora_btn.setObjectName("SuccessButton")
         self.play_lora_btn.setEnabled(False)
-        self.play_lora_btn.clicked.connect(lambda: self._open_file(self._last_lora_audio))
-        btn_row.addWidget(self.play_lora_btn)
-        btn_row.addStretch()
-        tts_lay.addLayout(btn_row)
-        tts_lay.addStretch()
-        self.out_stack.addWidget(tts_card)
+        self.play_lora_btn.clicked.connect(lambda: self._toggle_voice_playback("lora"))
+        lv_btns.addWidget(self.play_lora_btn)
+
+        self.save_lora_wav_btn = QPushButton("Save Clip As…")
+        self.save_lora_wav_btn.setObjectName("SecondaryButton")
+        self.save_lora_wav_btn.setEnabled(False)
+        self.save_lora_wav_btn.clicked.connect(self._save_lora_audio_as)
+        lv_btns.addWidget(self.save_lora_wav_btn)
+
+        self.open_lora_wav_btn = QPushButton("Open .wav")
+        self.open_lora_wav_btn.setObjectName("SecondaryButton")
+        self.open_lora_wav_btn.setEnabled(False)
+        self.open_lora_wav_btn.clicked.connect(lambda: self._open_file(self._last_lora_audio))
+        lv_btns.addWidget(self.open_lora_wav_btn)
+        lv_btns.addStretch()
+        lvl.addLayout(lv_btns)
+        lvl.addStretch()
+        voice_cards_row.addWidget(lora_v_card, 1)
+
+        tts_outer.addLayout(voice_cards_row, 1)
+        self.out_stack.addWidget(tts_panel)
 
         # 3: Epoch × Strength visual evaluation grid (Image LoRAs)
         grid_card = QFrame()
@@ -345,7 +561,7 @@ class TestLoRAPage(QWidget):
 
         img_lbl = QLabel("Preview will appear here")
         img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        img_lbl.setMinimumHeight(320)
+        img_lbl.setMinimumHeight(280)
         img_lbl.setStyleSheet(
             f"background-color: {PALETTE['bg_canvas']}; border: 1px solid {PALETTE['border']}; "
             f"border-radius: 8px; color: {PALETTE['text_muted']};"
@@ -363,8 +579,80 @@ class TestLoRAPage(QWidget):
         return self._process is not None and self._process.state() != QProcess.ProcessState.NotRunning
 
     def set_lora_path(self, path: str) -> None:
-        if path:
-            self.lora_path_edit.setText(path)
+        if not path:
+            return
+        p = Path(path)
+        # Normalize PEFT adapter file selections (e.g. adapter_model.safetensors) to their parent adapter folder
+        if p.is_file() and (p.parent / "adapter_config.json").is_file():
+            p = p.parent
+        self.lora_path_edit.setText(str(p))
+
+    def _refresh_trained_lora_picker(self) -> None:
+        """Populate the quick-pick dropdown with real trained LoRAs from local output folders."""
+        roots = [Path(default_output_dir())]
+        if self.config.output_dir:
+            roots.append(Path(self.config.output_dir))
+        runs = [r for r in scan_training_runs(roots) if r.is_adapter_ready]
+
+        self._syncing_pickers = True
+        try:
+            current_txt = self.lora_path_edit.text().strip()
+            self.lora_picker_combo.clear()
+            if not runs:
+                self.lora_picker_combo.addItem("No trained LoRAs found yet (browse or use Dry-Run)", "")
+                return
+            self.lora_picker_combo.addItem("Select a trained LoRA…", "")
+            matched_idx = 0
+            for r in runs[:25]:
+                target = r.output_file if (r.output_file and r.output_file.exists()) else r.run_dir
+                if target.is_file() and (target.parent / "adapter_config.json").is_file():
+                    target = target.parent
+                loss_part = f" • Loss {r.final_loss:.3f}" if r.final_loss is not None else ""
+                label = f"{r.project_name} — {r.model_short_name} ({r.run_name}{loss_part})"
+                self.lora_picker_combo.addItem(label, str(target))
+                if current_txt and (
+                    str(target).lower() == current_txt.lower()
+                    or str(r.run_dir).lower() == str(resolve_peft_adapter_dir(current_txt)).lower()
+                ):
+                    matched_idx = self.lora_picker_combo.count() - 1
+            self.lora_picker_combo.setCurrentIndex(matched_idx)
+        finally:
+            self._syncing_pickers = False
+
+    def _refresh_checkpoint_picker(self, lora_txt: str) -> None:
+        self._discovered_checkpoints = discover_run_checkpoints(lora_txt) if lora_txt else []
+        has_multiple = len(self._discovered_checkpoints) > 1
+        self.ckpt_lbl.setVisible(has_multiple)
+        self.checkpoint_combo.setVisible(has_multiple)
+        if not has_multiple:
+            return
+        self._syncing_pickers = True
+        try:
+            self.checkpoint_combo.clear()
+            norm_cur = str(resolve_peft_adapter_dir(lora_txt)).lower()
+            raw_cur = lora_txt.lower()
+            sel_idx = len(self._discovered_checkpoints) - 1
+            for idx, ck in enumerate(self._discovered_checkpoints):
+                self.checkpoint_combo.addItem(ck.label, str(ck.path))
+                if str(ck.path).lower() in (raw_cur, norm_cur):
+                    sel_idx = idx
+            self.checkpoint_combo.setCurrentIndex(sel_idx)
+        finally:
+            self._syncing_pickers = False
+
+    def _on_lora_picker_selected(self, idx: int) -> None:
+        if self._syncing_pickers or idx <= 0:
+            return
+        target = str(self.lora_picker_combo.itemData(idx) or "").strip()
+        if target and target != self.lora_path_edit.text().strip():
+            self.lora_path_edit.setText(target)
+
+    def _on_checkpoint_selected(self, idx: int) -> None:
+        if self._syncing_pickers or idx < 0:
+            return
+        target = str(self.checkpoint_combo.itemData(idx) or "").strip()
+        if target and target != self.lora_path_edit.text().strip():
+            self.lora_path_edit.setText(target)
 
     def _on_lora_path_changed(self, path: str) -> None:
         self._detected_run_meta = resolve_lora_run_metadata(path.strip())
@@ -375,6 +663,7 @@ class TestLoRAPage(QWidget):
         if self._detected_run_meta:
             return dict(self._detected_run_meta)
         return {
+            "project_name": self.config.project_name,
             "modality": self.config.modality,
             "model_family": self.config.model_family,
             "base_model": self.config.base_model,
@@ -388,15 +677,19 @@ class TestLoRAPage(QWidget):
         }
 
     def refresh_from_config(self) -> None:
+        self._refresh_trained_lora_picker()
         eff = self._effective_target()
         mod = Modality(eff["modality"])
         fam = ModelFamily(eff["model_family"])
         mspec = get_model_spec(fam)
+        is_img = mod == Modality.IMAGE
+        is_txt = mod == Modality.TEXT
         is_whisper = fam in (ModelFamily.WHISPER_SMALL, ModelFamily.WHISPER_MEDIUM)
+        is_tts = mod == Modality.VOICE and not is_whisper
 
         self.prompt_row_widget.setVisible(not is_whisper)
+        self.voice_presets_row.setVisible(is_tts)
         self.audio_row_widget.setVisible(is_whisper)
-        is_img = mod == Modality.IMAGE
         self.mode_single_btn.setVisible(is_img)
         self.mode_grid_btn.setVisible(is_img)
         if not is_img and self._grid_mode:
@@ -406,16 +699,36 @@ class TestLoRAPage(QWidget):
         self.strength_lbl.setVisible(is_img and not self._grid_mode)
         self.strength_slider.setVisible(is_img and not self._grid_mode)
         self.compare_check.setVisible(not self._grid_mode)
-        self.use_4bit_check.setVisible(mspec.supports_qlora or mod == Modality.TEXT)
+        self.use_4bit_check.setVisible(mspec.supports_qlora or is_txt)
         self.use_4bit_check.setChecked(bool(eff["use_4bit_qlora"]))
 
         lora_txt = self.lora_path_edit.text().strip()
-        self._discovered_checkpoints = discover_run_checkpoints(lora_txt) if lora_txt else []
-        self._refresh_advice_banner(lora_txt)
+        self._refresh_checkpoint_picker(lora_txt)
+        self._refresh_advice_banner(lora_txt, modality=mod.value, model_family=fam.value)
+
+        # Modality-tailored subtitle & metadata line
+        if is_tts:
+            self.page_subtitle.setText(
+                "Type any sentence (or click a sample below) and listen to your Trained Voice vs Base SpeechT5 right inside LoRA Studio."
+            )
+            proj_lbl = eff.get("project_name") or self.config.project_name or "Your Voice"
+            self.lora_voice_hdr.setText(f"Your Trained Voice LoRA ({proj_lbl})")
+        elif is_whisper:
+            self.page_subtitle.setText(
+                "Pick a short .wav recording below to compare Base Whisper vs your fine-tuned Whisper transcription side-by-side."
+            )
+        elif is_txt:
+            self.page_subtitle.setText(
+                "Send a prompt to compare your fine-tuned LLM's tone and accuracy against the base model, then export an Ollama Modelfile."
+            )
+        else:
+            self.page_subtitle.setText(
+                "Compare Base vs LoRA side-by-side or run an Epoch × Strength grid to pick your best checkpoint, then export straight to your tools."
+            )
 
         if eff.get("config_path"):
             q_note = " • 4-Bit NF4" if eff["use_4bit_qlora"] else ""
-            ck_note = f" • {len(self._discovered_checkpoints)} checkpoint(s) found" if self._discovered_checkpoints else ""
+            ck_note = f" • {len(self._discovered_checkpoints)} checkpoint(s) available" if self._discovered_checkpoints else ""
             self.detected_meta_lbl.setStyleSheet(f"font-size: 11px; color: {PALETTE['success_soft']}; background: transparent;")
             self.detected_meta_lbl.setText(
                 f"✓ Auto-detected from run config.json: {mspec.short_name} ({eff['base_model']}){q_note}{ck_note}"
@@ -425,24 +738,41 @@ class TestLoRAPage(QWidget):
             self.detected_meta_lbl.setStyleSheet(f"font-size: 11px; color: {PALETTE['text_muted']}; background: transparent;")
             self.detected_meta_lbl.setText(
                 f"Using active Step 1 model: {mspec.short_name} ({eff['base_model']}){q_note} "
-                "(browse to a run folder with config.json to auto-detect older LoRAs)"
+                "(pick a trained LoRA above to auto-detect its base model & checkpoints)"
             )
+
+        # Prevent stale image prompts (e.g. "ohwx_..., warm natural lighting") from leaking into Voice or Text mode!
+        cur_prompt = self.prompt_edit.text().strip()
+        looks_like_image_prompt = cur_prompt.lower().startswith("ohwx_") or "warm natural lighting, sharp focus" in cur_prompt.lower()
+        modality_changed = self._last_prompt_modality is not None and self._last_prompt_modality != mod
 
         if is_img:
             self.out_stack.setCurrentIndex(3 if self._grid_mode else 0)
             self.prompt_label.setText("Image Prompt:")
-            self.run_btn.setText("▶  Run Epoch × Strength Grid" if self._grid_mode else "▶  Test LoRA")
+            self.prompt_edit.setPlaceholderText("e.g. ohwx_subject portrait in warm golden hour lighting")
+            self.run_btn.setText("▶  Run Epoch Grid" if self._grid_mode else "▶  Generate && Compare")
             tw = eff.get("trigger_word") or self.config.trigger_word
-            if not self.prompt_edit.text().strip() and tw:
+            if (not cur_prompt or modality_changed) and tw:
                 self.prompt_edit.setText(f"{tw}, warm natural lighting, sharp focus")
-        elif mod == Modality.TEXT or is_whisper:
+        elif is_txt:
             self.out_stack.setCurrentIndex(1)
             self.prompt_label.setText("Chat Prompt:")
-            self.run_btn.setText("▶  Test LoRA")
+            self.prompt_edit.setPlaceholderText("Type a question or task to test your LLM LoRA...")
+            self.run_btn.setText("▶  Chat && Compare")
+            if not cur_prompt or looks_like_image_prompt or modality_changed:
+                self.prompt_edit.setText(DEFAULT_TEXT_PROMPT)
+        elif is_whisper:
+            self.out_stack.setCurrentIndex(1)
+            self.run_btn.setText("▶  Transcribe && Compare")
         else:
             self.out_stack.setCurrentIndex(2)
             self.prompt_label.setText("Sentence to Speak:")
-            self.run_btn.setText("▶  Test LoRA")
+            self.prompt_edit.setPlaceholderText("Type a natural sentence for your trained voice to speak...")
+            self.run_btn.setText("▶  Speak && Compare")
+            if not cur_prompt or looks_like_image_prompt or modality_changed:
+                self.prompt_edit.setText(VOICE_TEST_PRESETS[0][1])
+
+        self._last_prompt_modality = mod
 
     def set_eval_mode(self, grid_mode: bool) -> None:
         self._grid_mode = grid_mode
@@ -450,8 +780,8 @@ class TestLoRAPage(QWidget):
         self.mode_grid_btn.setChecked(grid_mode)
         self.refresh_from_config()
 
-    def _refresh_advice_banner(self, lora_path: str) -> None:
-        adv = analyze_training_advice(lora_path or None)
+    def _refresh_advice_banner(self, lora_path: str, *, modality: str = "", model_family: str = "") -> None:
+        adv = analyze_training_advice(lora_path or None, modality=modality, model_family=model_family)
         banner_name = {"ok": "SuccessBanner", "warn": "WarningBanner"}.get(adv["status"], "InfoBanner")
         self.advice_banner.setObjectName(banner_name)
         self.advice_banner.style().unpolish(self.advice_banner)
@@ -464,7 +794,7 @@ class TestLoRAPage(QWidget):
             QMessageBox.information(
                 self,
                 "Select a Trained LoRA First",
-                "Browse to a trained .safetensors file or adapter folder first, then click Export LoRA…",
+                "Pick a trained LoRA from the dropdown above first, then click Export LoRA…",
             )
             return
         self.export_lora_requested.emit(path)
@@ -474,12 +804,12 @@ class TestLoRAPage(QWidget):
             self, "Select Trained LoRA File", self.config.output_dir or str(Path.home()), "LoRA Weights (*.safetensors);;All Files (*)"
         )
         if path:
-            self.lora_path_edit.setText(path)
+            self.set_lora_path(path)
 
     def _browse_lora_dir(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Select Trained LoRA Folder", self.config.output_dir or str(Path.home()))
         if folder:
-            self.lora_path_edit.setText(folder)
+            self.set_lora_path(folder)
 
     def _browse_test_wav(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -492,14 +822,50 @@ class TestLoRAPage(QWidget):
         if path and path.exists():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.resolve())))
 
+    def _toggle_voice_playback(self, side: str) -> None:
+        target = self._last_base_audio if side == "base" else self._last_lora_audio
+        if self._audio_player.is_playing and self._playing_side == side:
+            self._audio_player.stop_playback()
+            return
+        if target is None or not target.is_file():
+            return
+        self._playing_side = side
+        self.play_base_btn.setText("■  Stop" if side == "base" else "▶  Play Base Voice")
+        self.play_lora_btn.setText("■  Stop" if side == "lora" else "▶  Play Trained Voice")
+        if not self._audio_player.play_wav(target):
+            self._on_audio_playback_finished()
+            self._open_file(target)
+
+    def _on_audio_playback_finished(self) -> None:
+        self._playing_side = ""
+        self.play_base_btn.setText("▶  Play Base Voice")
+        self.play_lora_btn.setText("▶  Play Trained Voice")
+
+    def _save_lora_audio_as(self) -> None:
+        if self._last_lora_audio is None or not self._last_lora_audio.is_file():
+            return
+        slug = self.config.safe_project_slug() or "trained_voice"
+        dest, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Synthesized Voice Clip",
+            str(Path.home() / f"{slug}_sample.wav"),
+            "WAV Audio (*.wav)",
+        )
+        if dest:
+            shutil.copy2(self._last_lora_audio, dest)
+            self.status_lbl.setText(f"Saved voice sample to: {dest}")
+
     def build_inference_request(self, out_dir: Path) -> InferenceRequest:
         """Build an InferenceRequest from the LoRA run's config.json (if found) or active Step 1 config."""
         eff = self._effective_target()
+        raw_lora = self.lora_path_edit.text().strip()
+        if raw_lora and eff["modality"] in (Modality.TEXT.value, Modality.VOICE.value):
+            raw_lora = str(resolve_peft_adapter_dir(raw_lora))
         return InferenceRequest(
             modality=str(eff["modality"]),
             model_family=str(eff["model_family"]),
             base_model=str(eff["base_model"]),
-            lora_path=self.lora_path_edit.text().strip(),
+            lora_path=raw_lora,
             prompt=self.prompt_edit.text().strip(),
             system_prompt=str(eff.get("system_prompt") or self.config.system_prompt),
             audio_input_path=self.audio_in_edit.text().strip(),
@@ -516,6 +882,7 @@ class TestLoRAPage(QWidget):
     def run_test(self) -> None:
         if self.is_running():
             return
+        self._audio_player.stop_playback()
 
         if self._gpu_busy_checker is not None:
             busy_reason = self._gpu_busy_checker()
@@ -534,7 +901,7 @@ class TestLoRAPage(QWidget):
             QMessageBox.information(
                 self,
                 "Select a Trained LoRA",
-                "Browse to a trained .safetensors file or adapter folder first (or enable Dry-Run).",
+                "Pick a trained LoRA from the dropdown above or browse to its folder (or enable Dry-Run).",
             )
             return
 
@@ -573,7 +940,6 @@ class TestLoRAPage(QWidget):
                 w.deleteLater()
         self._grid_cells.clear()
 
-        # Column headers = Strengths
         corner = QLabel("Checkpoint \\ Strength")
         corner.setStyleSheet(f"font-size: 11px; font-weight: 700; color: {PALETTE['text_muted']};")
         self.eval_grid_layout.addWidget(corner, 0, 0)
@@ -638,7 +1004,7 @@ class TestLoRAPage(QWidget):
         self.run_btn.setEnabled(False)
         self.cancel_btn.setEnabled(True)
         if self._grid_active_job is None:
-            self.status_lbl.setText("Running isolated inference worker...")
+            self.status_lbl.setText("Starting isolated inference worker…")
 
         proc = QProcess(self)
         proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
@@ -712,24 +1078,44 @@ class TestLoRAPage(QWidget):
                 else:
                     self.base_img_label.setPixmap(QPixmap())
                     self.base_img_label.setText("Base comparison unchecked")
-                self.status_lbl.setText("Done ✓ — Compare Base vs Trained LoRA side-by-side above.")
+                self.status_lbl.setText("Done ✓ — Compare Base vs Trained LoRA side-by-side below.")
             elif mod in ("text", "voice_asr"):
                 self.out_stack.setCurrentIndex(1)
                 self.base_text_out.setPlainText(str(evt.get("base_text", "(Base comparison unchecked)")))
                 self.lora_text_out.setPlainText(str(evt.get("lora_text", "")))
-                self.status_lbl.setText("Done ✓ — Compare Base vs Trained LoRA replies above.")
+                self.status_lbl.setText("Done ✓ — Compare Base vs Trained LoRA replies below.")
             elif mod == "voice_tts":
                 self.out_stack.setCurrentIndex(2)
                 lp = evt.get("lora_audio", "")
                 bp = evt.get("base_audio", "")
+                has_emb = evt.get("has_speaker_embedding")
                 self._last_lora_audio = Path(lp) if lp else None
                 self._last_base_audio = Path(bp) if bp else None
-                self.play_lora_btn.setEnabled(bool(self._last_lora_audio and self._last_lora_audio.exists()))
-                self.play_base_btn.setEnabled(bool(self._last_base_audio and self._last_base_audio.exists()))
-                self.tts_result_lbl.setText(
-                    f"LoRA voice clip: {lp}\n" + (f"Base voice clip: {bp}" if bp else "")
-                )
-                self.status_lbl.setText("Done ✓ — Click Open to listen to Base vs Trained LoRA voice.")
+
+                lora_ok = bool(self._last_lora_audio and self._last_lora_audio.exists())
+                base_ok = bool(self._last_base_audio and self._last_base_audio.exists())
+
+                self.play_lora_btn.setEnabled(lora_ok)
+                self.save_lora_wav_btn.setEnabled(lora_ok)
+                self.open_lora_wav_btn.setEnabled(lora_ok)
+                self.play_base_btn.setEnabled(base_ok)
+                self.open_base_wav_btn.setEnabled(base_ok)
+
+                if lora_ok:
+                    dur_l, sr_l = self.lora_waveform.load_wav(self._last_lora_audio)
+                    emb_note = " • ✓ Saved speaker x-vector loaded" if has_emb else ""
+                    self.tts_result_lbl.setText(f"Ready to play • {dur_l:.1f}s • {sr_l / 1000.0:.1f} kHz mono{emb_note}")
+                else:
+                    self.lora_waveform.clear("No trained voice generated")
+
+                if base_ok:
+                    dur_b, sr_b = self.base_waveform.load_wav(self._last_base_audio)
+                    self.base_voice_meta.setText(f"Ready to play • {dur_b:.1f}s • {sr_b / 1000.0:.1f} kHz mono")
+                else:
+                    self.base_waveform.clear("Base comparison unchecked")
+                    self.base_voice_meta.setText("Enable 'Compare Base' above to compare against Base SpeechT5.")
+
+                self.status_lbl.setText("Done ✓ — Click Play on either card below to listen side-by-side.")
 
     def _on_error(self, proc: QProcess, err) -> None:
         if proc is not self._process:
@@ -755,5 +1141,6 @@ class TestLoRAPage(QWidget):
         self.cancel_btn.setEnabled(False)
 
     def shutdown(self) -> None:
+        self._audio_player.stop_all()
         if self._process is not None and self._process.state() != QProcess.ProcessState.NotRunning:
             self._process.kill()

@@ -1181,13 +1181,13 @@ def _run_text_training(
             "best_loss": round(best_loss, 5) if best_loss is not None else None,
             "elapsed_seconds": elapsed_seconds,
             "checkpoints": checkpoints,
-            "output_file": str(adapter_file if adapter_file.exists() else out_dir),
+            "output_file": str(out_dir),
         },
     )
     emit_event(
         "completed",
         output_dir=str(out_dir),
-        output_file=str(adapter_file if adapter_file.exists() else out_dir),
+        output_file=str(out_dir),
         final_loss=round(final_loss, 5),
         dry_run=False,
         stopped_early_saved=status == "saved_and_stopped",
@@ -1578,13 +1578,13 @@ def _run_voice_training(
             "best_loss": round(best_loss, 5) if best_loss is not None else None,
             "elapsed_seconds": elapsed_seconds,
             "checkpoints": checkpoints,
-            "output_file": str(adapter_file if adapter_file.exists() else out_dir),
+            "output_file": str(out_dir),
         },
     )
     emit_event(
         "completed",
         output_dir=str(out_dir),
-        output_file=str(adapter_file if adapter_file.exists() else out_dir),
+        output_file=str(out_dir),
         final_loss=round(final_loss, 5),
         dry_run=False,
         stopped_early_saved=status == "saved_and_stopped",

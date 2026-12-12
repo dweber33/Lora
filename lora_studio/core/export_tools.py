@@ -32,45 +32,54 @@ def discover_run_checkpoints(lora_or_run_path: str | Path) -> List[CheckpointEnt
 
     run_dir = p if p.is_dir() else p.parent
     # If user picked a checkpoint subfolder directly, walk up one level to find sibling checkpoints
-    if run_dir.name.lower().startswith("checkpoint-") and (run_dir.parent / "config.json").is_file():
+    if run_dir.name.lower().startswith(("checkpoint-", "checkpoint_")) and (run_dir.parent / "config.json").is_file():
         run_dir = run_dir.parent
 
     entries: List[CheckpointEntry] = []
     for child in sorted(run_dir.iterdir()):
         if not child.is_dir():
             continue
-        m = re.match(r"checkpoint-epoch-(\d+)", child.name, re.IGNORECASE)
+        m = re.match(r"checkpoint[-_]epoch[-_](\d+)", child.name, re.IGNORECASE)
         if not m:
             continue
         ep = int(m.group(1))
-        # Prefer .safetensors file inside checkpoint dir for image LoRAs, else the folder itself
-        st_files = sorted(child.glob("*.safetensors"))
-        target = st_files[0] if st_files else child
+        # PEFT adapters (adapter_config.json) MUST load from the directory; Diffusers Image LoRAs load the .safetensors file
+        if (child / "adapter_config.json").is_file():
+            target = child
+        else:
+            st_files = sorted(child.glob("*.safetensors"))
+            target = st_files[0] if st_files else child
         entries.append(CheckpointEntry(label=f"Epoch {ep}", epoch=ep, path=target, is_final=False))
 
     entries.sort(key=lambda e: e.epoch)
 
     # Final adapter in run_dir
     final_target: Optional[Path] = None
-    if p.is_file() and p.parent == run_dir:
+    if (run_dir / "adapter_config.json").is_file():
+        final_target = run_dir
+    elif p.is_file() and p.parent == run_dir:
         final_target = p
     else:
         top_st = sorted(run_dir.glob("*.safetensors"))
         if top_st:
             final_target = top_st[0]
-        elif (run_dir / "adapter_config.json").is_file() or (run_dir / "training_summary.json").is_file():
+        elif (run_dir / "training_summary.json").is_file():
             final_target = run_dir
 
     if final_target is not None:
-        final_ep = (entries[-1].epoch + 1) if entries else 0
-        summary_p = run_dir / "training_summary.json"
-        if summary_p.is_file():
-            try:
-                sdata = json.loads(summary_p.read_text(encoding="utf-8"))
-                if isinstance(sdata.get("epochs"), int) and sdata["epochs"] > 0:
-                    final_ep = int(sdata["epochs"])
-            except Exception:
-                pass
+        final_ep = 0
+        for meta_name in ("training_summary.json", "config.json"):
+            meta_p = run_dir / meta_name
+            if meta_p.is_file():
+                try:
+                    mdata = json.loads(meta_p.read_text(encoding="utf-8"))
+                    if isinstance(mdata.get("epochs"), int) and mdata["epochs"] > 0:
+                        final_ep = int(mdata["epochs"])
+                        break
+                except Exception:
+                    pass
+        if final_ep <= 0 and entries:
+            final_ep = entries[-1].epoch
         lbl = f"Final (Ep {final_ep})" if final_ep > 0 else "Final"
         entries.append(CheckpointEntry(label=lbl, epoch=final_ep, path=final_target, is_final=True))
 
@@ -81,18 +90,28 @@ def analyze_training_advice(
     run_dir_or_file: str | Path | None = None,
     *,
     losses: Optional[Sequence[float]] = None,
+    modality: str = "",
+    model_family: str = "",
 ) -> Dict[str, str]:
-    """Produce plain-English next-step training advice from loss history or training_summary.json."""
+    """Produce modality-aware, plain-English next-step training advice from loss history or training_summary.json."""
     summary: Dict[str, Any] = {}
     if run_dir_or_file:
         p = Path(run_dir_or_file)
         rdir = p if p.is_dir() else p.parent
+        if rdir.name.lower().startswith(("checkpoint-", "checkpoint_")) and (rdir.parent / "training_summary.json").is_file():
+            rdir = rdir.parent
         sp = rdir / "training_summary.json"
         if sp.is_file():
             try:
                 summary = json.loads(sp.read_text(encoding="utf-8"))
             except Exception:
                 summary = {}
+
+    eff_mod = (modality or str(summary.get("modality") or "")).lower()
+    eff_fam = (model_family or str(summary.get("model_family") or "")).lower()
+    is_voice = eff_mod == Modality.VOICE.value
+    is_whisper = eff_fam in (ModelFamily.WHISPER_SMALL.value, ModelFamily.WHISPER_MEDIUM.value)
+    is_text = eff_mod == Modality.TEXT.value
 
     final_loss = summary.get("final_loss")
     best_loss = summary.get("best_loss")
@@ -108,20 +127,20 @@ def analyze_training_advice(
             return {
                 "status": "warn",
                 "headline": "Possible overtraining late in the run",
-                "advice": "Loss hit its lowest point earlier and rose toward the end. Try an earlier checkpoint in the grid or cut Learning Rate in half.",
+                "advice": "Loss hit its lowest point earlier and rose toward the end. Try an earlier checkpoint from the Version picker or cut Learning Rate in half.",
             }
         if first_third > 0 and (first_third - last_third) / first_third < 0.08:
             return {
                 "status": "warn",
-                "headline": "Loss barely changed — subject may be undertrained",
-                "advice": "If your subject isn't showing up strongly yet, switch to the Balanced preset, add more epochs, or check that captions include your trigger word.",
+                "headline": "Loss barely changed — model may be undertrained",
+                "advice": "Try switching to the Balanced preset, adding a few more epochs, or checking your dataset labels.",
             }
 
     if dry_run:
         return {
             "status": "info",
             "headline": "Practice / Dry-Run adapter",
-            "advice": "This folder is from Dry-Run mode. Turn off Practice / Dry-Run Mode on Step 4 to train real GPU LoRA weights.",
+            "advice": "This folder is from Dry-Run mode. Turn off Dry-Run Mode on Step 4 to train real GPU LoRA weights.",
         }
 
     if isinstance(final_loss, (int, float)) and isinstance(best_loss, (int, float)) and best_loss > 0:
@@ -130,18 +149,54 @@ def analyze_training_advice(
             return {
                 "status": "warn",
                 "headline": f"Final loss ({final_loss:.4f}) is above best loss ({best_loss:.4f})",
-                "advice": f"Later epochs may be overfitting. Test an earlier checkpoint (around Epoch {rec_ep}) in the grid, or retrain with fewer epochs.",
+                "advice": f"Later epochs may be overfitting. Test an earlier checkpoint (around Epoch {rec_ep}) using the Checkpoint picker below, or retrain with fewer epochs.",
+            }
+        if is_voice and not is_whisper:
+            return {
+                "status": "ok",
+                "headline": f"Healthy convergence (Final {final_loss:.4f} • Best {best_loss:.4f})",
+                "advice": "Pick a test sentence below and click 'Speak & Compare' to listen to Base vs Your Voice right here. Try different checkpoints if the voice sounds slightly robotic.",
+            }
+        if is_voice and is_whisper:
+            return {
+                "status": "ok",
+                "headline": f"Healthy convergence (Final {final_loss:.4f} • Best {best_loss:.4f})",
+                "advice": "Pick a short .wav recording below and click 'Transcribe & Compare' to check accuracy on your voice or jargon.",
+            }
+        if is_text:
+            return {
+                "status": "ok",
+                "headline": f"Healthy convergence (Final {final_loss:.4f} • Best {best_loss:.4f})",
+                "advice": "Enter a test prompt below to compare Base LLM vs Your LoRA's tone and accuracy. When happy, click Export LoRA… for an Ollama Modelfile.",
             }
         return {
             "status": "ok",
             "headline": f"Healthy convergence (Final {final_loss:.4f} • Best {best_loss:.4f})",
-            "advice": "Compare checkpoints at Strength 0.6–1.0 in the grid below. If it looks sharp and follows new prompts, you're ready to Export!",
+            "advice": "Compare checkpoints at Strength 0.6–1.0 in Base vs LoRA or Epoch Grid mode. If it looks sharp and follows new prompts, you're ready to Export!",
         }
 
+    if is_voice and not is_whisper:
+        return {
+            "status": "info",
+            "headline": "Ready to listen to your Voice LoRA",
+            "advice": "Choose a test sentence below and click 'Speak & Compare' to hear your trained voice right inside LoRA Studio.",
+        }
+    if is_voice and is_whisper:
+        return {
+            "status": "info",
+            "headline": "Ready to test Whisper transcription",
+            "advice": "Browse to a short .wav clip below and compare Base Whisper vs your fine-tuned LoRA side-by-side.",
+        }
+    if is_text:
+        return {
+            "status": "info",
+            "headline": "Ready to chat with your Text LoRA",
+            "advice": "Type a prompt below to compare Base LLM vs Your LoRA side-by-side.",
+        }
     return {
         "status": "info",
         "headline": "Ready to evaluate",
-        "advice": "Test your LoRA side-by-side against the base model or run an Epoch × Strength grid to find the cleanest checkpoint.",
+        "advice": "Test your LoRA side-by-side against the base model or run an Epoch Grid to find the cleanest checkpoint.",
     }
 
 

@@ -261,3 +261,87 @@ def test_ui_contrast_wording_and_step1_compact_toggle():
     dlg_v.close()
 
     win.close()
+
+
+def test_voice_evaluation_peft_file_normalization_checkpoints_and_builtin_player(tmp_path: Path):
+    """Regression test for Voice Step 5: adapter_model.safetensors -> folder, no stale ohwx prompt, built-in player."""
+    from lora_studio.core.inference import resolve_peft_adapter_dir, resolve_speaker_embedding_path
+
+    run_dir = tmp_path / "DanielVoice" / "run_20261211_200925"
+    run_dir.mkdir(parents=True)
+    cfg = TrainingConfig.from_preset(ModelFamily.SPEECHT5_TTS, QualityPreset.BALANCED, project_name="DanielVoice")
+    cfg.save_json(run_dir / "config.json")
+    (run_dir / "adapter_config.json").write_text("{}", encoding="utf-8")
+    adapter_file = run_dir / "adapter_model.safetensors"
+    adapter_file.write_bytes(b"peft")
+    spk_file = run_dir / "speaker_embedding.pt"
+    spk_file.write_bytes(b"emb")
+    (run_dir / "training_summary.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "modality": "voice",
+                "model_family": "speecht5_tts",
+                "epochs": 12,
+                "final_loss": 0.6421,
+                "best_loss": 0.5760,
+                "dry_run": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    for ep in (4, 8):
+        ck = run_dir / f"checkpoint_epoch_{ep:02d}"
+        ck.mkdir()
+        (ck / "adapter_config.json").write_text("{}", encoding="utf-8")
+        (ck / "adapter_model.safetensors").write_bytes(b"ck")
+
+    # 1. File inside PEFT folder normalizes to parent directory & finds speaker embedding from checkpoint too
+    assert resolve_peft_adapter_dir(adapter_file) == run_dir
+    assert resolve_speaker_embedding_path(run_dir / "checkpoint_epoch_04") == spk_file
+
+    # 2. Underscore checkpoint names are discovered cleanly as PEFT folders
+    ckpts = discover_run_checkpoints(adapter_file)
+    assert [c.label for c in ckpts] == ["Epoch 4", "Epoch 8", "Final (Ep 12)"]
+    assert all(c.path.is_dir() for c in ckpts)
+
+    # 3. Voice TTS advice is modality-aware (never mentions Image Strength 0.6-1.0 or 'looks sharp')
+    adv = analyze_training_advice(adapter_file)
+    assert "strength 0.6" not in adv["advice"].lower()
+    assert "looks sharp" not in adv["advice"].lower()
+
+    # 4. Step 5 UI normalizes adapter_model.safetensors, clears stale ohwx_ image prompt, shows presets & waveforms
+    app = _get_app()
+    win = MainWindow()
+    win.show()
+    app.processEvents()
+
+    win.select_page(5)
+    win.test_page.prompt_edit.setText("ohwx_new_lora_project, warm natural lighting, sharp focus")
+    win.test_page.set_lora_path(str(adapter_file))
+    app.processEvents()
+
+    assert Path(win.test_page.lora_path_edit.text()) == run_dir
+    assert not win.test_page.prompt_edit.text().lower().startswith("ohwx_")
+    assert win.test_page.voice_presets_row.isVisible() is True
+    assert win.test_page.checkpoint_combo.isVisible() is True
+    assert win.test_page.checkpoint_combo.count() == 3
+    assert "Speak" in win.test_page.run_btn.text()
+
+    # Run Voice Dry-Run -> populates both waveform previews and enables Play / Save Clip buttons
+    win.test_page.dry_run_check.setChecked(True)
+    win.test_page.run_btn.click()
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        app.processEvents()
+        if win.test_page.run_btn.isEnabled() and "Done" in win.test_page.status_lbl.text():
+            break
+        time.sleep(0.05)
+
+    assert win.test_page.play_lora_btn.isEnabled() is True
+    assert win.test_page.play_base_btn.isEnabled() is True
+    assert win.test_page.save_lora_wav_btn.isEnabled() is True
+    assert len(win.test_page.lora_waveform._bars) > 10
+    assert len(win.test_page.base_waveform._bars) > 10
+
+    win.close()

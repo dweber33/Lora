@@ -54,6 +54,22 @@ def build_image_lora_call_kwargs(model_family: ModelFamily, lora_strength: float
     return {"cross_attention_kwargs": {"scale": float(lora_strength)}}
 
 
+def resolve_peft_adapter_dir(lora_path: str | Path) -> Path:
+    """Resolve a PEFT adapter directory even when the user or caller passes a file inside it (e.g. adapter_model.safetensors)."""
+    p = Path(lora_path)
+    if p.is_file():
+        return p.parent
+    return p
+
+
+def resolve_speaker_embedding_path(adapter_dir: Path) -> Path | None:
+    """Locate speaker_embedding.pt inside the adapter folder or its parent run folder (for epoch checkpoints)."""
+    for candidate in (adapter_dir / "speaker_embedding.pt", adapter_dir.parent / "speaker_embedding.pt"):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def resolve_lora_run_metadata(lora_path: str | Path) -> Dict[str, Any] | None:
     """Locate a LoRA Studio run's config.json alongside a LoRA file or checkpoint folder."""
     if not lora_path:
@@ -322,7 +338,8 @@ def run_inference(req: InferenceRequest) -> int:
                 else:
                     text_in = f"User: {req.prompt.strip()}\nAssistant: "
                 target_dev = next(model_obj.parameters()).device
-                inputs = tokenizer(text_in, return_tensors="pt").to(target_dev)
+                inputs = tokenizer(text_in, return_tensors="pt", return_token_type_ids=False).to(target_dev)
+                inputs.pop("token_type_ids", None)
                 gen_kwargs: Dict[str, Any] = {
                     "max_new_tokens": 256,
                     "pad_token_id": tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id,
@@ -342,7 +359,8 @@ def run_inference(req: InferenceRequest) -> int:
                 base_text = _gen_reply(base_model)
 
             emit_event("stage", stage="Applying LoRA & generating reply...")
-            peft_model = PeftModel.from_pretrained(base_model, req.lora_path)
+            adapter_dir = resolve_peft_adapter_dir(req.lora_path)
+            peft_model = PeftModel.from_pretrained(base_model, str(adapter_dir))
             if not load_4bit:
                 peft_model = peft_model.to(device)
             lora_text = _gen_reply(peft_model)
@@ -351,6 +369,8 @@ def run_inference(req: InferenceRequest) -> int:
 
         # Voice: Whisper ASR or SpeechT5 TTS
         from peft import PeftModel
+
+        adapter_dir = resolve_peft_adapter_dir(req.lora_path)
 
         if model_family in (ModelFamily.WHISPER_SMALL, ModelFamily.WHISPER_MEDIUM):
             from transformers import WhisperForConditionalGeneration, WhisperProcessor
@@ -378,7 +398,7 @@ def run_inference(req: InferenceRequest) -> int:
                     ids = base_model.generate(feats, **gen_kwargs_w)
                 base_tx = processor.batch_decode(ids, skip_special_tokens=True)[0].strip()
 
-            peft_model = PeftModel.from_pretrained(base_model, req.lora_path).to(device)
+            peft_model = PeftModel.from_pretrained(base_model, str(adapter_dir)).to(device)
             with torch.no_grad():
                 ids = peft_model.generate(feats, **gen_kwargs_w)
             lora_tx = processor.batch_decode(ids, skip_special_tokens=True)[0].strip()
@@ -394,27 +414,38 @@ def run_inference(req: InferenceRequest) -> int:
         base_model = SpeechT5ForTextToSpeech.from_pretrained(req.base_model).to(device)
         vocoder = SpeechT5HifiGan.from_pretrained("microsoft/speecht5_hifigan").to(device)
 
-        embed_file = Path(req.lora_path) / "speaker_embedding.pt"
-        if embed_file.exists():
+        embed_file = resolve_speaker_embedding_path(adapter_dir)
+        if embed_file is not None:
             speaker_embed = torch.load(embed_file, map_location=device, weights_only=True)
+            if speaker_embed.ndim == 1:
+                speaker_embed = speaker_embed.unsqueeze(0)
+            speaker_embed = speaker_embed.to(device=device, dtype=base_model.dtype)
         else:
-            speaker_embed = torch.zeros((1, 512), device=device)
+            speaker_embed = torch.zeros((1, 512), device=device, dtype=base_model.dtype)
 
         inputs = processor(text=req.prompt.strip() or "Hello from LoRA Studio.", return_tensors="pt").to(device)
         base_wav_str = ""
         if req.compare_base:
+            emit_event("stage", stage="Synthesizing Base SpeechT5 clip...")
             with torch.no_grad():
                 speech_b = base_model.generate_speech(inputs["input_ids"], speaker_embed, vocoder=vocoder)
             bp = out_dir / "speech_base.wav"
             sf.write(str(bp), speech_b.cpu().numpy(), 16000)
             base_wav_str = str(bp)
 
-        peft_model = PeftModel.from_pretrained(base_model, req.lora_path).to(device)
+        emit_event("stage", stage="Applying Voice LoRA & synthesizing your custom voice...")
+        peft_model = PeftModel.from_pretrained(base_model, str(adapter_dir)).to(device)
         with torch.no_grad():
             speech_l = peft_model.generate_speech(inputs["input_ids"], speaker_embed, vocoder=vocoder)
         lp = out_dir / "speech_with_lora.wav"
         sf.write(str(lp), speech_l.cpu().numpy(), 16000)
-        emit_event("infer_result", modality="voice_tts", lora_audio=str(lp), base_audio=base_wav_str)
+        emit_event(
+            "infer_result",
+            modality="voice_tts",
+            lora_audio=str(lp),
+            base_audio=base_wav_str,
+            has_speaker_embedding=bool(embed_file is not None),
+        )
         return 0
 
     except Exception as exc:
