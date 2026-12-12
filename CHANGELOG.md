@@ -2,6 +2,14 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.15.1] — 2026-12-12
+
+### Fixed
+- **Non-Destructive Voice Tier Stepping Down & Lossless Re-Expansion (`lora_studio/core/dataset_builder.py`, `lora_studio/ui/dataset_builder_dialog.py`):**
+  - Added `trim_unrecorded_voice_drafts()` so stepping back down from Pro (550) to Medium (200) or Base (60) cleanly adjusts the active clip list instead of remaining stuck at 550 clips — hiding ONLY unrecorded lines while keeping 100% of recorded `.wav`/`.txt` takes safe and visible (even if you have already recorded more clips than the lower tier's target).
+  - Re-expanding back up to Medium/Pro reuses existing on-disk `.txt` files for those clip numbers so switching tiers back and forth (`Base ↔ Medium ↔ Pro`) is 100% lossless and never scrambles or deletes any recordings.
+  - Added regression test `test_switching_tier_up_and_back_down_adjusts_clip_count_without_losing_recordings` in `tests/test_voice_dataset_tiers.py` (**93 total tests passing**).
+
 ## [0.15.0] — 2026-12-12
 
 ### Added

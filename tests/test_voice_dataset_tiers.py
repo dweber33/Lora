@@ -348,3 +348,69 @@ def test_load_voice_session_uses_disk_txt_as_source_of_truth_for_recorded_clips(
     assert loaded.drafts[1].line.text == stale_lines[1].text
     assert loaded.drafts[2].recorded is False
     assert loaded.drafts[2].line.text == stale_lines[2].text
+
+
+def test_switching_tier_up_and_back_down_adjusts_clip_count_without_losing_recordings(tmp_path: Path):
+    """Base (60) -> Pro (550) -> Base (60) -> Pro (550) must adjust counts cleanly, preserve all recordings, and restore texts."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    from lora_studio.ui.dataset_builder_dialog import DatasetBuilderDialog
+
+    app = QApplication.instance() or QApplication([])
+    ws = tmp_path / "tier_roundtrip_ws"
+    dlg = DatasetBuilderDialog(Modality.VOICE, current_model=ModelFamily.ORPHEUS_3B, project_name="TierRoundtrip")
+    dlg._select_goal("voice_tts")
+    dlg.v_out_edit.setText(str(ws))
+
+    # 1. Start on Base (60), build, and record 5 clips
+    dlg.select_voice_tier(VoiceDatasetTier.BASE)
+    assert dlg.v_count_spin.value() == 60
+    dlg._run_voice_workspace_build()
+    for i in range(1, 6):
+        _write_test_wav(ws / f"tierroundtrip_{i:03d}.wav")
+
+    # 2. Switch UP to Pro (550) and build
+    dlg.select_voice_tier(VoiceDatasetTier.PRO)
+    dlg._run_voice_workspace_build()
+    assert len(dlg._voice_drafts) == 550
+    pro_texts_first = [d.line.text for d in dlg._voice_drafts]
+
+    # 3. Switch BACK DOWN to Base (60): preview immediately shrinks back to 60 clips (keeping all 5 recordings!)
+    dlg.select_voice_tier(VoiceDatasetTier.BASE)
+    assert len(dlg._voice_drafts) == 60
+    assert sum(1 for d in dlg._voice_drafts if d.recorded) == 5
+    dlg._run_voice_workspace_build()
+    assert len(dlg._voice_drafts) == 60
+    for i in range(1, 6):
+        assert (ws / f"tierroundtrip_{i:03d}.wav").is_file()
+
+    # 4. Switch UP to Pro (550) again: all 550 texts restore identically (lossless round-trip!)
+    dlg.select_voice_tier(VoiceDatasetTier.PRO)
+    dlg._run_voice_workspace_build()
+    assert len(dlg._voice_drafts) == 550
+    assert [d.line.text for d in dlg._voice_drafts] == pro_texts_first
+    assert sum(1 for d in dlg._voice_drafts if d.recorded) == 5
+
+    # 5. Record past Base's 60-clip target (clips 6..75) -> stepping down to Medium (200) and Base (60)
+    # MUST keep all 75 recordings safe while hiding only unrecorded lines!
+    for i in range(6, 76):
+        _write_test_wav(ws / f"tierroundtrip_{i:03d}.wav")
+
+    dlg.select_voice_tier(VoiceDatasetTier.MEDIUM)
+    assert len(dlg._voice_drafts) == 200
+    assert sum(1 for d in dlg._voice_drafts if d.recorded) == 75
+
+    dlg.select_voice_tier(VoiceDatasetTier.BASE)
+    assert len(dlg._voice_drafts) == 75  # Never hides or drops recorded clips 61..75!
+    assert sum(1 for d in dlg._voice_drafts if d.recorded) == 75
+    assert "kept safe" in dlg.v_status_lbl.text().lower()
+
+    # Switching back to Pro restores all 550 clips with all 75 takes intact
+    dlg.select_voice_tier(VoiceDatasetTier.PRO)
+    assert len(dlg._voice_drafts) == 550
+    assert sum(1 for d in dlg._voice_drafts if d.recorded) == 75
+    assert [d.line.text for d in dlg._voice_drafts] == pro_texts_first
+
+    dlg.close()
+    app.processEvents()

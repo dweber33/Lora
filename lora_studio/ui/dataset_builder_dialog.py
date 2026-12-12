@@ -96,6 +96,7 @@ from lora_studio.core.dataset_builder import (
     save_voice_session,
     scan_voice_drafts_from_disk,
     suggest_trigger_word,
+    trim_unrecorded_voice_drafts,
     upgrade_voice_workspace_tier,
 )
 from lora_studio.core.phonetics import (
@@ -2888,33 +2889,77 @@ class DatasetBuilderDialog(QDialog):
                     base_drafts.append(d)
                 scan_voice_drafts_from_disk(base_drafts)
 
-            # Infer filename prefix and next free index from existing recorded clips
-            det_prefix = prefix
-            if base_drafts:
-                m_pre = re.match(r"^(.+?)_\d+\.wav$", base_drafts[0].line.clip_filename, re.IGNORECASE)
-                if m_pre:
-                    det_prefix = m_pre.group(1)
-            max_idx = max((d.line.index for d in base_drafts), default=0)
-            excl = [d.line.text for d in base_drafts if d.line.text.strip()]
-            needed = max(0, desired_total - len(base_drafts))
-            appended_lines = (
-                generate_tiered_voice_script(
-                    self._voice_tier,
-                    num_lines=needed,
-                    custom_terms=terms,
-                    filename_prefix=det_prefix,
-                    start_index=max_idx + 1,
-                    exclude_texts=excl,
-                )
-                if needed > 0
-                else []
-            )
-            appended_drafts = build_voice_clip_drafts(out_dir, appended_lines)
-            self._voice_drafts = base_drafts + appended_drafts
-            self._voice_categorized_lines = [d.line for d in self._voice_drafts]
-            self._voice_script_lines = [d.line.text for d in self._voice_drafts]
-            jump_idx = find_next_unrecorded_index(self._voice_drafts)
-            self._voice_line_idx = jump_idx if jump_idx is not None else 0
+            # Stepping DOWN a tier (e.g. Pro 550 -> Medium 200 or Base 60):
+            # Hide ONLY unrecorded lines beyond desired_total — NEVER drop or delete any recorded clip!
+            hidden_unrec = 0
+            if desired_total < len(base_drafts):
+                kept_drafts, hidden_unrec = trim_unrecorded_voice_drafts(base_drafts, desired_total)
+                self._voice_drafts = kept_drafts
+                self._voice_categorized_lines = [d.line for d in self._voice_drafts]
+                self._voice_script_lines = [d.line.text for d in self._voice_drafts]
+                jump_idx = find_next_unrecorded_index(self._voice_drafts)
+                self._voice_line_idx = jump_idx if jump_idx is not None else max(0, len(self._voice_drafts) - 1)
+                if hasattr(self, "v_status_lbl"):
+                    tspec = get_voice_tier_spec(self._voice_tier)
+                    rec_cnt = sum(1 for d in kept_drafts if d.recorded)
+                    if len(kept_drafts) > desired_total:
+                        self.v_status_lbl.setText(
+                            f"All {rec_cnt} recorded take(s) kept safe (above {tspec.short_title}'s {desired_total}-clip target) — "
+                            f"hid {hidden_unrec} unrecorded line(s). Switch back up anytime to continue."
+                        )
+                    elif hidden_unrec > 0:
+                        self.v_status_lbl.setText(
+                            f"Switched view to {tspec.title} ({len(kept_drafts)} clips) — "
+                            f"hid {hidden_unrec} unrecorded line(s); all {rec_cnt} recording(s) stay untouched."
+                        )
+            else:
+                # Infer filename prefix and next free index from existing recorded clips
+                det_prefix = prefix
+                if base_drafts:
+                    m_pre = re.match(r"^(.+?)_\d+\.wav$", base_drafts[0].line.clip_filename, re.IGNORECASE)
+                    if m_pre:
+                        det_prefix = m_pre.group(1)
+                max_idx = max((d.line.index for d in base_drafts), default=0)
+                excl = [d.line.text for d in base_drafts if d.line.text.strip()]
+                excl_lower = {t.strip().lower() for t in excl}
+                needed = max(0, desired_total - len(base_drafts))
+                appended_lines: List[VoiceScriptLine] = []
+                if needed > 0:
+                    cand_lines = generate_tiered_voice_script(
+                        self._voice_tier,
+                        num_lines=needed,
+                        custom_terms=terms,
+                        filename_prefix=det_prefix,
+                        start_index=max_idx + 1,
+                        exclude_texts=excl,
+                    )
+                    for ln in cand_lines:
+                        eff_txt = ln.text
+                        txt_p = (out_dir / ln.clip_filename).with_suffix(".txt")
+                        if txt_p.is_file():
+                            try:
+                                disk_txt = txt_p.read_text(encoding="utf-8").strip()
+                                if disk_txt and disk_txt.lower() not in excl_lower:
+                                    eff_txt = disk_txt
+                            except Exception:
+                                pass
+                        excl_lower.add(eff_txt.strip().lower())
+                        appended_lines.append(
+                            VoiceScriptLine(
+                                index=ln.index,
+                                clip_filename=ln.clip_filename,
+                                category_key=ln.category_key,
+                                category_label=ln.category_label,
+                                text=eff_txt,
+                                delivery_cue=ln.delivery_cue,
+                            )
+                        )
+                appended_drafts = build_voice_clip_drafts(out_dir, appended_lines)
+                self._voice_drafts = base_drafts + appended_drafts
+                self._voice_categorized_lines = [d.line for d in self._voice_drafts]
+                self._voice_script_lines = [d.line.text for d in self._voice_drafts]
+                jump_idx = find_next_unrecorded_index(self._voice_drafts)
+                self._voice_line_idx = jump_idx if jump_idx is not None else 0
         else:
             self._voice_categorized_lines = generate_tiered_voice_script(
                 self._voice_tier,
@@ -3006,7 +3051,12 @@ class DatasetBuilderDialog(QDialog):
 
         # Always load ground-truth locked clips from voice_session.json / disk so transient preview drafts never mask unbuilt lines
         existing = None
-        if not (out_dir / VOICE_SESSION_FILENAME).is_file() and not self._folder_has_recorded_wavs(out_dir):
+        prev_disk_count = len(self._voice_drafts)
+        if (out_dir / VOICE_SESSION_FILENAME).is_file():
+            prev_loaded = load_voice_session(out_dir)
+            if prev_loaded is not None:
+                prev_disk_count = len(prev_loaded.drafts)
+        elif not self._folder_has_recorded_wavs(out_dir):
             existing = self._voice_drafts if (self._built_voice_dir == out_dir and self._voice_drafts) else None
         combined, added = upgrade_voice_workspace_tier(
             out_dir,
@@ -3041,9 +3091,28 @@ class DatasetBuilderDialog(QDialog):
         self._refresh_voice_progress_bar()
 
         tspec = get_voice_tier_spec(t_enum)
-        self.v_status_lbl.setText(
-            f"✓ Upgraded workspace to {tspec.title}: preserved {len(combined) - added} existing clip(s) untouched and appended {added} new line(s)!"
-        )
+        rec_cnt = sum(1 for d in combined if d.recorded)
+        if added > 0:
+            self.v_status_lbl.setText(
+                f"✓ Upgraded workspace to {tspec.title}: preserved {len(combined) - added} existing clip(s) untouched and appended {added} new line(s)!"
+            )
+        elif prev_disk_count > len(combined):
+            hidden_cnt = prev_disk_count - len(combined)
+            target_n = int(target_total_lines) if target_total_lines is not None else tspec.default_clips
+            if len(combined) > target_n:
+                self.v_status_lbl.setText(
+                    f"✓ Switched to {tspec.title}: kept all {rec_cnt} recorded take(s) safe (above {target_n}-clip target) "
+                    f"and hid {hidden_cnt} unrecorded line(s) — no recordings deleted."
+                )
+            else:
+                self.v_status_lbl.setText(
+                    f"✓ Switched workspace to {tspec.title} ({len(combined)} clips): kept all {rec_cnt} recorded take(s) safe "
+                    f"and hid {hidden_cnt} unrecorded line(s) — switch back up anytime to restore them."
+                )
+        else:
+            self.v_status_lbl.setText(
+                f"✓ Workspace matches {tspec.title} ({len(combined)} clips • {rec_cnt} recorded)."
+            )
         return added
 
     def _on_upgrade_voice_tier_clicked(self) -> None:

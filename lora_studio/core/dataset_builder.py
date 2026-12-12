@@ -2292,6 +2292,34 @@ def load_voice_session(path_or_dir: Path, max_duration_sec: float = 15.0) -> Opt
     )
 
 
+def trim_unrecorded_voice_drafts(
+    drafts: Sequence[VoiceClipDraft],
+    desired_total: int,
+) -> Tuple[List[VoiceClipDraft], int]:
+    """Non-destructively trim ONLY unrecorded lines beyond `desired_total` when stepping down to a smaller tier.
+
+    Guarantees:
+      - NEVER drops or hides any draft whose `.recorded` is True or whose `.wav` file exists on disk.
+      - NEVER deletes any `.wav` or `.txt` file on disk.
+      - Preserves exact ordering of all kept drafts.
+
+    Returns (kept_drafts, hidden_unrecorded_count).
+    """
+    target = max(1, int(desired_total))
+    if len(drafts) <= target:
+        return (list(drafts), 0)
+
+    kept: List[VoiceClipDraft] = []
+    hidden = 0
+    for idx, draft in enumerate(drafts):
+        is_rec = bool(draft.recorded) or draft.wav_path.is_file()
+        if idx < target or is_rec:
+            kept.append(draft)
+        else:
+            hidden += 1
+    return (kept, hidden)
+
+
 def upgrade_voice_workspace_tier(
     output_dir: Path,
     target_tier: VoiceDatasetTier | str,
@@ -2302,7 +2330,12 @@ def upgrade_voice_workspace_tier(
     custom_terms: Optional[Sequence[str]] = None,
     blueprint_id: str = "voice_tts",
 ) -> Tuple[List[VoiceClipDraft], int]:
-    """Append Medium or Pro script lines onto an existing voice folder without ever overwriting existing .wav/.txt clips.
+    """Adjust an existing voice folder to Base, Medium, or Pro without ever deleting or overwriting recorded clips.
+
+    - Stepping UP (e.g. Base -> Medium -> Pro): preserves all existing clips untouched and appends new tier lines
+      (reusing existing on-disk `.txt` files for those clip numbers if they were created during an earlier build).
+    - Stepping DOWN (e.g. Pro -> Medium or Base): non-destructively hides ONLY unrecorded lines beyond the lower
+      tier's target, keeping 100% of recorded takes safe on disk and in the active list.
 
     Returns (combined_drafts, added_line_count).
     """
@@ -2373,6 +2406,10 @@ def upgrade_voice_workspace_tier(
                         apply_metrics_to_voice_draft(d, metrics)
                 base_drafts.append(d)
 
+    # Non-destructive step-down: trim ONLY unrecorded lines beyond desired_total (never dropping recorded clips!)
+    if desired_total < len(base_drafts):
+        base_drafts, _hidden_unrec = trim_unrecorded_voice_drafts(base_drafts, desired_total)
+
     if base_drafts:
         m_pre = re.match(r"^(.+?)_\d+\.wav$", base_drafts[0].line.clip_filename, re.IGNORECASE)
         if m_pre:
@@ -2386,6 +2423,7 @@ def upgrade_voice_workspace_tier(
     start_index = (max(existing_indices) + 1) if existing_indices else 1
 
     existing_texts = [d.line.text for d in base_drafts if d.line.text.strip()]
+    existing_texts_lower = {t.strip().lower() for t in existing_texts}
     existing_fnames = {d.line.clip_filename.lower() for d in base_drafts}
     needed = max(0, desired_total - len(base_drafts))
 
@@ -2406,13 +2444,27 @@ def upgrade_voice_workspace_tier(
                 next_idx += 1
                 fname = f"{detected_prefix}_{next_idx:03d}.wav"
             existing_fnames.add(fname.lower())
+
+            # If an earlier higher-tier build already created this unrecorded .txt on disk,
+            # reuse its exact text so switching Pro -> Base -> Pro is 100% lossless and consistent!
+            eff_text = ln.text
+            txt_path = (output_dir / fname).with_suffix(".txt")
+            if txt_path.is_file():
+                try:
+                    disk_txt = txt_path.read_text(encoding="utf-8").strip()
+                    if disk_txt and disk_txt.lower() not in existing_texts_lower:
+                        eff_text = disk_txt
+                except Exception:
+                    pass
+            existing_texts_lower.add(eff_text.strip().lower())
+
             new_lines.append(
                 VoiceScriptLine(
                     index=next_idx,
                     clip_filename=fname,
                     category_key=ln.category_key,
                     category_label=ln.category_label,
-                    text=ln.text,
+                    text=eff_text,
                     delivery_cue=ln.delivery_cue,
                 )
             )
@@ -2420,10 +2472,15 @@ def upgrade_voice_workspace_tier(
 
     new_drafts: List[VoiceClipDraft] = []
     for ln in new_lines:
-        txt_path = (output_dir / ln.clip_filename).with_suffix(".txt")
+        wav_p = output_dir / ln.clip_filename
+        txt_path = wav_p.with_suffix(".txt")
         if not txt_path.exists():
-            write_transcript(output_dir / ln.clip_filename, ln.text)
-        new_drafts.append(VoiceClipDraft(line=ln, wav_path=output_dir / ln.clip_filename))
+            write_transcript(wav_p, ln.text)
+        elif not wav_p.is_file():
+            # Keep unrecorded .txt synced if we had to pick a non-duplicate line
+            if txt_path.read_text(encoding="utf-8").strip() != ln.text:
+                write_transcript(wav_p, ln.text)
+        new_drafts.append(VoiceClipDraft(line=ln, wav_path=wav_p))
 
     combined = base_drafts + new_drafts
 
