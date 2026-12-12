@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
+from lora_studio.core.voice_script_corpus import EXTRA_CORPUS_BY_CATEGORY
+
 
 class VoiceDatasetTier(str, Enum):
     BASE = "base"
@@ -393,14 +395,14 @@ _DRAMATIC_STORY_LINES: Tuple[Tuple[str, str], ...] = (
 _PHONETIC_NUMBERS_LINES: Tuple[Tuple[str, str], ...] = (
     ("Flight 418 departs Gate B12 at 7:45 a.m., arriving in Seattle by 10:20 local time with zero layovers.", "Crisp Articulation — clear digits & letters"),
     ("The studio invoice totaled $1,482.50, reflecting a 15% educational discount plus $34.75 for express shipping.", "Crisp Articulation — clear currency & percentages"),
-    ("Our 24 kHz SNAC audio codec compresses speech into 7 interleaved codebooks at roughly 84 tokens per second.", "Clear Technical Delivery — smooth acronyms"),
+    ("The bakery opens at 6:30 a.m. and pulls fresh rosemary loaves out every 45 minutes.", "Clear Everyday Schedule — smooth digits"),
     ("Six crisp quartz prisms sparkled beneath bright tungsten lamps while three bronze gears clicked steadily.", "Phonetic Clarity — crisp consonant clusters"),
     ("Please confirm your RSVP by October 19, 2026, using reference code QZ-904 or extension 317.", "Crisp Studio Read — clean dates & codes"),
-    ("On an RTX 5070 Ti with 16 GB of VRAM, 4-bit NF4 QLoRA trains Orpheus 3B smoothly around 8.5 GB.", "Technical Clarity — natural acronym flow"),
+    ("Our road trip covered 480 miles in two days, averaging 34 miles per gallon along the coast.", "Everyday Travel Figures — natural flow"),
     ("Freshly scrubbed brass latches, thick wool blankets, and twelve glass jars lined the cellar's narrow wooden shelves.", "Phonetic Precision — tricky clusters & fricatives"),
     ("Temperature forecasts swing from 38 degrees Fahrenheit at 6:00 a.m. up to a breezy 67 degrees by 3:30 p.m.", "Broadcast Weather Read — clear numbers"),
-    ("Compare HTTP 200 responses against 403 authorization errors before rotating your read-only API credentials.", "Clear Technical Read — crisp acronyms"),
-    ("Thirty-three thriving thrushes flitted swiftly through thick spruce branches beside the sparkling mountain brook.", "Articulation Practice — crisp th/sp/br clusters"),
+    ("Check-in opens at 2:00 p.m. on Friday, and breakfast is served from 7:30 until 10:00.", "Clear Everyday Times — smooth & natural"),
+    ("Three bright thrushes hopped through thick spruce branches beside the sparkling mountain brook.", "Phonetic Clarity — clean th/sp/br clusters"),
     ("Quarter-over-quarter efficiency rose 22.4%, trimming average inference latency from 1.85 seconds down to 0.62 seconds.", "Executive Read — steady decimals & stats"),
     ("Zippered canvas backpacks, extra lithium batteries, and waterproof USB-C adapters were packed by 5:15 sharp.", "Crisp & Natural — clear consonants"),
     ("The archival vault preserves 14,500 stereo master tapes recorded between January 1968 and December 1994.", "Documentary Read — smooth years & figures"),
@@ -449,244 +451,23 @@ _PRO_EXTRA_ANCHOR_LINES: Tuple[Tuple[str, str], ...] = (
 )
 
 
-# ---------------------------------------------------------------------------
-# Curated Studio Expansion Matrix (used cleanly when Pro tier scales from
-# 260+ up to 1,200 unique, natural-to-read-aloud 5-14s spoken sentences!)
-# ---------------------------------------------------------------------------
-_EXPANSION_BANKS: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...], Tuple[str, ...], str]] = {
-    "podcast_anchor": (
-        (
-            "One small habit I always appreciate is",
-            "Over the past couple years I noticed that",
-            "Whenever you settle into a quiet studio session,",
-            "If you look closely at great everyday craftsmanship,",
-            "Something friends often ask me about is",
-            "A surprisingly reliable way to keep momentum going is",
-            "On a calm weekend morning before the house wakes up,",
-            "What makes a well-built local workspace shine is",
-            "Whenever a project starts feeling overly complicated,",
-            "One detail that quietly elevates almost any creative routine is",
-            "When you step back after a busy week of building,",
-            "Something you quickly discover after twenty recording takes is",
-        ),
-        (
-            "taking five unhurried minutes to test microphone placement",
-            "brewing a fresh cup of coffee and clearing clutter off the table",
-            "breaking a huge intimidating goal into friendly twenty-minute blocks",
-            "listening back with fresh ears after stepping outside for fresh air",
-            "keeping your project folders cleanly labeled by date and version",
-            "writing down plain-English takeaways right after every experiment",
-            "recording at the same relaxed distance so your vocal warmth stays even",
-            "organizing your tools cleanly so nothing slows down the creative spark",
-            "sharing an early prototype with someone who gives honest feedback",
-            "letting natural daylight fill the room while you sketch out ideas",
-            "checking your live volume meter before diving into a long chapter",
-            "saving a clean checkpoint before trying out a bolder creative direction",
-            "pairing crisp visual charts with one plain sentence anyone can grasp",
-            "swapping out stiff textbook phrasing for how you actually talk to friends",
-        ),
-        (
-            "because steady small improvements always compound faster than rushed marathons.",
-            "and it immediately makes the whole afternoon feel calmer and more focused.",
-            "which saves you hours of guesswork once you compare results side by side.",
-            "so your natural rhythm and personality come straight through every clip.",
-            "turning a tricky technical workflow into something genuinely enjoyable to revisit.",
-            "and honestly, that tiny bit of care shows up in the final result every single time.",
-            "giving you clean consistency across sessions even when days are spaced apart.",
-            "so you can stay relaxed, present, and completely comfortable on the mic.",
-        ),
-        "Podcast Anchor — warm & natural",
-    ),
-    "expressive_energy": (
-        (
-            "Whoa, wait until you see what happened when we tried",
-            "Oh, this is such a fun win—look how smoothly",
-            "Seriously, you have got to check out how cleanly",
-            "Yes! Everything just clicked into place the moment",
-            "Man, I am genuinely impressed by how naturally",
-            "Hold on, listen to that playback right now—",
-            "Let's go! That single thoughtful adjustment made",
-            "Oh, I absolutely love seeing moments like this where",
-        ),
-        (
-            "that brand-new twenty-four kilohertz voice checkpoint handled lively dialogue",
-            "the acoustic foam and rug cleaned up every bit of hallway echo",
-            "our fresh expressive script pack brought real warmth to every sentence",
-            "the 4-bit QLoRA run cruised right through five epochs on one desktop card",
-            "the homemade sourdough loaf sprang up tall and golden in the Dutch oven",
-            "the sunrise broke straight across the misty pine ridge above the valley",
-            "that side-by-side comparison highlighted every subtle shift in vocal tone",
-            "the entire automated test suite turned bright green in under twenty seconds",
-        ),
-        (
-            "with zero distortion and total clarity!",
-            "—it honestly sounds like a completely different league!",
-            "on the very first try without a single hitch!",
-            "and it gave the whole project an instant burst of life!",
-            "—that is the exact feeling that makes building so rewarding!",
-        ),
-        "Upbeat & Animated — lively enthusiasm",
-    ),
-    "questions_curiosity": (
-        (
-            "Have you noticed how differently a voice lands when you",
-            "Wait—did you get a chance to compare what happens when you",
-            "Out of curiosity, why do you think listeners immediately pick up when you",
-            "Could we test whether the second checkpoint sounds warmer if you",
-            "Where do you usually find the biggest jump in clarity when you",
-            "Isn't it fascinating how quickly a studio take improves once you",
-            "Would you rather experiment first with a bright conversational intro, or",
-        ),
-        (
-            "add a gentle smile right at the start of a welcoming line",
-            "pause naturally for half a beat right before the key takeaway",
-            "angle the microphone slightly off-axis to soften sharp plosive sounds",
-            "mix lively questions alongside steady podcast narration clips",
-            "lower your training epochs on a larger five-hundred-clip dataset",
-            "record in shorter fifteen-minute bursts instead of one tiring marathon",
-            "check held-out validation loss instead of trusting jagged single steps",
-            "swap stiff formal wording for relaxed everyday spoken cadence",
-        ),
-        (
-            "on a brand-new unseen paragraph?",
-            "during a real side-by-side listening check?",
-            "across two completely different recording rooms?",
-            "when synthesizing longer storytelling passages?",
-            "compared to a flat neutral reading voice?",
-        ),
-        "Curious Question — genuine rising pitch",
-    ),
-    "playful_nuance": (
-        (
-            "Look, I promised myself I would keep things simple today...",
-            "Let's be totally honest for a second—",
-            "Sure, on paper that looked like a quick five-minute tweak...",
-            "Funny thing about building studio setups at home—",
-            "Wait, hold that thought for one beat...",
-            "Everyone swears they only need one clean backup drive...",
-            "You know that subtle grin right before a punchline lands—",
-        ),
-        (
-            "and yet somehow my desk now looks like mission control for a lunar launch",
-            "half the magic of sounding human is refusing to read like an airport announcement",
-            "until the neighborhood leaf blower decided to audition right outside my window",
-            "nobody ever regrets drinking water before take forty, only skipping it",
-            "that tiny rhythmic pause does more heavy lifting than ten exclamation marks",
-            "the second you stop overthinking your voice, your voice immediately sounds twice as good",
-            "I definitely named four separate folders 'studio_final' before finally adding dates",
-        ),
-        (
-            "—so yeah, we are laughing about it now.",
-            "...which honestly makes the story way better anyway.",
-            "—live and learn, right?",
-            "...and somehow it worked out even cleaner than planned.",
-            "—classic weekend project energy right there.",
-        ),
-        "Playful & Expressive — vary pacing naturally",
-    ),
-    "orpheus_tags": (
-        (
-            "I honestly thought nobody noticed my lucky studio mug, <chuckle>",
-            "After untangling twenty feet of coiled audio cables, <sigh>",
-            "Wait—<gasp>",
-            "When the dog trotted straight into the middle of my serious intro, <laugh>",
-            "I tried staying completely deadpan through that tongue-twister, <chuckle>",
-            "Stepping onto the porch after finishing fifty clean takes, <sigh>",
-            "Hold on—<gasp>",
-            "My friend swore the shortcut through the orchard saved ten minutes, <laugh>",
-        ),
-        (
-            "until three people asked where to buy the exact same chipped ceramic cup",
-            "everything finally hummed along silently without a single stray pop or crackle",
-            "did that brand-new voice adapter really nail the exact inflection on that joke",
-            "we had to keep the take because the timing was genuinely unbeatable",
-            "and I barely made it past the third word before cracking a huge grin",
-            "the cool evening breeze felt like the ultimate reward for staying consistent",
-            "that live validation curve actually dropped smoothly on every single checkpoint",
-            "yet we spent half an hour admiring goats along a dirt lane instead",
-        ),
-        (
-            "—you just cannot script moments like that.",
-            "and it reminded me why keeping things lighthearted matters.",
-            "which honestly made the whole session fly right by.",
-            "—talk about a pleasant surprise!",
-        ),
-        "Natural Expression — perform the bracketed cue",
-    ),
-    "dramatic_story": (
-        (
-            "Along the quiet northern ridge,",
-            "Just as evening settled over the harbor,",
-            "Inside the warm cedar-lined workshop,",
-            "Beyond the old stone footbridge,",
-            "Looking back on that turning point,",
-            "When silence finally returned to the valley,",
-            "With steady hands and unhurried focus,",
-        ),
-        (
-            "a thin ribbon of silver mist drifted slowly between the tall evergreens",
-            "warm lantern light reflected softly across the dark rippling water",
-            "every worn brass tool sat ready for the next patient chapter of work",
-            "distant bells echoed cleanly through the crisp autumn air",
-            "quiet persistence mattered far more than any single flash of luck",
-            "the first amber glow of sunrise touched the steep granite cliffs",
-            "she folded the weathered map carefully and chose the calmer road home",
-        ),
-        (
-            "reminding everyone present how rich an unhurried moment can feel.",
-            "turning an ordinary evening into a scene nobody in the room would forget.",
-            "as the whole landscape shifted gently from shadow into bright gold.",
-            "proving that calm clarity always carries further than noise.",
-            "leaving a warm, grounded stillness hanging softly in the air.",
-        ),
-        "Expressive Storytelling — warm & cinematic",
-    ),
-    "phonetic_numbers": (
-        (
-            "Archive batch #304 logs",
-            "Telemetry snapshot 19.4 confirms",
-            "Studio benchmark run 7B reports",
-            "Scheduled update 2026-11-08 verifies",
-            "Regional forecast bulletin #52 tracks",
-            "Acoustic calibration profile Q4 measures",
-        ),
-        (
-            "24,000 Hz mono PCM clips normalized smoothly to -18.0 dBFS RMS",
-            "38.5 million trainable LoRA parameters occupying just 73.7 MB on disk",
-            "16 crisp consonant clusters spoken cleanly across 8.4 seconds of studio audio",
-            "$249.95 in total hardware savings after applying a 12.5% seasonal rebate",
-            "412 held-out validation frames evaluated with deterministic fixed-seed precision",
-            "96.8% transcription accuracy across tricky acronyms like NVMe, CUDA, and JSONL",
-            "7 interleaved SNAC codebooks streaming roughly 84 neural audio tokens per second",
-        ),
-        (
-            "with zero clipping events and clear high-frequency sparkle.",
-            "under steady 4-bit NF4 quantization on a 16 GB workstation GPU.",
-            "matching every date, decimal, and crisp fricative cleanly.",
-            "ready for immediate playback and checkpoint comparison.",
-            "across all five consecutive validation epochs.",
-        ),
-        "Crisp Studio Articulation — clear & unhurried",
-    ),
-}
-
-
 def _category_handcrafted_pool(cat_key: str) -> List[Tuple[str, str]]:
+    extra = list(EXTRA_CORPUS_BY_CATEGORY.get(cat_key, ()))
     if cat_key == "podcast_anchor":
-        return list(_PODCAST_ANCHOR_LINES) + list(_PRO_EXTRA_ANCHOR_LINES)
+        return list(_PODCAST_ANCHOR_LINES) + list(_PRO_EXTRA_ANCHOR_LINES) + extra
     if cat_key == "expressive_energy":
-        return list(_EXPRESSIVE_ENERGY_LINES)
+        return list(_EXPRESSIVE_ENERGY_LINES) + extra
     if cat_key == "questions_curiosity":
-        return list(_QUESTIONS_CURIOSITY_LINES)
+        return list(_QUESTIONS_CURIOSITY_LINES) + extra
     if cat_key == "playful_nuance":
-        return list(_PLAYFUL_NUANCE_LINES)
+        return list(_PLAYFUL_NUANCE_LINES) + extra
     if cat_key == "orpheus_tags":
-        return list(_ORPHEUS_TAG_LINES)
+        return list(_ORPHEUS_TAG_LINES) + extra
     if cat_key == "dramatic_story":
-        return list(_DRAMATIC_STORY_LINES)
+        return list(_DRAMATIC_STORY_LINES) + extra
     if cat_key == "phonetic_numbers":
-        return list(_PHONETIC_NUMBERS_LINES)
-    return []
+        return list(_PHONETIC_NUMBERS_LINES) + extra
+    return extra
 
 
 def _expand_category_lines(
@@ -694,7 +475,7 @@ def _expand_category_lines(
     needed: int,
     seen_lower: Set[str],
 ) -> List[Tuple[str, str]]:
-    """Return up to `needed` unique (text, delivery_cue) lines for `cat_key`, starting from hand-crafted lines."""
+    """Return up to `needed` 100% unique, hand-crafted natural (text, delivery_cue) lines for `cat_key`."""
     out: List[Tuple[str, str]] = []
     for text, cue in _category_handcrafted_pool(cat_key):
         if len(out) >= needed:
@@ -703,32 +484,6 @@ def _expand_category_lines(
         if norm and norm not in seen_lower:
             seen_lower.add(norm)
             out.append((text.strip(), cue))
-
-    if len(out) >= needed or cat_key not in _EXPANSION_BANKS:
-        return out
-
-    starts, middles, ends, default_cue = _EXPANSION_BANKS[cat_key]
-    # Strided deterministic walk across (start, middle, end) triples so consecutive lines sound completely fresh
-    n_s, n_m, n_e = len(starts), len(middles), len(ends)
-    total_combos = n_s * n_m * n_e
-    stride = 7 if total_combos % 7 != 0 else 5
-    idx = 0
-    visited = 0
-    while len(out) < needed and visited < total_combos:
-        s_i = idx % n_s
-        m_i = (idx // n_s) % n_m
-        e_i = (idx // (n_s * n_m)) % n_e
-        visited += 1
-        idx = (idx + stride) % total_combos
-
-        st, mid, en = starts[s_i], middles[m_i], ends[e_i]
-        sep1 = " " if not st.endswith(("—", "...")) else " "
-        sep2 = "" if en.startswith(("—", "...")) else " "
-        sentence = f"{st}{sep1}{mid}{sep2}{en}".replace("  ", " ").strip()
-        norm = sentence.lower()
-        if norm not in seen_lower:
-            seen_lower.add(norm)
-            out.append((sentence, default_cue))
     return out
 
 
@@ -768,13 +523,16 @@ def generate_tier_raw_entries(
         pairs = _expand_category_lines(cat.key, quotas[cat.key], seen_lower)
         per_cat[cat.key] = [(cat.key, cat.label, txt, cue) for txt, cue in pairs]
 
-    # Top up from podcast_anchor if any category hit its pool limit under heavy exclude_texts
+    # Top up across remaining categories if any single bucket hit its pool limit under heavy exclude_texts
     total_got = sum(len(v) for v in per_cat.values())
     if total_got < target:
-        shortfall = target - total_got
-        anchor_cat = cats[0]
-        extra = _expand_category_lines(anchor_cat.key, shortfall, seen_lower)
-        per_cat[anchor_cat.key].extend((anchor_cat.key, anchor_cat.label, txt, cue) for txt, cue in extra)
+        for cat in cats:
+            shortfall = target - total_got
+            if shortfall <= 0:
+                break
+            extra = _expand_category_lines(cat.key, shortfall, seen_lower)
+            per_cat[cat.key].extend((cat.key, cat.label, txt, cue) for txt, cue in extra)
+            total_got += len(extra)
 
     # Interleave categories smoothly in small blocks so recording feels varied and lively (not 120 anchor lines in a row!)
     interleaved: List[Tuple[str, str, str, str]] = []

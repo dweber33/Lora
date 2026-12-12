@@ -20,7 +20,9 @@ from lora_studio.core.dataset_builder import (
     get_voice_tier_spec,
     list_voice_tier_specs,
     load_voice_session,
+    refresh_unrecorded_voice_lines,
     save_voice_session,
+    split_custom_script_into_lines,
     upgrade_voice_workspace_tier,
 )
 from lora_studio.core.presets import (
@@ -414,3 +416,128 @@ def test_switching_tier_up_and_back_down_adjusts_clip_count_without_losing_recor
 
     dlg.close()
     app.processEvents()
+
+
+def test_pro_1200_corpus_is_non_repetitive_natural_length_and_jargon_free():
+    """Pro tier up to 1,200 clips must be 100% unique, conversational length, non-repetitive, and free of tech tongue-twisters."""
+    from collections import Counter
+    import re
+
+    pro_all = generate_tiered_voice_script(VoiceDatasetTier.PRO, num_lines=1200, filename_prefix="spk")
+    assert len(pro_all) == 1200
+    texts = [ln.text for ln in pro_all]
+    assert len({t.strip().lower() for t in texts}) == 1200
+
+    # Natural spoken length (~4-8s per clip)
+    wcs = [len(t.split()) for t in texts]
+    avg_wc = sum(wcs) / len(wcs)
+    assert 12.0 <= avg_wc <= 18.5, f"Unexpected avg word count: {avg_wc:.2f}"
+    assert max(wcs) <= 28
+
+    # No Mad-Libs starter repetition across 1,200 lines
+    starters = Counter(" ".join(t.lower().split()[:3]) for t in texts)
+    most_common_starter, top_cnt = starters.most_common(1)[0]
+    assert top_cnt <= 12, f"Starter {most_common_starter!r} repeated {top_cnt} times (too repetitive)"
+
+    # Zero dense AI/developer tongue-twisters
+    banned_re = re.compile(r"\b(?:snac|codebooks|nf4|nvme|jsonl|http\s*200)\b", re.IGNORECASE)
+    for txt in texts:
+        assert not banned_re.search(txt), f"Unexpected dense tech jargon in line: {txt!r}"
+
+
+def test_custom_script_splitter_and_append_ui_preserves_recorded_clips(tmp_path: Path):
+    """Import/Paste Custom Script must split prose into 10-18 word lines and append without altering existing recordings."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    from lora_studio.ui.dataset_builder_dialog import DatasetBuilderDialog
+
+    prose = (
+        "Dr. Evans stepped onto the wooden ferry deck at 7:30 a.m. while pale fog drifted across the quiet bay. "
+        "The breeze was cool. He smiled softly. "
+        "Far beyond the old stone breakwater, fishing boats bobbed gently along the tide, their lanterns glowing warm amber against the misty morning horizon, "
+        "reminding everyone aboard why early coastal departures always feel worth the sleep."
+    )
+    split_lines = split_custom_script_into_lines(prose, min_words=10, max_words=18)
+    assert len(split_lines) >= 3
+    for ln in split_lines:
+        wc = len(ln.split())
+        assert 4 <= wc <= 20, f"Unexpected split line length ({wc}): {ln!r}"
+    # Abbreviation "Dr." must stay intact inside its sentence (never split right after "Dr.")
+    assert any("Dr. Evans" in ln for ln in split_lines)
+
+    app = QApplication.instance() or QApplication([])
+    ws = tmp_path / "custom_import_ws"
+    dlg = DatasetBuilderDialog(Modality.VOICE, current_model=ModelFamily.ORPHEUS_3B, project_name="CustomScriptTest")
+    dlg._select_goal("voice_tts")
+    dlg.v_out_edit.setText(str(ws))
+    dlg.v_count_spin.setValue(10)
+    dlg._run_voice_workspace_build()
+    assert hasattr(dlg, "v_import_script_btn")
+
+    # Record clip 1 with a custom transcript and verify import leaves it untouched
+    _write_test_wav(ws / "customscripttest_001.wav")
+    orig_txt_1 = (ws / "customscripttest_001.txt").read_text(encoding="utf-8")
+
+    added = dlg.import_custom_script_text(prose)
+    assert added == len(split_lines)
+    assert len(dlg._voice_drafts) == 10 + added
+    assert (ws / "customscripttest_001.txt").read_text(encoding="utf-8") == orig_txt_1
+    assert (ws / "customscripttest_011.txt").read_text(encoding="utf-8").strip() == split_lines[0]
+
+    dlg.close()
+    app.processEvents()
+
+
+def test_refresh_unrecorded_voice_lines_never_alters_recorded_clips(tmp_path: Path):
+    """Refreshing unrecorded lines up to target_total_lines must leave every recorded .wav and .txt byte-for-byte intact."""
+    import hashlib
+
+    ws = tmp_path / "refresh_unrec_ws"
+    base_lines = generate_categorized_voice_script(num_lines=20, filename_prefix="spk")
+    create_voice_workspace(ws, [ln.text for ln in base_lines], speaker_name="spk", categorized_lines=base_lines)
+    drafts = build_voice_clip_drafts(ws, base_lines)
+
+    # Mark clips 1..5 as recorded with real .wav files on disk
+    recorded_snap = {}
+    for i in range(1, 6):
+        wav_p = ws / f"spk_{i:03d}.wav"
+        txt_p = ws / f"spk_{i:03d}.txt"
+        _write_test_wav(wav_p)
+        recorded_snap[wav_p.name] = (hashlib.sha256(wav_p.read_bytes()).hexdigest(), wav_p.stat().st_mtime_ns)
+        recorded_snap[txt_p.name] = (hashlib.sha256(txt_p.read_bytes()).hexdigest(), txt_p.stat().st_mtime_ns)
+
+    save_voice_session(
+        ws,
+        blueprint_id="voice_tts",
+        speaker_name="spk",
+        custom_terms=[],
+        drafts=drafts,
+        current_index=5,
+        dataset_tier=VoiceDatasetTier.BASE,
+    )
+
+    # Refresh unrecorded clips 6..100 with Pro natural lines
+    combined, rec_cnt, refreshed_cnt = refresh_unrecorded_voice_lines(
+        ws,
+        target_total_lines=100,
+        dataset_tier=VoiceDatasetTier.PRO,
+        speaker_name="spk",
+    )
+    assert rec_cnt == 5
+    assert refreshed_cnt == 95
+    assert len(combined) == 100
+    assert len({d.line.text.strip().lower() for d in combined}) == 100
+
+    # Every recorded .wav and .txt (1..5) must be 100% byte-for-byte & timestamp untouched!
+    for i in range(1, 6):
+        for ext in (".wav", ".txt"):
+            p = ws / f"spk_{i:03d}{ext}"
+            assert (hashlib.sha256(p.read_bytes()).hexdigest(), p.stat().st_mtime_ns) == recorded_snap[p.name]
+
+    sess = load_voice_session(ws)
+    assert sess is not None
+    assert len(sess.drafts) == 100
+    assert sess.current_index == 5
+    assert sum(1 for d in sess.drafts if d.recorded) == 5
+    assert (ws / "spk_100.txt").is_file()

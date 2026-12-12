@@ -2520,6 +2520,374 @@ def upgrade_voice_workspace_tier(
     return combined, len(new_drafts)
 
 
+_ABBREV_RE = re.compile(r"\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|Inc|Ltd|No|Fig|a\.m|p\.m|U\.S)\.$", re.IGNORECASE)
+
+
+def split_custom_script_into_lines(
+    raw_text: str,
+    *,
+    min_words: int = 10,
+    max_words: int = 18,
+) -> List[str]:
+    """Split any article, story, or public-domain book excerpt into clean 10-18 word teleprompter lines.
+
+    - Merges soft line wraps within paragraphs while respecting blank-line paragraph breaks.
+    - Splits into natural sentences (preserving abbreviations like Mr., Dr., a.m., p.m.).
+    - Combines tiny consecutive sentences (< min_words) when they fit comfortably under max_words.
+    - Splits long sentences (> max_words) at natural clause boundaries (semicolons, em-dashes, commas)
+      before falling back to balanced word-boundary splits.
+    """
+    if not raw_text or not raw_text.strip():
+        return []
+
+    cleaned = (
+        raw_text.replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+        .replace("\u2018", "'")
+        .replace("\u2019", "'")
+        .replace("\u2013", "—")
+    )
+
+    paragraphs = [re.sub(r"\s+", " ", p).strip() for p in re.split(r"\n\s*\n+", cleaned) if p.strip()]
+
+    def _split_sentences(para: str) -> List[str]:
+        tokens = para.split(" ")
+        sents: List[str] = []
+        buf: List[str] = []
+        for tok in tokens:
+            if not tok:
+                continue
+            buf.append(tok)
+            stripped = tok.rstrip('"\')]}')
+            if stripped and stripped[-1] in ".!?" and not _ABBREV_RE.search(stripped):
+                sents.append(" ".join(buf).strip())
+                buf = []
+        if buf:
+            sents.append(" ".join(buf).strip())
+        return sents
+
+    def _split_long_sentence(sent: str) -> List[str]:
+        words = sent.split()
+        if len(words) <= max_words:
+            return [sent]
+
+        # Try splitting cleanly along clause punctuation (; — : ,) first
+        clauses = [c.strip() for c in re.split(r"(?<=[;—:,])\s+", sent) if c.strip()]
+        chunks: List[str] = []
+        cur: List[str] = []
+        cur_wc = 0
+        for clause in clauses:
+            c_words = clause.split()
+            if len(c_words) > max_words:
+                if cur:
+                    chunks.append(" ".join(cur).strip())
+                    cur, cur_wc = [], 0
+                # Balanced word-boundary split for an unpunctuated long clause
+                n_parts = max(2, (len(c_words) + max_words - 1) // max_words)
+                part_len = (len(c_words) + n_parts - 1) // n_parts
+                for i in range(0, len(c_words), part_len):
+                    chunks.append(" ".join(c_words[i : i + part_len]).strip())
+                continue
+            if cur and cur_wc + len(c_words) > max_words:
+                chunks.append(" ".join(cur).strip())
+                cur = [clause]
+                cur_wc = len(c_words)
+            else:
+                cur.append(clause)
+                cur_wc += len(c_words)
+        if cur:
+            chunks.append(" ".join(cur).strip())
+
+        # Rebalance a tiny trailing orphan (< 6 words) with the previous chunk when safe
+        if len(chunks) >= 2 and len(chunks[-1].split()) < 6:
+            merged_words = (chunks[-2] + " " + chunks[-1]).split()
+            if len(merged_words) <= max_words + 2:
+                chunks[-2] = " ".join(merged_words)
+                chunks.pop()
+            else:
+                mid = len(merged_words) // 2
+                chunks[-2] = " ".join(merged_words[:mid])
+                chunks[-1] = " ".join(merged_words[mid:])
+        return chunks
+
+    raw_lines: List[str] = []
+    for para in paragraphs:
+        sents = _split_sentences(para)
+        merged_buf = ""
+        for sent in sents:
+            wc = len(sent.split())
+            if wc > max_words:
+                if merged_buf:
+                    raw_lines.append(merged_buf)
+                    merged_buf = ""
+                raw_lines.extend(_split_long_sentence(sent))
+                continue
+            if merged_buf:
+                comb_wc = len(merged_buf.split()) + wc
+                if len(merged_buf.split()) < min_words and comb_wc <= max_words:
+                    merged_buf = f"{merged_buf} {sent}"
+                else:
+                    raw_lines.append(merged_buf)
+                    merged_buf = sent
+            else:
+                merged_buf = sent
+        if merged_buf:
+            raw_lines.append(merged_buf)
+
+    out: List[str] = []
+    seen: set[str] = set()
+    for line in raw_lines:
+        clean_line = re.sub(r"\s+", " ", line).strip()
+        if len(clean_line.split()) < 4:
+            continue
+        key = clean_line.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(clean_line)
+    return out
+
+
+def _write_voice_workspace_index_files(
+    output_dir: Path,
+    drafts: Sequence[VoiceClipDraft],
+    *,
+    speaker_name: str,
+    tier_title: str,
+) -> None:
+    """Write RECORDING_SCRIPT.txt and metadata.csv for `drafts` without modifying any existing `.wav` files."""
+    all_lines = [d.line for d in drafts]
+    script_doc = [
+        f"LoRA Studio Guided Recording Script — Speaker: {speaker_name} ({tier_title})",
+        "=" * 72,
+        f"Total lines: {len(all_lines)} | Tier: {tier_title} | Multi-session auto-save enabled",
+        "",
+    ]
+    rows = ["file_name,transcription"]
+    last_cat = ""
+    for item in all_lines:
+        if item.category_label != last_cat:
+            script_doc.append(f"--- {item.category_label} ---")
+            last_cat = item.category_label
+        cue_part = f"  [{item.delivery_cue}]" if item.delivery_cue else ""
+        script_doc.append(f"[{item.index:03d}] {item.clip_filename}{cue_part}")
+        script_doc.append(f"     {item.text}")
+        script_doc.append("")
+        safe = item.text.replace('"', '""')
+        rows.append(f'{item.clip_filename},"{safe}"')
+
+    (output_dir / "RECORDING_SCRIPT.txt").write_text("\n".join(script_doc), encoding="utf-8")
+    (output_dir / "metadata.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+
+def append_custom_script_lines(
+    output_dir: Path,
+    custom_lines: Sequence[str],
+    *,
+    speaker_name: str = "clip",
+    custom_terms: Optional[Sequence[str]] = None,
+    blueprint_id: str = "voice_tts",
+    dataset_tier: VoiceDatasetTier | str = VoiceDatasetTier.PRO,
+) -> Tuple[List[VoiceClipDraft], int]:
+    """Append custom teleprompter lines after all existing clips without ever modifying existing recordings.
+
+    Returns (combined_drafts, added_count).
+    """
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    t_enum = VoiceDatasetTier(dataset_tier) if isinstance(dataset_tier, str) else dataset_tier
+    spec = get_voice_tier_spec(t_enum)
+
+    loaded = load_voice_session(output_dir)
+    base_drafts: List[VoiceClipDraft] = list(loaded.drafts) if loaded is not None else []
+    if loaded is not None and (not speaker_name or speaker_name == "clip"):
+        speaker_name = loaded.speaker_name
+
+    detected_prefix = _slugify_voice_prefix(speaker_name)
+    if base_drafts:
+        m_pre = re.match(r"^(.+?)_\d+\.wav$", base_drafts[0].line.clip_filename, re.IGNORECASE)
+        if m_pre:
+            detected_prefix = m_pre.group(1)
+
+    existing_indices = [d.line.index for d in base_drafts]
+    for d in base_drafts:
+        m_num = re.search(r"(\d+)\.wav$", d.line.clip_filename, re.IGNORECASE)
+        if m_num:
+            existing_indices.append(int(m_num.group(1)))
+    next_idx = (max(existing_indices) + 1) if existing_indices else 1
+
+    existing_texts_lower = {d.line.text.strip().lower() for d in base_drafts if d.line.text.strip()}
+    existing_fnames = {d.line.clip_filename.lower() for d in base_drafts}
+
+    new_drafts: List[VoiceClipDraft] = []
+    for raw_line in custom_lines:
+        txt = re.sub(r"\s+", " ", str(raw_line)).strip()
+        if not txt or txt.lower() in existing_texts_lower:
+            continue
+        existing_texts_lower.add(txt.lower())
+        fname = f"{detected_prefix}_{next_idx:03d}.wav"
+        while fname.lower() in existing_fnames or (output_dir / fname).exists():
+            next_idx += 1
+            fname = f"{detected_prefix}_{next_idx:03d}.wav"
+        existing_fnames.add(fname.lower())
+
+        wav_p = output_dir / fname
+        write_transcript(wav_p, txt)
+        ln = VoiceScriptLine(
+            index=next_idx,
+            clip_filename=fname,
+            category_key="custom_script",
+            category_label="Imported Custom Script",
+            text=txt,
+            delivery_cue="Natural Storytelling — smooth & conversational",
+        )
+        new_drafts.append(VoiceClipDraft(line=ln, wav_path=wav_p))
+        next_idx += 1
+
+    combined = base_drafts + new_drafts
+    _write_voice_workspace_index_files(
+        output_dir,
+        combined,
+        speaker_name=speaker_name,
+        tier_title=spec.title,
+    )
+    jump_idx = len(base_drafts) if new_drafts else (find_next_unrecorded_index(combined) or 0)
+    save_voice_session(
+        output_dir,
+        blueprint_id=blueprint_id,
+        speaker_name=speaker_name,
+        custom_terms=custom_terms if custom_terms is not None else (loaded.custom_terms if loaded else []),
+        drafts=combined,
+        current_index=jump_idx,
+        dataset_tier=t_enum,
+    )
+    return combined, len(new_drafts)
+
+
+def refresh_unrecorded_voice_lines(
+    output_dir: Path,
+    target_total_lines: int = 1000,
+    *,
+    dataset_tier: VoiceDatasetTier | str = VoiceDatasetTier.PRO,
+    speaker_name: str = "clip",
+    custom_terms: Optional[Sequence[str]] = None,
+    blueprint_id: str = "voice_tts",
+) -> Tuple[List[VoiceClipDraft], int, int]:
+    """Replace ONLY unrecorded lines after recorded clips with fresh, natural tier lines — NEVER altering recorded takes.
+
+    Guarantees:
+      - Every clip whose `.wav` exists on disk is kept 100% byte-for-byte untouched (both `.wav` and `.txt`).
+      - Only unrecorded slots (no `.wav` on disk) are replaced/extended up to `target_total_lines`.
+      - Returns `(combined_drafts, preserved_recorded_count, refreshed_unrecorded_count)`.
+    """
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    t_enum = VoiceDatasetTier(dataset_tier) if isinstance(dataset_tier, str) else dataset_tier
+    spec = get_voice_tier_spec(t_enum)
+    desired_total = max(1, min(spec.max_clips, int(target_total_lines)))
+
+    loaded = load_voice_session(output_dir)
+    if loaded is not None:
+        if not speaker_name or speaker_name == "clip":
+            speaker_name = loaded.speaker_name
+        recorded_drafts = [d for d in loaded.drafts if d.wav_path.is_file()]
+    else:
+        recorded_drafts = []
+        for idx, wf in enumerate(sorted(output_dir.glob("*.wav")), start=1):
+            txt_p = wf.with_suffix(".txt")
+            tx = txt_p.read_text(encoding="utf-8").strip() if txt_p.is_file() else ""
+            m_idx = re.search(r"(\d+)$", wf.stem)
+            clip_idx = int(m_idx.group(1)) if m_idx else idx
+            d = VoiceClipDraft(
+                line=VoiceScriptLine(
+                    index=clip_idx,
+                    clip_filename=wf.name,
+                    category_key="existing",
+                    category_label="Existing Clips",
+                    text=tx,
+                    delivery_cue="Existing recorded clip",
+                ),
+                wav_path=wf,
+            )
+            metrics = inspect_voice_clip_wav(wf)
+            if metrics is not None and metrics.duration_sec > 0:
+                apply_metrics_to_voice_draft(d, metrics)
+            recorded_drafts.append(d)
+
+    detected_prefix = _slugify_voice_prefix(speaker_name)
+    if recorded_drafts:
+        m_pre = re.match(r"^(.+?)_\d+\.wav$", recorded_drafts[0].line.clip_filename, re.IGNORECASE)
+        if m_pre:
+            detected_prefix = m_pre.group(1)
+
+    rec_indices = [d.line.index for d in recorded_drafts]
+    for d in recorded_drafts:
+        m_num = re.search(r"(\d+)\.wav$", d.line.clip_filename, re.IGNORECASE)
+        if m_num:
+            rec_indices.append(int(m_num.group(1)))
+    start_index = (max(rec_indices) + 1) if rec_indices else 1
+
+    rec_texts = [d.line.text for d in recorded_drafts if d.line.text.strip()]
+    rec_fnames = {d.line.clip_filename.lower() for d in recorded_drafts}
+    needed = max(0, desired_total - len(recorded_drafts))
+
+    new_drafts: List[VoiceClipDraft] = []
+    if needed > 0:
+        fresh_lines = generate_tiered_voice_script(
+            t_enum,
+            num_lines=needed,
+            custom_terms=list(custom_terms) if custom_terms else None,
+            filename_prefix=detected_prefix,
+            start_index=start_index,
+            exclude_texts=rec_texts,
+        )
+        next_idx = start_index
+        for ln in fresh_lines:
+            fname = f"{detected_prefix}_{next_idx:03d}.wav"
+            while fname.lower() in rec_fnames or (output_dir / fname).is_file():
+                next_idx += 1
+                fname = f"{detected_prefix}_{next_idx:03d}.wav"
+            rec_fnames.add(fname.lower())
+            wav_p = output_dir / fname
+            # Strict safety double-check: NEVER write .txt if a .wav exists for that clip!
+            assert not wav_p.is_file(), f"Refusing to overwrite transcript for recorded clip {wav_p}"
+            write_transcript(wav_p, ln.text)
+            new_drafts.append(
+                VoiceClipDraft(
+                    line=VoiceScriptLine(
+                        index=next_idx,
+                        clip_filename=fname,
+                        category_key=ln.category_key,
+                        category_label=ln.category_label,
+                        text=ln.text,
+                        delivery_cue=ln.delivery_cue,
+                    ),
+                    wav_path=wav_p,
+                )
+            )
+            next_idx += 1
+
+    combined = recorded_drafts + new_drafts
+    _write_voice_workspace_index_files(
+        output_dir,
+        combined,
+        speaker_name=speaker_name,
+        tier_title=spec.title,
+    )
+    resume_idx = len(recorded_drafts) if new_drafts else max(0, len(combined) - 1)
+    save_voice_session(
+        output_dir,
+        blueprint_id=blueprint_id,
+        speaker_name=speaker_name,
+        custom_terms=custom_terms if custom_terms is not None else (loaded.custom_terms if loaded else []),
+        drafts=combined,
+        current_index=resume_idx,
+        dataset_tier=t_enum,
+    )
+    return combined, len(recorded_drafts), len(new_drafts)
+
+
 def save_image_builder_session(
     output_dir: Path,
     *,

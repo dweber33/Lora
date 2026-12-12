@@ -64,6 +64,7 @@ from lora_studio.core.dataset_builder import (
     VoiceDatasetTier,
     VoiceScriptLine,
     analyze_photo_drafts,
+    append_custom_script_lines,
     apply_base_caption_to_unedited,
     apply_metrics_to_voice_draft,
     build_text_scaffold,
@@ -95,6 +96,7 @@ from lora_studio.core.dataset_builder import (
     save_text_builder_session,
     save_voice_session,
     scan_voice_drafts_from_disk,
+    split_custom_script_into_lines,
     suggest_trigger_word,
     trim_unrecorded_voice_drafts,
     upgrade_voice_workspace_tier,
@@ -1522,6 +1524,15 @@ class DatasetBuilderDialog(QDialog):
         self.v_norm_check.setChecked(True)
         audio_opts.addWidget(self.v_norm_check)
         audio_opts.addStretch()
+
+        self.v_import_script_btn = QPushButton("📄 Import / Paste Script (.txt)…")
+        self.v_import_script_btn.setObjectName("SecondaryButton")
+        self.v_import_script_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.v_import_script_btn.setToolTip(
+            "Load a .txt file or paste any article, story, or public-domain book excerpt — automatically splits it into smooth 10–18 word teleprompter lines and appends them after your existing recordings."
+        )
+        self.v_import_script_btn.clicked.connect(self._on_import_custom_script_clicked)
+        audio_opts.addWidget(self.v_import_script_btn)
         grid.addLayout(audio_opts, 2, 4, 1, 3)
         layout.addWidget(cfg_card)
 
@@ -3133,6 +3144,135 @@ class DatasetBuilderDialog(QDialog):
             self.upgrade_current_voice_tier(VoiceDatasetTier.PRO, target_total_lines=550)
         elif clicked == pro_max_btn:
             self.upgrade_current_voice_tier(VoiceDatasetTier.PRO, target_total_lines=1000)
+
+    def import_custom_script_text(self, raw_text: str) -> int:
+        """Split raw pasted/loaded prose into 10-18 word teleprompter lines and append after existing clips."""
+        lines = split_custom_script_into_lines(raw_text, min_words=10, max_words=18)
+        if not lines:
+            return 0
+        if self._audio_ctrl.is_recording:
+            self._stop_and_save_recording()
+        self._stop_tts_preview()
+        self._audio_ctrl.stop_playback()
+        self._ensure_voice_workspace_initialized()
+
+        out_dir = Path(self.v_out_edit.text().strip() or str(default_datasets_dir() / "my_voice_dataset"))
+        speaker = self.v_speaker_edit.text().strip() or "clip"
+        terms = [t.strip() for t in self.v_terms_edit.text().split(",") if t.strip()]
+        combined, added = append_custom_script_lines(
+            out_dir,
+            lines,
+            speaker_name=speaker,
+            custom_terms=terms,
+            blueprint_id=self._selected_bp.id,
+            dataset_tier=self._voice_tier,
+        )
+        self._built_voice_dir = out_dir
+        self._voice_drafts = combined
+        self._voice_categorized_lines = [d.line for d in combined]
+        self._voice_script_lines = [d.line.text for d in combined]
+
+        self._syncing_voice_ui = True
+        try:
+            self.v_count_spin.setRange(5, max(1200, len(combined)))
+            self.v_count_spin.setValue(len(combined))
+        finally:
+            self._syncing_voice_ui = False
+
+        jump_idx = (len(combined) - added) if added > 0 else (find_next_unrecorded_index(combined) or 0)
+        self._rebuild_voice_clip_list(preserve_row=jump_idx)
+        self.tp_prev_btn.setEnabled(bool(combined))
+        self.tp_next_btn.setEnabled(bool(combined))
+        self.tp_next_unrec_btn.setEnabled(bool(combined))
+        self.tp_open_btn.setEnabled(True)
+        self.finish_btn.setEnabled(True)
+        self._show_voice_line(jump_idx, save_session=False)
+        self._refresh_voice_progress_bar()
+
+        if added > 0:
+            avg_w = sum(len(x.split()) for x in lines) / max(1, len(lines))
+            self.v_status_lbl.setText(
+                f"✓ Imported {added} custom teleprompter line(s) (avg {avg_w:.1f} words) after your existing clips — all previous recordings stay untouched!"
+            )
+        else:
+            self.v_status_lbl.setText("All imported lines were already present in your script (0 duplicates added).")
+        return added
+
+    def _on_import_custom_script_clicked(self) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Import / Paste Custom Script (.txt)")
+        dlg.resize(680, 460)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        intro = QLabel(
+            "Paste any article, story, podcast notes, or public-domain book excerpt (or load a .txt file). "
+            "LoRA Studio automatically splits it into smooth 10–18 word teleprompter lines and appends them "
+            "after your existing clips — never touching any existing recordings."
+        )
+        intro.setWordWrap(True)
+        intro.setStyleSheet("font-size: 12px; color: #CBD5E1;")
+        lay.addWidget(intro)
+
+        top_bar = QHBoxLayout()
+        load_btn = QPushButton("📂 Load .txt File…")
+        load_btn.setObjectName("SecondaryButton")
+        top_bar.addWidget(load_btn)
+        preview_lbl = QLabel("Paste text or load a .txt file to preview line count.")
+        preview_lbl.setStyleSheet("font-size: 11px; color: #93C5FD; font-weight: 600;")
+        top_bar.addWidget(preview_lbl, 1)
+        lay.addLayout(top_bar)
+
+        editor = QPlainTextEdit()
+        editor.setPlaceholderText(
+            "Paste paragraphs here...\n\nExample: Copy a chapter from a favorite story or article, "
+            "and LoRA Studio will split it into natural 10–18 word lines ready to read in one relaxed breath."
+        )
+        lay.addWidget(editor, 1)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.setObjectName("SecondaryButton")
+        cancel_btn.clicked.connect(dlg.reject)
+        btn_row.addWidget(cancel_btn)
+
+        append_btn = QPushButton("Append Lines to Script")
+        append_btn.setObjectName("PrimaryButton")
+        append_btn.setEnabled(False)
+        append_btn.clicked.connect(dlg.accept)
+        btn_row.addWidget(append_btn)
+        lay.addLayout(btn_row)
+
+        def _update_preview() -> None:
+            parsed = split_custom_script_into_lines(editor.toPlainText(), min_words=10, max_words=18)
+            if parsed:
+                avg_w = sum(len(s.split()) for s in parsed) / len(parsed)
+                preview_lbl.setText(f"Ready: {len(parsed)} clean line(s) (avg {avg_w:.1f} words • ~{avg_w / 2.6:.1f}s each)")
+                append_btn.setEnabled(True)
+            else:
+                preview_lbl.setText("Paste at least one sentence (4+ words) to append.")
+                append_btn.setEnabled(False)
+
+        def _load_file() -> None:
+            path, _ = QFileDialog.getOpenFileName(
+                dlg,
+                "Choose a Text Script (.txt)",
+                str(Path.home()),
+                "Text Files (*.txt *.md);;All Files (*.*)",
+            )
+            if path:
+                try:
+                    editor.setPlainText(Path(path).read_text(encoding="utf-8", errors="replace"))
+                except Exception as exc:
+                    QMessageBox.warning(dlg, "Could Not Read File", f"Failed to read {path}:\n{exc}")
+
+        editor.textChanged.connect(_update_preview)
+        load_btn.clicked.connect(_load_file)
+
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.import_custom_script_text(editor.toPlainText())
 
     def _ensure_voice_workspace_initialized(self) -> None:
         out_dir = Path(self.v_out_edit.text().strip() or str(default_datasets_dir() / "my_voice_dataset"))

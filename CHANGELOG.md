@@ -2,6 +2,16 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.16.0] — 2026-12-12
+
+### Added & Changed
+- **Overhauled Pro Voice Script Corpus (`lora_studio/core/voice_script_corpus.py`, `voice_script_packs.py`):**
+  - Replaced the repetitive Mad-Libs `_EXPANSION_BANKS` template matrix and dense AI/developer tongue-twisters (`7 interleaved SNAC codebooks`, `4-bit NF4 QLoRA`, `HTTP 200`, etc.) with **1,288 100% unique, hand-crafted, natural conversational sentences** (~11–20 words each, ~4–8 seconds spoken in one relaxed breath).
+  - Covers everyday stories, travel, food, weather, nature, hobbies, home life, clean everyday numbers/dates/times/prices, natural questions, authentic light `<chuckle>`/`<laugh>`/`<sigh>`/`<gasp>` moments, and Harvard-style phonetically balanced sentences across all 44 English phonemes.
+- **Import / Paste Custom Script (.txt) on Stage 3 (`dataset_builder.py`, `dataset_builder_dialog.py`):**
+  - Added `split_custom_script_into_lines()`, `append_custom_script_lines()`, `refresh_unrecorded_voice_lines()`, and a **`📄 Import / Paste Script (.txt)…`** button in the Built-In Voice Recorder that splits any pasted article, story, or `.txt` book excerpt into smooth 10–18 word teleprompter lines and appends them cleanly after existing recorded clips.
+- **Tests:** Added regression tests verifying 1,200-clip uniqueness, non-repetitive starters, natural sentence length, zero dense tech jargon, custom script splitting/appending, and byte-for-byte protection of recorded clips during unrecorded refresh (**96 total tests passing**).
+
 ## [0.15.2] — 2026-12-12
 
 ### Changed
