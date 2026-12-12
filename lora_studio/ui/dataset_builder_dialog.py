@@ -1878,7 +1878,7 @@ class DatasetBuilderDialog(QDialog):
         self.tp_phonetic_chips_lbl = QLabel("Say it: Your phonetic reading guide will appear here.")
         self.tp_phonetic_chips_lbl.setWordWrap(True)
         self.tp_phonetic_chips_lbl.setTextFormat(Qt.TextFormat.RichText)
-        self.tp_phonetic_chips_lbl.setStyleSheet("font-size: 13px; color: #E2E8F0; background: transparent;")
+        self.tp_phonetic_chips_lbl.setStyleSheet("font-size: 14px; color: #E2E8F0; background: transparent;")
         ph_lay.addWidget(self.tp_phonetic_chips_lbl)
 
         self.tp_pacing_lbl = QLabel("")

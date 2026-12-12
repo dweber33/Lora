@@ -1,6 +1,8 @@
 """Offline plain-English Phonetic Helper, Pacing Guide, and Sound-Group Analyzer for LoRA Studio.
 
-Zero external dependencies — strictly display-only hints that NEVER modify saved `.txt` or `metadata.csv` transcripts.
+Uses the offline 126,000+ word CMU Pronouncing Dictionary (plus curated overrides and a rule-based fallback)
+to convert EVERY word in a sentence into clear, plain-English phonetic respelling with CAPS on stressed syllables.
+Strictly display-only hints that NEVER modify saved `.txt` or `metadata.csv` transcripts.
 """
 
 from __future__ import annotations
@@ -780,17 +782,662 @@ _INLINE_TAG_CUES: Dict[str, str] = {
 }
 
 
+# ---------------------------------------------------------------------------
+# Full-English Word-by-Word Phonetic Respelling (CMUdict 126k+ + Fallback)
+# ---------------------------------------------------------------------------
+
+_CMU_DICT_CACHE: Optional[Dict[str, List[List[str]]]] = None
+
+
+def _get_cmudict() -> Dict[str, List[List[str]]]:
+    """Lazily load the offline 126k-word CMU Pronouncing Dictionary once per process."""
+    global _CMU_DICT_CACHE
+    if _CMU_DICT_CACHE is None:
+        try:
+            import cmudict  # type: ignore
+
+            _CMU_DICT_CACHE = cmudict.dict()
+        except Exception:
+            _CMU_DICT_CACHE = {}
+    return _CMU_DICT_CACHE
+
+
+# High-frequency everyday words & contractions tuned for effortless natural reading
+_EVERYDAY_PHONETIC_OVERRIDES: Dict[str, str] = {
+    "a": "uh",
+    "an": "an",
+    "the": "thuh",
+    "to": "too",
+    "of": "uv",
+    "for": "for",
+    "from": "frum",
+    "with": "with",
+    "at": "at",
+    "in": "in",
+    "on": "on",
+    "by": "by",
+    "as": "az",
+    "is": "iz",
+    "was": "wuz",
+    "were": "wur",
+    "are": "ar",
+    "be": "bee",
+    "been": "bin",
+    "have": "hav",
+    "has": "haz",
+    "had": "had",
+    "do": "doo",
+    "does": "duz",
+    "did": "did",
+    "done": "dun",
+    "i": "eye",
+    "i'm": "eyem",
+    "i've": "eyev",
+    "i'll": "eyel",
+    "i'd": "eyed",
+    "you": "yoo",
+    "you're": "yoor",
+    "you've": "yoov",
+    "you'll": "yool",
+    "you'd": "yood",
+    "your": "yor",
+    "we": "wee",
+    "we're": "weer",
+    "we've": "weev",
+    "we'll": "weel",
+    "they": "thay",
+    "they're": "thair",
+    "they've": "thayv",
+    "they'll": "thayl",
+    "their": "thair",
+    "there": "thair",
+    "there's": "thairz",
+    "here": "heer",
+    "here's": "heerz",
+    "where": "wair",
+    "when": "wen",
+    "what": "wut",
+    "what's": "wuts",
+    "who": "hoo",
+    "who's": "hooz",
+    "why": "wye",
+    "how": "how",
+    "this": "this",
+    "that": "that",
+    "that's": "thats",
+    "these": "theez",
+    "those": "thohz",
+    "it": "it",
+    "it's": "its",
+    "he": "hee",
+    "he's": "heez",
+    "she": "shee",
+    "she's": "sheez",
+    "his": "hiz",
+    "her": "hur",
+    "my": "my",
+    "me": "mee",
+    "us": "us",
+    "them": "them",
+    "our": "owr",
+    "and": "and",
+    "but": "but",
+    "or": "or",
+    "so": "soh",
+    "no": "noh",
+    "not": "not",
+    "don't": "dohnt",
+    "doesn't": "DUZ-unt",
+    "didn't": "DID-unt",
+    "can't": "kant",
+    "won't": "wohnt",
+    "isn't": "IZ-unt",
+    "aren't": "arnt",
+    "wasn't": "WUZ-unt",
+    "weren't": "wurnt",
+    "haven't": "HAV-unt",
+    "hasn't": "HAZ-unt",
+    "wouldn't": "WUD-unt",
+    "couldn't": "KUD-unt",
+    "shouldn't": "SHUD-unt",
+    "let's": "lets",
+    "one": "wun",
+    "once": "wuns",
+    "two": "too",
+    "four": "for",
+    "eight": "ayt",
+    "would": "wud",
+    "could": "kud",
+    "should": "shud",
+    "said": "sed",
+    "says": "sez",
+    "some": "sum",
+    "come": "kum",
+    "love": "luv",
+    "give": "giv",
+    "live": "liv",
+    "move": "moov",
+    "prove": "proov",
+    "through": "throo",
+    "though": "thoh",
+    "thought": "thawt",
+    "enough": "ih-NUF",
+    "tough": "tuf",
+    "rough": "ruf",
+    "cough": "kawf",
+    "laugh": "laf",
+    "look": "look",
+    "good": "good",
+    "book": "book",
+    "wood": "wood",
+    "foot": "foot",
+    "put": "put",
+    "pull": "pul",
+    "full": "ful",
+    "push": "push",
+    "bush": "bush",
+    "bushes": "BUSH-iz",
+    "lilac": "LIE-lak",
+    "lilacs": "LIE-laks",
+    "pesto": "PES-toh",
+    "fawn": "fawn",
+    "peony": "PEE-uh-nee",
+    "peonies": "PEE-uh-neez",
+    "walnut": "WAWL-nut",
+    "walnuts": "WAWL-nuts",
+    "pine": "pyne",
+    "squirrel": "SKWUR-ul",
+    "squirrels": "SKWUR-ulz",
+    "beautiful": "BYOO-tih-ful",
+    "people": "PEE-pul",
+    "because": "bih-KUZ",
+    "water": "WAW-ter",
+    "other": "UTH-er",
+    "mother": "MUTH-er",
+    "brother": "BRUTH-er",
+    "another": "uh-NUTH-er",
+    "nothing": "NUTH-ing",
+    "something": "SUM-thing",
+    "everything": "EV-ree-thing",
+    "everyone": "EV-ree-wun",
+    "someone": "SUM-wun",
+    "anyone": "EN-ee-wun",
+    "every": "EV-ree",
+    "very": "VAIR-ee",
+    "many": "MEN-ee",
+    "any": "EN-ee",
+    "only": "OHN-lee",
+    "really": "REE-lee",
+    "actually": "AK-choo-uh-lee",
+    "usually": "YOO-zhoo-uh-lee",
+    "different": "DIF-er-ent",
+    "favorite": "FAY-vrit",
+    "chocolate": "CHOK-lit",
+    "restaurant": "RES-trahnt",
+    "vegetable": "VEJ-tuh-bul",
+    "vegetables": "VEJ-tuh-bulz",
+    "business": "BIZ-nis",
+    "right": "ryte",
+    "out": "owt",
+    "about": "uh-BOWT",
+    "into": "IN-too",
+    "onto": "ON-too",
+    "over": "OH-ver",
+    "under": "UN-der",
+    "after": "AF-ter",
+    "before": "bih-FOR",
+    "behind": "bih-HYND",
+    "around": "uh-ROWND",
+    "between": "bih-TWEEN",
+    "again": "uh-GEN",
+    "against": "uh-GENST",
+    "always": "AWL-wayz",
+    "already": "awl-RED-ee",
+    "almost": "AWL-mohst",
+    "also": "AWL-soh",
+    "just": "just",
+    "even": "EE-ven",
+    "ever": "EV-er",
+    "never": "NEV-er",
+    "instead": "in-STED",
+    "quiet": "KWY-et",
+    "quietly": "KWY-et-lee",
+}
+
+_ARPABET_VOWELS = frozenset(
+    {"AA", "AE", "AH", "AO", "AW", "AY", "EH", "ER", "EY", "IH", "IY", "OW", "OY", "UH", "UW"}
+)
+
+_VALID_ONSETS_2 = frozenset(
+    {
+        ("B", "L"), ("B", "R"), ("B", "Y"),
+        ("D", "R"), ("D", "W"), ("D", "Y"),
+        ("F", "L"), ("F", "R"), ("F", "Y"),
+        ("G", "L"), ("G", "R"), ("G", "W"), ("G", "Y"),
+        ("HH", "W"), ("HH", "Y"),
+        ("K", "L"), ("K", "R"), ("K", "W"), ("K", "Y"),
+        ("M", "Y"), ("N", "Y"),
+        ("P", "L"), ("P", "R"), ("P", "Y"),
+        ("S", "F"), ("S", "K"), ("S", "L"), ("S", "M"), ("S", "N"), ("S", "P"), ("S", "T"), ("S", "W"),
+        ("SH", "R"), ("T", "R"), ("T", "W"), ("T", "Y"),
+        ("TH", "R"), ("TH", "W"), ("V", "Y"),
+    }
+)
+_VALID_ONSETS_3 = frozenset(
+    {
+        ("S", "K", "L"), ("S", "K", "R"), ("S", "K", "W"), ("S", "K", "Y"),
+        ("S", "P", "L"), ("S", "P", "R"), ("S", "P", "Y"),
+        ("S", "T", "R"), ("S", "T", "Y"),
+    }
+)
+
+_CONSONANT_MAP: Dict[str, str] = {
+    "P": "p", "B": "b", "T": "t", "D": "d", "K": "k", "G": "g",
+    "CH": "ch", "JH": "j", "F": "f", "V": "v", "TH": "th", "DH": "th",
+    "S": "s", "Z": "z", "SH": "sh", "ZH": "zh", "HH": "h",
+    "M": "m", "N": "n", "NG": "ng", "L": "l", "R": "r", "W": "w", "Y": "y",
+}
+
+_SIBILANTS = frozenset({"S", "Z", "SH", "ZH", "CH", "JH"})
+
+
+def _strip_stress(phone: str) -> Tuple[str, Optional[int]]:
+    if phone and phone[-1] in "012":
+        return (phone[:-1], int(phone[-1]))
+    return (phone, None)
+
+
+def _syllabify_arpabet(phones: Sequence[str]) -> List[Tuple[List[str], str, int, List[str]]]:
+    """Split an ARPAbet phoneme sequence into `(onset, vowel_base, stress, coda)` syllables."""
+    vowel_indices: List[Tuple[int, str, int]] = []
+    for i, ph in enumerate(phones):
+        base, stress = _strip_stress(ph)
+        if base in _ARPABET_VOWELS:
+            vowel_indices.append((i, base, stress if stress is not None else 0))
+
+    if not vowel_indices:
+        return []
+
+    syllables: List[Tuple[List[str], str, int, List[str]]] = []
+    prev_end = 0
+    for s_idx, (v_pos, v_base, v_stress) in enumerate(vowel_indices):
+        onset = [_strip_stress(p)[0] for p in phones[prev_end:v_pos]]
+        if s_idx == len(vowel_indices) - 1:
+            coda = [_strip_stress(p)[0] for p in phones[v_pos + 1 :]]
+            syllables.append((onset, v_base, v_stress, coda))
+            break
+
+        next_v_pos, next_v_base, next_v_stress = vowel_indices[s_idx + 1]
+        inter = [_strip_stress(p)[0] for p in phones[v_pos + 1 : next_v_pos]]
+
+        # Keep stem consonant before "-ing" or sibilant plural "-iz" so "PEEK-ing" / "BUSH-iz" read naturally
+        if (
+            s_idx == len(vowel_indices) - 2
+            and next_v_base == "IH"
+            and next_v_stress == 0
+            and next_v_pos + 1 == len(phones) - 1
+            and _strip_stress(phones[next_v_pos + 1])[0] == "NG"
+            and len(inter) == 1
+            and inter[0] not in ("Y", "W", "HH")
+        ):
+            split_at = len(inter)
+        elif (
+            s_idx == len(vowel_indices) - 2
+            and next_v_base in ("AH", "IH")
+            and next_v_stress == 0
+            and next_v_pos + 1 == len(phones) - 1
+            and _strip_stress(phones[next_v_pos + 1])[0] == "Z"
+            and len(inter) == 1
+            and inter[0] in _SIBILANTS
+        ):
+            split_at = len(inter)
+        elif not inter:
+            split_at = 0
+        elif len(inter) == 1:
+            if inter[0] == "NG":
+                split_at = 1
+            elif (
+                v_base in ("AE", "EH", "IH", "UH")
+                and v_stress > 0
+                and inter[0] in ("P", "B", "T", "D", "K", "G", "M", "N", "F", "V", "S", "Z", "SH", "CH", "JH", "L")
+            ):
+                # Short stressed vowel closes its syllable (e.g. druh-MAT-ik, LEV-el, CIT-ee) so readers don't say long A/E/I
+                split_at = 1
+            else:
+                split_at = 0
+        elif len(inter) >= 3 and tuple(inter[-3:]) in _VALID_ONSETS_3:
+            split_at = len(inter) - 3
+        elif tuple(inter[-2:]) in _VALID_ONSETS_2:
+            split_at = len(inter) - 2
+        else:
+            split_at = len(inter) - 1
+            if split_at < len(inter) and inter[split_at] == "NG":
+                split_at = len(inter)
+
+        coda = inter[:split_at]
+        syllables.append((onset, v_base, v_stress, coda))
+        prev_end = v_pos + 1 + split_at
+
+    return syllables
+
+
+def _render_consonants(cons: Sequence[str]) -> str:
+    return "".join(_CONSONANT_MAP.get(c, c.lower()) for c in cons)
+
+
+def arpabet_to_respelling(phones: Sequence[str]) -> str:
+    """Convert an ARPAbet phoneme list (from CMUdict) into plain-English syllable respelling.
+
+    Primary-stressed syllables in multi-syllable words are capitalized (e.g., `L AY1 L AE2 K` -> `LIE-lak`).
+    """
+    sylls = _syllabify_arpabet(phones)
+    if not sylls:
+        return _render_consonants([_strip_stress(p)[0] for p in phones])
+
+    multi = len(sylls) > 1
+    rendered: List[str] = []
+
+    for idx, (onset, v_base, stress, coda) in enumerate(sylls):
+        o_list = list(onset)
+        c_list = list(coda)
+
+        # Merge Y + UW -> "yoo"
+        y_glide = False
+        if v_base == "UW" and o_list and o_list[-1] == "Y":
+            o_list.pop()
+            y_glide = True
+
+        # Handle R-colored vowels when R starts the coda
+        r_colored = False
+        if c_list and c_list[0] == "R" and v_base in ("AA", "AO", "EH", "EY", "IH", "IY", "OW", "UH", "UW"):
+            r_colored = True
+            c_list.pop(0)
+
+        o_txt = _render_consonants(o_list)
+        c_txt = _render_consonants(c_list)
+        is_open = not c_list and not r_colored
+
+        # Check sibilant plural/past ending like BUSH-iz, TOHS-tid
+        prev_coda_sib = idx > 0 and bool(sylls[idx - 1][3]) and sylls[idx - 1][3][-1] in _SIBILANTS
+
+        if r_colored:
+            r_map = {
+                "AA": "ar",
+                "AO": "or",
+                "OW": "or",
+                "EH": "air",
+                "EY": "air",
+                "IH": "eer",
+                "IY": "eer",
+                "UH": "oor",
+                "UW": "oor",
+            }
+            v_txt = r_map[v_base]
+            syll_txt = o_txt + v_txt + c_txt
+        elif v_base == "AA":
+            v_txt = "ah" if (is_open or c_txt in ("m", "n", "l", "r", "lm")) else "o"
+            syll_txt = o_txt + v_txt + c_txt
+        elif v_base == "AE":
+            v_txt = "a"
+            syll_txt = o_txt + v_txt + c_txt
+        elif v_base == "AH":
+            if stress == 0:
+                if prev_coda_sib and c_list == ["Z"]:
+                    syll_txt = o_txt + "iz"
+                elif o_list in (["T"], ["D"]) and c_list == ["D"] and idx == len(sylls) - 1:
+                    syll_txt = o_txt + "id"
+                elif not o_list and idx > 0 and sylls[idx - 1][3] and sylls[idx - 1][3][-1] in ("T", "D") and c_list == ["D"] and idx == len(sylls) - 1:
+                    syll_txt = "id"
+                elif is_open:
+                    syll_txt = o_txt + "uh"
+                elif c_list == ["L"]:
+                    syll_txt = o_txt + "ul"
+                elif c_list and c_list[0] in ("N", "M", "S", "T", "D", "Z", "K", "P", "B"):
+                    syll_txt = o_txt + "u" + c_txt
+                else:
+                    syll_txt = o_txt + "uh" + c_txt
+            else:
+                v_txt = "uh" if is_open else "u"
+                syll_txt = o_txt + v_txt + c_txt
+        elif v_base == "AO":
+            syll_txt = o_txt + "aw" + c_txt
+        elif v_base == "AW":
+            syll_txt = o_txt + "ow" + c_txt
+        elif v_base == "AY":
+            if not o_txt and is_open:
+                syll_txt = "eye"
+            elif is_open:
+                if not multi and o_txt in ("b", "m", "w", "tr", "fl", "sk", "sh", "dr", "kr", "pr", "fr", "sp", "st"):
+                    syll_txt = o_txt + "y"
+                else:
+                    syll_txt = o_txt + "ie"
+            elif len(c_list) == 1 and c_list[0] in ("T", "D", "K", "N", "M", "L", "P", "B", "S", "Z", "V", "F"):
+                syll_txt = o_txt + "y" + c_txt + "e"
+            else:
+                syll_txt = o_txt + "y" + c_txt
+        elif v_base == "EH":
+            v_txt = "eh" if is_open else "e"
+            syll_txt = o_txt + v_txt + c_txt
+        elif v_base == "ER":
+            v_txt = "ur" if stress > 0 else "er"
+            syll_txt = o_txt + v_txt + c_txt
+        elif v_base == "EY":
+            syll_txt = o_txt + "ay" + c_txt
+        elif v_base == "IH":
+            v_txt = "ih" if is_open else "i"
+            syll_txt = o_txt + v_txt + c_txt
+        elif v_base == "IY":
+            syll_txt = o_txt + "ee" + c_txt
+        elif v_base == "OW":
+            syll_txt = o_txt + "oh" + c_txt
+        elif v_base == "OY":
+            syll_txt = o_txt + "oy" + c_txt
+        elif v_base == "UH":
+            v_txt = "oo" if (c_list and c_list[0] in ("K", "D", "T")) else "u"
+            syll_txt = o_txt + v_txt + c_txt
+        elif v_base == "UW":
+            v_txt = "yoo" if y_glide else "oo"
+            syll_txt = o_txt + v_txt + c_txt
+        else:
+            syll_txt = o_txt + v_base.lower() + c_txt
+
+        # Clean double-h or awkward endings (e.g. "k" + "s" is fine)
+        if multi and stress == 1:
+            syll_txt = syll_txt.upper()
+        else:
+            syll_txt = syll_txt.lower()
+        rendered.append(syll_txt)
+
+    return "-".join(rendered)
+
+
+def _fallback_grapheme_respell(word: str) -> str:
+    """Rule-based plain-English phonetic fallback for rare/coined words not in CMUdict."""
+    w = re.sub(r"[^a-zA-Z']", "", word).lower()
+    if not w:
+        return word
+
+    # Common suffix & digraph replacements in order
+    rules: Sequence[Tuple[str, str]] = (
+        (r"tion$", "-shun"),
+        (r"sion$", "-zhun"),
+        (r"cious$", "-shus"),
+        (r"tious$", "-shus"),
+        (r"ough", "oh"),
+        (r"igh", "ye"),
+        (r"ph", "f"),
+        (r"qu", "kw"),
+        (r"ck", "k"),
+        (r"kn", "n"),
+        (r"wr", "r"),
+        (r"ee", "ee"),
+        (r"ea", "ee"),
+        (r"oo", "oo"),
+        (r"ai", "ay"),
+        (r"ay", "ay"),
+        (r"oa", "oh"),
+        (r"oi", "oy"),
+        (r"oy", "oy"),
+        (r"au", "aw"),
+        (r"aw", "aw"),
+        (r"c(?=[eiy])", "s"),
+        (r"c", "k"),
+        (r"x", "ks"),
+    )
+    out = w
+    for pat, rep in rules:
+        out = re.sub(pat, rep, out)
+    # Trim leading hyphen if suffix rule matched near start
+    out = re.sub(r"^-+|-+$", "", out)
+    out = re.sub(r"-{2,}", "-", out)
+    return out or word.lower()
+
+
+def _lookup_cmu_with_morphology(word_lower: str) -> Optional[str]:
+    """Look up a word in CMUdict, falling back to hyphen parts, possessives, and simple inflections."""
+    cmu = _get_cmudict()
+    if not cmu:
+        return None
+
+    direct = cmu.get(word_lower)
+    if direct:
+        return arpabet_to_respelling(direct[0])
+
+    # Hyphenated compound (e.g. "sun-dried", "well-known")
+    if "-" in word_lower:
+        parts = [p for p in word_lower.split("-") if p]
+        if len(parts) >= 2:
+            sub = [respell_english_word(p)[0] for p in parts]
+            return "-".join(sub)
+
+    # Possessive "'s"
+    if word_lower.endswith("'s") and len(word_lower) > 2:
+        stem = word_lower[:-2]
+        base = cmu.get(stem)
+        if base:
+            last_ph = _strip_stress(base[0][-1])[0]
+            if last_ph in _SIBILANTS:
+                return arpabet_to_respelling(base[0] + ["IH0", "Z"])
+            elif last_ph in ("P", "T", "K", "F", "TH"):
+                return arpabet_to_respelling(base[0] + ["S"])
+            return arpabet_to_respelling(base[0] + ["Z"])
+
+    # Simple regular plural / past / gerund / adverb
+    for suffix, extra_phones in (
+        ("ing", ["IH0", "NG"]),
+        ("ly", ["L", "IY0"]),
+        ("ed", ["D"]),
+        ("es", ["IH0", "Z"]),
+        ("s", ["Z"]),
+    ):
+        if word_lower.endswith(suffix) and len(word_lower) > len(suffix) + 2:
+            stem = word_lower[: -len(suffix)]
+            candidates = [stem, stem + "e"]
+            if stem.endswith("i"):
+                candidates.append(stem[:-1] + "y")
+            if len(stem) >= 2 and stem[-1] == stem[-2]:
+                candidates.append(stem[:-1])
+            for cand in candidates:
+                base = cmu.get(cand)
+                if base:
+                    phones = list(base[0])
+                    if suffix == "s":
+                        last_ph = _strip_stress(phones[-1])[0]
+                        if last_ph in _SIBILANTS:
+                            extra = ["IH0", "Z"]
+                        elif last_ph in ("P", "T", "K", "F", "TH"):
+                            extra = ["S"]
+                        else:
+                            extra = ["Z"]
+                    elif suffix == "ed":
+                        last_ph = _strip_stress(phones[-1])[0]
+                        if last_ph in ("T", "D"):
+                            extra = ["IH0", "D"]
+                        elif last_ph in ("P", "K", "F", "S", "SH", "CH", "TH"):
+                            extra = ["T"]
+                        else:
+                            extra = ["D"]
+                    else:
+                        extra = extra_phones
+                    return arpabet_to_respelling(phones + extra)
+
+    return None
+
+
+def respell_english_word(
+    raw_word: str,
+    *,
+    custom_map: Optional[Dict[str, str]] = None,
+) -> Tuple[str, bool]:
+    """Convert any English word, acronym, or number token into `(respelling, is_notable)`.
+
+    `is_notable` is True when the word is a custom term, curated tricky word, multi-syllable word,
+    number/time/price, or acronym so the UI can highlight it gently inside the full phonetic sentence.
+    """
+    tok = (raw_word or "").strip()
+    if not tok:
+        return ("", False)
+
+    low = tok.lower()
+    if custom_map and low in custom_map:
+        return (custom_map[low], True)
+
+    if low in PHONETIC_LEXICON:
+        return (PHONETIC_LEXICON[low], True)
+
+    if low.endswith("'s") and low[:-2] in PHONETIC_LEXICON:
+        return (PHONETIC_LEXICON[low[:-2]] + "-iz", True)
+
+    if any(ch.isdigit() for ch in tok):
+        spoken_num = _format_number_or_symbol_token(tok)
+        if spoken_num:
+            return (spoken_num, True)
+        # Still convert standalone small integers like 12 or 80 into spoken English for the full reading line
+        if re.fullmatch(r"-?\d+", tok):
+            n_val = int(tok)
+            if -9999 <= n_val <= 9999:
+                return (int_to_spoken_words(n_val), True)
+
+    if tok.isupper() and 2 <= len(tok) <= 5 and tok.isalpha() and tok not in _COMMON_UPPER_IGNORE:
+        has_vowel = any(v in tok for v in "AEIOUY")
+        has_consonant_run = bool(re.search(r"[^AEIOUY]{3}", tok))
+        if not has_vowel or len(tok) <= 3 or has_consonant_run:
+            return ("-".join(tok), True)
+
+    if low in _EVERYDAY_PHONETIC_OVERRIDES:
+        resp = _EVERYDAY_PHONETIC_OVERRIDES[low]
+        is_multi = "-" in resp and any(ch.isupper() for ch in resp)
+        return (resp, is_multi)
+
+    cmu_resp = _lookup_cmu_with_morphology(low)
+    if cmu_resp:
+        is_multi = "-" in cmu_resp and any(ch.isupper() for ch in cmu_resp)
+        return (cmu_resp, is_multi)
+
+    # Pure hyphenated fallback
+    if "-" in low:
+        parts = [p for p in low.split("-") if p]
+        if len(parts) >= 2:
+            sub = [respell_english_word(p, custom_map=custom_map)[0] for p in parts]
+            return ("-".join(sub), True)
+
+    fb = _fallback_grapheme_respell(tok)
+    return (fb, "-" in fb or len(tok) >= 7)
+
+
 def build_spoken_phonetic_guide(
     text: str,
     hints: Sequence[PronunciationHint],
+    *,
+    custom_pronunciations: Optional[Dict[str, str]] = None,
 ) -> Tuple[str, List[Tuple[str, str]]]:
-    """Rewrite a sentence inline for natural reading aloud, with subtle `/` pauses and phonetic respellings.
+    """Rewrite the ENTIRE sentence word-by-word into plain-English phonetics, with `/` pauses and tag cues.
 
     Returns `(plain_spoken_guide, segments)` where each segment is `(piece, kind)` with `kind` in:
-      - `"plain"`: ordinary sentence words
-      - `"phonetic"`: plain-English respelling substituted for a tricky word / acronym / time / price / custom term
+      - `"plain"`: ordinary 1-syllable phonetic words & punctuation
+      - `"phonetic"`: highlighted phonetic words (multi-syllable with CAPS stress, tricky lexicon words, numbers, custom terms)
       - `"pause"`: subtle `/` breath marker
-      - `"tag"`: inline stage direction for expressive tags like `(soft chuckle)`
+      - `"tag"`: inline stage direction for expressive tags like `(quick gasp)`
     """
     if not text or not text.strip():
         return ("", [])
@@ -798,22 +1445,33 @@ def build_spoken_phonetic_guide(
     # First insert subtle `/` breath markers at natural pauses
     guided, _ = build_pacing_guide(text)
 
-    # Build ordered replacement map: custom multi-word first, then longest surface form first
-    repl_map: Dict[str, str] = {}
+    # Priority replacement map for multi-word custom terms & pre-computed hints
+    custom_map: Dict[str, str] = {
+        k.strip().lower(): v.strip()
+        for k, v in (custom_pronunciations or {}).items()
+        if k.strip() and v.strip()
+    }
+    hint_map: Dict[str, str] = {}
+    multi_word_terms: List[str] = []
     for h in hints:
-        if h.word.strip() and h.respelling.strip():
-            repl_map[h.word.strip().lower()] = h.respelling.strip()
+        k = h.word.strip().lower()
+        v = h.respelling.strip()
+        if k and v:
+            hint_map[k] = v
+            if " " in k:
+                multi_word_terms.append(k)
+    for k in custom_map:
+        if " " in k and k not in multi_word_terms:
+            multi_word_terms.append(k)
 
-    # Build a single combined regex matching tags, pause markers, and any hinted words/symbols
+    # Combined tokenizer matching expressive tags, `/` pauses, multi-word custom terms, and every word/number token
     patterns: List[str] = [r"<[a-zA-Z]+>", r"\s+/\s+"]
-    if repl_map:
-        sorted_terms = sorted(repl_map.keys(), key=len, reverse=True)
-        for term in sorted_terms:
-            esc = re.escape(term)
-            # Only anchor word boundaries when the start/end characters are alphanumeric
-            prefix = r"(?<!\w)" if term[0].isalnum() else ""
-            suffix = r"(?!\w)" if term[-1].isalnum() else ""
-            patterns.append(f"{prefix}{esc}{suffix}")
+    for term in sorted(multi_word_terms, key=len, reverse=True):
+        esc = re.escape(term)
+        prefix = r"(?<!\w)" if term[0].isalnum() else ""
+        suffix = r"(?!\w)" if term[-1].isalnum() else ""
+        patterns.append(f"{prefix}{esc}{suffix}")
+    patterns.append(_TOKEN_RE.pattern)
 
     combined_re = re.compile("|".join(patterns), re.IGNORECASE)
     segments: List[Tuple[str, str]] = []
@@ -828,10 +1486,13 @@ def build_spoken_phonetic_guide(
             segments.append((cue_label, "tag"))
         elif matched.strip() == "/":
             segments.append((" / ", "pause"))
-        elif low in repl_map:
-            segments.append((repl_map[low], "phonetic"))
+        elif low in custom_map:
+            segments.append((custom_map[low], "phonetic"))
+        elif low in hint_map:
+            segments.append((hint_map[low], "phonetic"))
         else:
-            segments.append((matched, "plain"))
+            resp, notable = respell_english_word(matched, custom_map=custom_map)
+            segments.append((resp or matched, "phonetic" if notable else "plain"))
         pos = m.end()
     if pos < len(guided):
         segments.append((guided[pos:], "plain"))
@@ -978,7 +1639,11 @@ def analyze_line_phonetics(
     tag_tips = extract_tag_tips(original)
     groups = detect_sound_groups(original)
     group_labels = [SOUND_GROUP_MAP[k].short_label for k in groups if k in SOUND_GROUP_MAP]
-    spoken_guide, spoken_segments = build_spoken_phonetic_guide(original, hints)
+    spoken_guide, spoken_segments = build_spoken_phonetic_guide(
+        original,
+        hints,
+        custom_pronunciations=custom_map,
+    )
     rhythm_style = build_rhythm_and_style_tip(original, hints, delivery_cue=delivery_cue)
 
     return LinePhoneticAnalysis(

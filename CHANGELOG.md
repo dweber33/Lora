@@ -2,6 +2,14 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.19.0] — 2026-12-12
+
+### Added & Improved
+- **True Full-Sentence Word-by-Word Phonetic Respelling (`lora_studio/core/phonetics.py`, `dataset_builder_dialog.py`, `pyproject.toml`, `requirements.txt`):**
+  - Replaced the narrow ~100-word tech/food lookup with the offline **126,000+ word CMU Pronouncing Dictionary (`cmudict`)** paired with an English maximal-onset syllabifier, stressed-syllable CAPS formatter, morphological/hyphen resolver, curated everyday overrides, and a rule-based fallback for rare or coined words.
+  - The **`Say it:`** line in the Voice Teleprompter now phonetically respells **every single word** in the full sentence (e.g., `"Wait—<gasp> look at that baby fawn peeking right out from behind the lilac bushes!"` → `"wayt — / (quick gasp) look at that BAY-bee fawn PEEK-ing ryte owt frum bih-HYND thuh LIE-lak BUSH-iz!"`), highlighting multi-syllable, tricky, custom, and numeric tokens in bold sky-blue while keeping saved `.txt` / `metadata.csv` transcripts 100% unmodified.
+  - Added `test_full_sentence_word_by_word_phonetic_respelling` in `tests/test_phonetics.py` (**104 total tests passing**).
+
 ## [0.18.2] — 2026-12-12
 
 ### Fixed

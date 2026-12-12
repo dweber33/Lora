@@ -249,3 +249,49 @@ def test_gui_teleprompter_phonetic_helper_hear_line_and_coverage_pill(tmp_path: 
 
     dlg.close()
     app.processEvents()
+
+
+def test_full_sentence_word_by_word_phonetic_respelling():
+    from lora_studio.core.phonetics import respell_english_word
+
+    # Daniel's exact example: every word converted phonetically, especially unfamiliar words like "lilac"
+    sentence = "Wait—<gasp> look at that baby fawn peeking right out from behind the lilac bushes!"
+    an = analyze_line_phonetics(sentence)
+    guide = an.spoken_guide
+
+    for expected_piece in (
+        "wayt",
+        "(quick gasp)",
+        "BAY-bee",
+        "fawn",
+        "PEEK-ing",
+        "ryte",
+        "owt",
+        "frum",
+        "bih-HYND",
+        "thuh",
+        "LIE-lak",
+        "BUSH-iz",
+    ):
+        assert expected_piece in guide, f"Expected {expected_piece!r} in full phonetic guide: {guide!r}"
+
+    # Verify broad CMUdict + override + compound coverage across everyday & tricky words
+    checks = {
+        "lilac": "LIE-lak",
+        "peony": "PEE-uh-nee",
+        "pesto": "PES-toh",
+        "walnuts": "WAWL-nuts",
+        "eucalyptus": "yoo-kuh-LIP-tus",
+        "brioche": "bree-OHSH",
+        "orchestra": "OR-kuh-struh",
+        "dramatic": "druh-MAT-ik",
+        "lavender": "LAV-un-der",
+        "double-check": "DUH-bul-chek",
+    }
+    for word, expected in checks.items():
+        got, _ = respell_english_word(word)
+        assert got == expected, f"{word}: expected {expected!r}, got {got!r}"
+
+    # Unknown coined word still falls back cleanly without crashing
+    fb, _ = respell_english_word("Zylophrax")
+    assert fb and "z" in fb.lower() and "f" in fb.lower()
