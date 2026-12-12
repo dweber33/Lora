@@ -351,3 +351,66 @@ def test_clicking_guided_dataset_builder_button_opens_dialog(monkeypatch):
 
     assert opened_modalities == [Modality.IMAGE]
     win.close()
+
+
+def test_scroll_wheel_over_settings_controls_scrolls_page_without_changing_values():
+    """Regression test: Mouse-wheel scrolling over spinboxes, dropdowns, or sliders must NOT mutate settings."""
+    from PySide6.QtCore import QCoreApplication, QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtWidgets import QScrollArea
+
+    app = _get_app()
+    win = MainWindow()
+    win.show()
+    win.select_page(3)  # Step 3 — Tuning & Advanced Settings
+    sp = win.settings_page
+    sp.toggle_adv_btn.setChecked(True)
+    app.processEvents()
+
+    def _wheel(target, dy: int = -120) -> None:
+        ev = QWheelEvent(
+            QPointF(5.0, 5.0),
+            QPointF(5.0, 5.0),
+            QPoint(0, 0),
+            QPoint(0, dy),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        QCoreApplication.sendEvent(target, ev)
+        app.processEvents()
+
+    orig_rank = sp.rank_spin.value()
+    orig_epochs = sp.epochs_spin.value()
+    orig_lr = sp.lr_spin.value()
+    orig_prec = sp.precision_combo.currentIndex()
+
+    # Scroll over spinbox directly, over its inner QLineEdit, over double spinbox, and over combo box
+    _wheel(sp.rank_spin, -120)
+    _wheel(sp.rank_spin.lineEdit(), 120)
+    _wheel(sp.epochs_spin, 120)
+    _wheel(sp.lr_spin, 120)
+    _wheel(sp.precision_combo, -120)
+
+    assert sp.rank_spin.value() == orig_rank
+    assert sp.epochs_spin.value() == orig_epochs
+    assert sp.lr_spin.value() == orig_lr
+    assert sp.precision_combo.currentIndex() == orig_prec
+
+    # Confirm the scroll area itself still scrolls smoothly when wheeling over a hovered control
+    scroll_area = sp.findChild(QScrollArea)
+    assert scroll_area is not None
+    vbar = scroll_area.verticalScrollBar()
+    if vbar.maximum() > 0:
+        vbar.setValue(0)
+        _wheel(sp.rank_spin, -240)
+        assert vbar.value() > 0
+
+    # Also verify Step 5 strength slider is protected from accidental wheel scrolling
+    orig_strength = win.test_page.strength_slider.value()
+    _wheel(win.test_page.strength_slider, 120)
+    assert win.test_page.strength_slider.value() == orig_strength
+
+    win.close()
+    app.processEvents()

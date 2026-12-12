@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import List, Tuple
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QDragEnterEvent,
@@ -17,10 +17,16 @@ from PySide6.QtGui import (
     QPen,
 )
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
+    QApplication,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
+    QScrollArea,
     QSizePolicy,
+    QSlider,
     QVBoxLayout,
     QWidget,
 )
@@ -470,3 +476,82 @@ class FolderDropZone(QFrame):
             local_path = local_path.parent
         if local_path.is_dir():
             self.folder_dropped.emit(str(local_path))
+
+
+_WHEEL_PROTECTED_TYPES = (QAbstractSpinBox, QComboBox, QSlider)
+
+
+class WheelScrollGuard(QObject):
+    """Event filter that prevents accidental mouse-wheel changes on spinboxes, dropdowns, and sliders.
+
+    Instead of mutating hovered settings while scrolling a page, wheel events over protected controls
+    are forwarded cleanly to the nearest ancestor `QScrollArea` so page scrolling stays effortless.
+    Users can still edit controls normally via typing, clicking up/down arrows, keyboard arrows,
+    clicking dropdown menus, or dragging sliders.
+    """
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._forwarding = False
+
+    @staticmethod
+    def _protected_target(watched: QObject) -> QWidget | None:
+        if isinstance(watched, _WHEEL_PROTECTED_TYPES):
+            return watched
+        # QSpinBox / QDoubleSpinBox embed an internal QLineEdit; guard hovering over the text box too.
+        if isinstance(watched, QLineEdit) and isinstance(watched.parent(), QAbstractSpinBox):
+            return watched.parent()
+        return None
+
+    @staticmethod
+    def _nearest_scroll_area(widget: QWidget) -> QScrollArea | None:
+        cur = widget.parentWidget()
+        while cur is not None:
+            if isinstance(cur, QScrollArea):
+                return cur
+            cur = cur.parentWidget()
+        return None
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+        if self._forwarding or event.type() != QEvent.Type.Wheel:
+            return False
+
+        target = self._protected_target(watched)
+        if target is None:
+            return False
+
+        scroll_area = self._nearest_scroll_area(target)
+        if scroll_area is not None:
+            vbar = scroll_area.verticalScrollBar()
+            if vbar is not None:
+                self._forwarding = True
+                try:
+                    QCoreApplication.sendEvent(vbar, event)
+                finally:
+                    self._forwarding = False
+                return True
+
+        event.ignore()
+        return True
+
+
+def install_scroll_wheel_guard(root: QObject | None = None) -> WheelScrollGuard:
+    """Install `WheelScrollGuard` on the active QApplication and any child spinboxes/combos/sliders under `root`."""
+    app = QApplication.instance()
+    guard: WheelScrollGuard | None = getattr(app, "_lora_wheel_scroll_guard", None) if app is not None else None
+    if guard is None:
+        guard = WheelScrollGuard(app if app is not None else root)
+        if app is not None:
+            app.installEventFilter(guard)
+            setattr(app, "_lora_wheel_scroll_guard", guard)
+
+    if isinstance(root, QWidget):
+        for w in root.findChildren(QWidget):
+            if isinstance(w, _WHEEL_PROTECTED_TYPES):
+                w.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+                w.installEventFilter(guard)
+                if isinstance(w, QAbstractSpinBox):
+                    le = w.lineEdit()
+                    if le is not None:
+                        le.installEventFilter(guard)
+    return guard

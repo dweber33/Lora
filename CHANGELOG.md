@@ -2,6 +2,14 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.16.2] — 2026-12-12
+
+### Fixed
+- **Protected Settings Controls Against Accidental Mouse-Wheel Scrolling (`lora_studio/ui/widgets.py`, `app.py`, `main_window.py`, `settings_page.py`, `dataset_builder_dialog.py`):**
+  - Added `WheelScrollGuard` and `install_scroll_wheel_guard()` across the entire application so scrolling up and down Step 3 (**Tuning & Advanced Settings**) — or any other page/dialog — never accidentally modifies hovered spinboxes, dropdowns, or sliders (including hovering over a spinbox's inner text field).
+  - Wheel events over protected controls are forwarded smoothly to the parent `QScrollArea`, so page scrolling never stalls while typing, up/down buttons, keyboard arrows, dropdown menus, and slider dragging continue working normally.
+  - Added GUI regression test `test_scroll_wheel_over_settings_controls_scrolls_page_without_changing_values` in `tests/test_gui_smoke.py` (**98 total tests passing**).
+
 ## [0.16.1] — 2026-12-12
 
 ### Fixed

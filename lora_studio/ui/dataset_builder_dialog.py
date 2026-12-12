@@ -118,7 +118,7 @@ from lora_studio.core.presets import (
 )
 from lora_studio.core.text_dataset import TextExample, save_text_dataset
 from lora_studio.ui.theme import PALETTE
-from lora_studio.ui.widgets import SelectableCard
+from lora_studio.ui.widgets import SelectableCard, install_scroll_wheel_guard
 
 
 @dataclass
@@ -790,6 +790,7 @@ class DatasetBuilderDialog(QDialog):
 
         self._select_goal(self._selected_bp.id)
         self._apply_project_name_defaults()
+        install_scroll_wheel_guard(self)
         if isinstance(resume_session_path, (str, Path)) and str(resume_session_path).strip() and self.resume_session(Path(resume_session_path)):
             self.go_to_stage(2)
         else:

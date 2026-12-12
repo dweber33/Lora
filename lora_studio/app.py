@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QApplication
 from lora_studio import __app_name__
 from lora_studio.ui.main_window import MainWindow
 from lora_studio.ui.theme import STYLESHEET
+from lora_studio.ui.widgets import install_scroll_wheel_guard
 
 
 def _build_app_icon() -> QIcon:
@@ -37,6 +38,7 @@ def main() -> int:
     app.setStyle("Fusion")
     app.setStyleSheet(STYLESHEET)
     app.setWindowIcon(_build_app_icon())
+    install_scroll_wheel_guard(app)
 
     window = MainWindow()
     window.show()

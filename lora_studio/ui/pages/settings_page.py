@@ -31,6 +31,7 @@ from lora_studio.core.system_info import detect_hf_token, save_hf_token, validat
 from lora_studio.ui.edu_widgets import LoRAAnatomyWidget, LRScheduleWidget
 from lora_studio.ui.hf_token_dialog import HFTokenGuideDialog, _TokenVerifyWorker
 from lora_studio.ui.theme import PALETTE
+from lora_studio.ui.widgets import install_scroll_wheel_guard
 
 
 def _explained_block(field_key: str, widget: QWidget, registry: list | None = None) -> QWidget:
@@ -436,6 +437,7 @@ class SettingsPage(QWidget):
         layout.addStretch()
 
         self.refresh_from_config()
+        install_scroll_wheel_guard(self)
 
     def set_learning_depth(self, depth: str) -> None:
         self._learning_depth = depth

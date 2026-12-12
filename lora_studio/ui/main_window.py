@@ -34,6 +34,7 @@ from lora_studio.ui.pages.setup_page import SetupPage
 from lora_studio.ui.pages.test_page import TestLoRAPage
 from lora_studio.ui.pages.train_page import TrainPage
 from lora_studio.ui.theme import PALETTE
+from lora_studio.ui.widgets import install_scroll_wheel_guard
 
 
 class MainWindow(QMainWindow):
@@ -232,6 +233,7 @@ class MainWindow(QMainWindow):
         )
 
         self._refresh_mode_pill()
+        install_scroll_wheel_guard(self)
         self.select_page(0)
 
     def _on_learning_depth_changed(self, depth: str) -> None:
