@@ -219,16 +219,28 @@ class EnvironmentStatus:
     packages: Dict[str, Optional[str]] = field(default_factory=dict)
     cuda_torch_ready: bool = False
 
-    def missing_packages_for(self, modality: Modality, require_qlora: bool = False) -> List[str]:
+    def missing_packages_for(
+        self,
+        modality: Modality,
+        require_qlora: bool = False,
+        require_snac: bool = False,
+    ) -> List[str]:
         required = ["torch", "peft", "transformers", "accelerate", "safetensors"]
         if modality == Modality.IMAGE:
             required.extend(["torchvision", "diffusers"])
         if require_qlora:
             required.append("bitsandbytes")
+        if require_snac:
+            required.append("snac")
         return [pkg for pkg in required if self.packages.get(pkg) is None]
 
-    def ready_for_modality(self, modality: Modality, require_qlora: bool = False) -> bool:
-        return len(self.missing_packages_for(modality, require_qlora=require_qlora)) == 0
+    def ready_for_modality(
+        self,
+        modality: Modality,
+        require_qlora: bool = False,
+        require_snac: bool = False,
+    ) -> bool:
+        return len(self.missing_packages_for(modality, require_qlora=require_qlora, require_snac=require_snac)) == 0
 
     @property
     def ml_packages_installed(self) -> bool:
@@ -312,6 +324,7 @@ def inspect_environment(check_path: Path | None = None, gpu_override: GpuInfo | 
         "soundfile",
         "bitsandbytes",
         "speechbrain",
+        "snac",
     ]
     packages = {pkg: get_package_version(pkg) for pkg in tracked}
     torch_ver = packages.get("torch") or ""

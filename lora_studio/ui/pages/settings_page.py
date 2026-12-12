@@ -399,7 +399,7 @@ class SettingsPage(QWidget):
         self.flip_check.toggled.connect(self._write_back)
         toggles_col.addWidget(self.flip_check)
 
-        self.qlora_check = QCheckBox("Use 4-Bit NF4 Quantization / QLoRA (fits Flux.1 & 7B+ LLMs in 12–16 GB VRAM)")
+        self.qlora_check = QCheckBox("Use 4-Bit NF4 Quantization / QLoRA (fits Flux.1, 7B LLMs && Orpheus 3B in 8–16 GB VRAM)")
         self.qlora_check.setToolTip(FIELD_EXPLANATIONS["use_4bit_qlora"].plain_english)
         self.qlora_check.toggled.connect(self._write_back)
         toggles_col.addWidget(self.qlora_check)
@@ -498,7 +498,8 @@ class SettingsPage(QWidget):
         elif modality == Modality.TEXT:
             extra = f"{self.config.max_seq_length} tokens • {'4-Bit QLoRA' if self.config.use_4bit_qlora else 'LoRA'}"
         else:
-            extra = f"{self.config.sample_rate} Hz • max {self.config.max_audio_seconds}s"
+            q_part = " • 4-Bit QLoRA" if self.config.use_4bit_qlora else ""
+            extra = f"{self.config.sample_rate} Hz • max {self.config.max_audio_seconds}s{q_part}"
         self.preset_summary_label.setText(
             f"<b>Project:</b> {self.config.project_name or '(unnamed)'}  •  "
             f"<b>Preset ({mod_spec.name}):</b> {mspec.short_name} — {pspec.name}<br/>"

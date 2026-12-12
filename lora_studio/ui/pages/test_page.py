@@ -449,9 +449,9 @@ class TestLoRAPage(QWidget):
         bvl = QVBoxLayout(base_v_card)
         bvl.setContentsMargins(16, 14, 16, 14)
         bvl.setSpacing(10)
-        bv_hdr = QLabel("Base Voice (Default SpeechT5)")
-        bv_hdr.setObjectName("SectionTitle")
-        bvl.addWidget(bv_hdr)
+        self.base_voice_hdr = QLabel("Base Voice (Default)")
+        self.base_voice_hdr.setObjectName("SectionTitle")
+        bvl.addWidget(self.base_voice_hdr)
 
         self.base_voice_meta = QLabel("Click 'Speak & Compare' above to synthesize the base reference voice.")
         self.base_voice_meta.setObjectName("MutedText")
@@ -708,9 +708,12 @@ class TestLoRAPage(QWidget):
 
         # Modality-tailored subtitle & metadata line
         if is_tts:
+            is_orpheus = fam == ModelFamily.ORPHEUS_3B
+            base_lbl = "Orpheus 3B ('tara')" if is_orpheus else "SpeechT5"
             self.page_subtitle.setText(
-                "Type any sentence (or click a sample below) and listen to your Trained Voice vs Base SpeechT5 right inside LoRA Studio."
+                f"Type any sentence (or click a sample below) and listen to your Trained Voice vs Base {base_lbl} right inside LoRA Studio."
             )
+            self.base_voice_hdr.setText(f"Base Voice (Default {base_lbl})")
             proj_lbl = eff.get("project_name") or self.config.project_name or "Your Voice"
             self.lora_voice_hdr.setText(f"Your Trained Voice LoRA ({proj_lbl})")
         elif is_whisper:
@@ -874,6 +877,7 @@ class TestLoRAPage(QWidget):
             seed=int(eff.get("seed", self.config.seed)),
             use_4bit=self.use_4bit_check.isChecked(),
             whisper_language=str(eff.get("whisper_language", self.config.whisper_language)),
+            speaker_name=str(eff.get("speaker_name") or self.config.speaker_name),
             greedy=True,
             output_dir=str(out_dir),
             dry_run=self.dry_run_check.isChecked(),
@@ -1103,7 +1107,13 @@ class TestLoRAPage(QWidget):
 
                 if lora_ok:
                     dur_l, sr_l = self.lora_waveform.load_wav(self._last_lora_audio)
-                    emb_note = " • ✓ Saved speaker x-vector loaded" if has_emb else ""
+                    engine = evt.get("engine", "")
+                    if engine == "orpheus_3b":
+                        emb_note = " • ✓ 24 kHz SNAC Studio Codec"
+                    elif has_emb:
+                        emb_note = " • ✓ Saved speaker x-vector loaded"
+                    else:
+                        emb_note = ""
                     self.tts_result_lbl.setText(f"Ready to play • {dur_l:.1f}s • {sr_l / 1000.0:.1f} kHz mono{emb_note}")
                 else:
                     self.lora_waveform.clear("No trained voice generated")
@@ -1113,7 +1123,7 @@ class TestLoRAPage(QWidget):
                     self.base_voice_meta.setText(f"Ready to play • {dur_b:.1f}s • {sr_b / 1000.0:.1f} kHz mono")
                 else:
                     self.base_waveform.clear("Base comparison unchecked")
-                    self.base_voice_meta.setText("Enable 'Compare Base' above to compare against Base SpeechT5.")
+                    self.base_voice_meta.setText("Enable 'Compare Base' above to compare against the Base Voice.")
 
                 self.status_lbl.setText("Done ✓ — Click Play on either card below to listen side-by-side.")
 

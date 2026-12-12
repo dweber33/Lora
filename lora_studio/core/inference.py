@@ -11,6 +11,16 @@ from typing import Any, Dict, List
 
 from PIL import Image, ImageDraw
 
+from lora_studio.core.orpheus_codec import (
+    ORPHEUS_END_OF_SPEECH,
+    ORPHEUS_PAD_TOKEN,
+    ORPHEUS_SAMPLE_RATE,
+    ORPHEUS_SNAC_REPO,
+    build_orpheus_inference_prompt,
+    decode_orpheus_tokens_to_waveform,
+    format_orpheus_prompt_text,
+    normalize_text_for_speecht5,
+)
 from lora_studio.core.presets import Modality, ModelFamily
 from lora_studio.core.trainer import _load_audio_mono, _select_device_and_dtype, emit_event
 
@@ -30,6 +40,7 @@ class InferenceRequest:
     steps: int = 24
     use_4bit: bool = False
     whisper_language: str = "en"
+    speaker_name: str = ""
     greedy: bool = True
     output_dir: str = ""
     dry_run: bool = False
@@ -180,14 +191,15 @@ def _run_dry_inference(req: InferenceRequest) -> int:
         emit_event("infer_result", modality="voice_asr", lora_text=lora_tx, base_text=base_tx)
         return 0
 
+    sr = ORPHEUS_SAMPLE_RATE if req.model_family == ModelFamily.ORPHEUS_3B.value else 16000
     lora_wav = out_dir / "speech_with_lora.wav"
-    _write_dry_run_wav(lora_wav, freq_hz=440.0)
+    _write_dry_run_wav(lora_wav, freq_hz=440.0, sr=sr)
     base_wav_str = ""
     if req.compare_base:
         base_wav = out_dir / "speech_base.wav"
-        _write_dry_run_wav(base_wav, freq_hz=330.0)
+        _write_dry_run_wav(base_wav, freq_hz=330.0, sr=sr)
         base_wav_str = str(base_wav)
-    emit_event("infer_result", modality="voice_tts", lora_audio=str(lora_wav), base_audio=base_wav_str)
+    emit_event("infer_result", modality="voice_tts", lora_audio=str(lora_wav), base_audio=base_wav_str, sample_rate=sr)
     return 0
 
 
@@ -405,6 +417,86 @@ def run_inference(req: InferenceRequest) -> int:
             emit_event("infer_result", modality="voice_asr", lora_text=lora_tx, base_text=base_tx)
             return 0
 
+        if model_family == ModelFamily.ORPHEUS_3B:
+            import soundfile as sf  # type: ignore
+            from snac import SNAC  # type: ignore
+            from transformers import AutoModelForCausalLM, AutoTokenizer
+
+            emit_event("stage", stage="Loading Orpheus 3B + 24 kHz SNAC neural audio codec...")
+            tokenizer = AutoTokenizer.from_pretrained(req.base_model)
+            load_4bit = bool(req.use_4bit and device.type == "cuda")
+            if load_4bit:
+                from transformers import BitsAndBytesConfig
+
+                __import__("bitsandbytes")
+                emit_event("stage", stage="Loading Orpheus 3B in 4-bit NF4 mode...")
+                qcfg = BitsAndBytesConfig(
+                    load_in_4bit=True,
+                    bnb_4bit_quant_type="nf4",
+                    bnb_4bit_use_double_quant=True,
+                    bnb_4bit_compute_dtype=weight_dtype,
+                )
+                base_model = AutoModelForCausalLM.from_pretrained(
+                    req.base_model,
+                    quantization_config=qcfg,
+                    device_map="auto",
+                )
+            else:
+                base_model = AutoModelForCausalLM.from_pretrained(req.base_model, torch_dtype=weight_dtype).to(device)
+
+            snac_model = SNAC.from_pretrained(ORPHEUS_SNAC_REPO).eval().to(device)
+            text_to_speak = req.prompt.strip() or "Hello! This is a quick test of my custom voice trained in LoRA Studio."
+            speaker_label = req.speaker_name.strip()
+
+            def _synth_orpheus(model_obj, spk: str):
+                _reseed_torch(req.seed)
+                prompt_str = format_orpheus_prompt_text(text_to_speak, spk)
+                text_ids = list(tokenizer(prompt_str, add_special_tokens=False).input_ids)
+                prompt_ids = build_orpheus_inference_prompt(text_ids)
+                target_dev = next(model_obj.parameters()).device
+                in_tensor = torch.tensor([prompt_ids], dtype=torch.long, device=target_dev)
+                attn_mask = torch.ones_like(in_tensor)
+                with torch.no_grad():
+                    out_ids = model_obj.generate(
+                        input_ids=in_tensor,
+                        attention_mask=attn_mask,
+                        max_new_tokens=1600,
+                        do_sample=True,
+                        temperature=0.6,
+                        top_p=0.95,
+                        repetition_penalty=1.1,
+                        eos_token_id=ORPHEUS_END_OF_SPEECH,
+                        pad_token_id=ORPHEUS_PAD_TOKEN,
+                    )
+                new_tokens = out_ids[0][len(prompt_ids) :].detach().cpu().tolist()
+                return decode_orpheus_tokens_to_waveform(new_tokens, snac_model, device)
+
+            base_wav_str = ""
+            if req.compare_base:
+                emit_event("stage", stage="Synthesizing Base Orpheus 3B voice (reference speaker 'tara')...")
+                wav_b = _synth_orpheus(base_model, "tara")
+                bp = out_dir / "speech_base.wav"
+                sf.write(str(bp), wav_b, ORPHEUS_SAMPLE_RATE)
+                base_wav_str = str(bp)
+
+            emit_event("stage", stage="Applying Voice LoRA & synthesizing your 24 kHz studio voice...")
+            peft_model = PeftModel.from_pretrained(base_model, str(adapter_dir))
+            if not load_4bit:
+                peft_model = peft_model.to(device)
+            wav_l = _synth_orpheus(peft_model, speaker_label)
+            lp = out_dir / "speech_with_lora.wav"
+            sf.write(str(lp), wav_l, ORPHEUS_SAMPLE_RATE)
+            emit_event(
+                "infer_result",
+                modality="voice_tts",
+                lora_audio=str(lp),
+                base_audio=base_wav_str,
+                has_speaker_embedding=False,
+                sample_rate=ORPHEUS_SAMPLE_RATE,
+                engine="orpheus_3b",
+            )
+            return 0
+
         # SpeechT5 TTS
         import soundfile as sf  # type: ignore
         from transformers import SpeechT5ForTextToSpeech, SpeechT5HifiGan, SpeechT5Processor
@@ -423,7 +515,8 @@ def run_inference(req: InferenceRequest) -> int:
         else:
             speaker_embed = torch.zeros((1, 512), device=device, dtype=base_model.dtype)
 
-        inputs = processor(text=req.prompt.strip() or "Hello from LoRA Studio.", return_tensors="pt").to(device)
+        norm_prompt = normalize_text_for_speecht5(req.prompt.strip() or "Hello from LoRA Studio.")
+        inputs = processor(text=norm_prompt, return_tensors="pt").to(device)
         base_wav_str = ""
         if req.compare_base:
             emit_event("stage", stage="Synthesizing Base SpeechT5 clip...")

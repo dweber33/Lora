@@ -2,6 +2,26 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.12.0] — 2026-12-12
+
+### Added
+- **Orpheus 3B — 24 kHz Studio Neural Voice Cloning (`lora_studio/core/orpheus_codec.py`, `presets.py`, `trainer.py`, `inference.py`, `export_tools.py`):**
+  - Added **Orpheus 3B** (`unsloth/orpheus-3b-0.1-ft` — open model, no Hugging Face token required) as the flagship Voice Cloning model for 10+ GB GPUs (3 presets: Beginner / Balanced / High Quality, ~7.5–9.5 GB VRAM in 4-bit NF4 QLoRA).
+  - Pre-encodes voice clips into 24 kHz 7-codebook **SNAC** neural audio tokens (`hubertsiuzdak/snac_24khz`), unloads SNAC to free VRAM, and trains Orpheus 3B with prompt-masked causal LM loss (`-100` on speaker/text tokens) so every gradient updates speech acoustics, cadence, and timbre.
+  - Integrated real 24 kHz Orpheus SNAC synthesis directly into Step 5's built-in side-by-side Voice Player (comparing Base `'tara'` vs Your Trained Voice LoRA) and added a ready-to-run Orpheus 24 kHz `use_my_voice.py` export script.
+- **Step-by-Step Hugging Face Token Guide (`lora_studio/ui/hf_token_dialog.py`, `system_info.py`):**
+  - Added a guided token dialog showing exact Hugging Face clicks (`Read` token type, gated model license button), live format validation, and online verification against the selected repo.
+- **Step 5 Built-In Voice Evaluation Player (`lora_studio/ui/pages/test_page.py`):**
+  - Added inline waveform visualization, built-in side-by-side Play/Stop controls, Save Clip As, Trained LoRA & Checkpoint pickers, and quick natural test sentence chips.
+
+### Improved
+- **Upgraded SpeechT5 TTS Realism (`lora_studio/core/presets.py`, `trainer.py`, `inference.py`, `orpheus_codec.py`):**
+  - Unlocked feed-forward vocal timbre layers (`fc1`, `fc2`) alongside attention projections in SpeechT5 LoRA target modules.
+  - Fixed SpeechT5 step & warmup budgets (`batch=1, grad_accum=2`, 20/40/60 epochs, 25–40 warmup steps) so 60-clip datasets get ~600–1,800 real optimizer steps instead of stopping after ~128 steps.
+  - Added automatic SpeechT5 text normalization (`normalize_text_for_speecht5`) expanding digits, `$42.50` currency, `%`, `&`, and em-dashes into spoken words so SpeechT5's character vocabulary doesn't drop `<unk>`.
+- **2×2 Voice Model Grid on Step 1 (`lora_studio/ui/pages/setup_page.py`):** Renders the 4 Voice models (`Orpheus 3B`, `SpeechT5 TTS`, `Whisper Small`, `Whisper Medium`) in a balanced 2×2 grid so cards never cramp horizontally.
+- **Expanded Tests:** Added `tests/test_orpheus_voice.py` (**73 tests** covering SNAC 7-codebook round-trip, prompt masking, SpeechT5 text normalization, presets, dry-run training/inference, export, and 4-card UI grid).
+
 ## [0.11.0] — 2026-12-11
 
 ### Added

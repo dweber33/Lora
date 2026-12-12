@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
 
 from lora_studio.core.config import FIELD_EXPLANATIONS, TrainingConfig
 from lora_studio.core.dataset import scan_dataset
-from lora_studio.core.presets import Modality, get_modality_spec, get_model_spec, get_preset_spec
+from lora_studio.core.presets import Modality, ModelFamily, get_modality_spec, get_model_spec, get_preset_spec
 from lora_studio.core.system_info import EnvironmentStatus, GpuInfo, detect_hf_token, inspect_environment, query_gpu_info
 from lora_studio.core.text_dataset import scan_text_dataset
 from lora_studio.core.trainer import parse_event_line
@@ -339,7 +339,9 @@ class TrainPage(QWidget):
         if self._cached_env is None:
             self._cached_env = inspect_environment(gpu_override=self._cached_gpu)
         missing_pkgs = [] if self.config.dry_run else self._cached_env.missing_packages_for(
-            modality, require_qlora=self.config.use_4bit_qlora
+            modality,
+            require_qlora=self.config.use_4bit_qlora,
+            require_snac=(self.config.get_model_family() == ModelFamily.ORPHEUS_3B),
         )
 
         mod_spec = get_modality_spec(modality)

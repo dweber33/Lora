@@ -1,4 +1,4 @@
-"""Tests for guided multi-modal specs, preset matrix (9 models x 3 tiers), and VRAM evaluation."""
+"""Tests for guided multi-modal specs, preset matrix (10 models x 3 tiers), and VRAM evaluation."""
 
 from lora_studio.core.presets import (
     MODALITY_SPECS,
@@ -17,7 +17,7 @@ def test_every_modality_has_models_and_every_preset_combination_is_defined():
     for modality in Modality:
         assert modality in MODALITY_SPECS
         models = get_models_for_modality(modality)
-        assert len(models) == 3
+        assert len(models) >= 3
 
     for model in ModelFamily:
         assert model in MODEL_SPECS

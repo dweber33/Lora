@@ -312,10 +312,44 @@ def export_lora_package(
         )
         copied.append(str(card))
     else:
-        is_tts = config is not None and config.get_model_family() == ModelFamily.SPEECHT5_TTS
+        fam = config.get_model_family() if config is not None else ModelFamily.SPEECHT5_TTS
         base_id = config.base_model if config else "microsoft/speecht5_tts"
         script = export_folder / "use_my_voice.py"
-        if is_tts:
+        if fam == ModelFamily.ORPHEUS_3B:
+            speaker_lbl = (config.speaker_name if config else "") or slug
+            script.write_text(
+                f'"""Quick-start script to speak with your 24 kHz Orpheus 3B Voice LoRA ({slug})."""\n\n'
+                f"from pathlib import Path\n"
+                f"import soundfile as sf\n"
+                f"import torch\n"
+                f"from peft import PeftModel\n"
+                f"from snac import SNAC\n"
+                f"from transformers import AutoModelForCausalLM, AutoTokenizer\n"
+                f"from lora_studio.core.orpheus_codec import (\n"
+                f"    ORPHEUS_END_OF_SPEECH, ORPHEUS_PAD_TOKEN, ORPHEUS_SAMPLE_RATE, ORPHEUS_SNAC_REPO,\n"
+                f"    build_orpheus_inference_prompt, decode_orpheus_tokens_to_waveform, format_orpheus_prompt_text,\n"
+                f")\n\n"
+                f"ADAPTER_DIR = Path(__file__).parent\n"
+                f'device = "cuda" if torch.cuda.is_available() else "cpu"\n'
+                f'tokenizer = AutoTokenizer.from_pretrained("{base_id}")\n'
+                f'base = AutoModelForCausalLM.from_pretrained("{base_id}", torch_dtype=torch.bfloat16).to(device)\n'
+                f"model = PeftModel.from_pretrained(base, ADAPTER_DIR).to(device)\n"
+                f"snac = SNAC.from_pretrained(ORPHEUS_SNAC_REPO).eval().to(device)\n"
+                f'prompt_str = format_orpheus_prompt_text("Hello! This is my custom 24 kHz studio voice.", "{speaker_lbl}")\n'
+                f"prompt_ids = build_orpheus_inference_prompt(tokenizer(prompt_str, add_special_tokens=False).input_ids)\n"
+                f"inp = torch.tensor([prompt_ids], dtype=torch.long, device=device)\n"
+                f"with torch.no_grad():\n"
+                f"    out = model.generate(\n"
+                f"        input_ids=inp, attention_mask=torch.ones_like(inp), max_new_tokens=1600,\n"
+                f"        do_sample=True, temperature=0.6, top_p=0.95, repetition_penalty=1.1,\n"
+                f"        eos_token_id=ORPHEUS_END_OF_SPEECH, pad_token_id=ORPHEUS_PAD_TOKEN,\n"
+                f"    )\n"
+                f"wav = decode_orpheus_tokens_to_waveform(out[0][len(prompt_ids):].cpu().tolist(), snac, device)\n"
+                f'sf.write("sample_output_24k.wav", wav, ORPHEUS_SAMPLE_RATE)\n'
+                f'print("Saved sample_output_24k.wav")\n',
+                encoding="utf-8",
+            )
+        elif fam == ModelFamily.SPEECHT5_TTS:
             script.write_text(
                 f'"""Quick-start script to speak with your trained SpeechT5 LoRA ({slug})."""\n\n'
                 f"import soundfile as sf\n"

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lora-studio"
-version = "0.11.0"
+version = "0.12.0"
 description = "A native, beginner-friendly desktop GUI for training Image, Text (LLM), and Voice LoRAs."
 readme = "README.md"
 license = "MIT"
@@ -31,6 +31,7 @@ ml = [
     "scipy>=1.11.0,<2.0.0",
     "bitsandbytes>=0.44.0,<1.0.0",
     "speechbrain>=1.0.0,<2.0.0",
+    "snac>=1.2.0,<2.0.0",
 ]
 dev = [
     "pytest>=8.0.0",

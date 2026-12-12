@@ -19,6 +19,18 @@ from PIL import Image, ImageDraw, ImageOps
 
 from lora_studio.core.config import TrainingConfig
 from lora_studio.core.dataset import scan_dataset
+from lora_studio.core.orpheus_codec import (
+    ORPHEUS_END_OF_AI,
+    ORPHEUS_END_OF_SPEECH,
+    ORPHEUS_PAD_TOKEN,
+    ORPHEUS_SAMPLE_RATE,
+    ORPHEUS_SNAC_REPO,
+    ORPHEUS_TOKENS_PER_FRAME,
+    build_orpheus_training_sequence,
+    encode_waveform_to_orpheus_tokens,
+    format_orpheus_prompt_text,
+    normalize_text_for_speecht5,
+)
 from lora_studio.core.presets import Modality, ModelFamily, get_model_spec
 from lora_studio.core.text_dataset import TextExample, scan_text_dataset
 from lora_studio.core.voice_dataset import scan_voice_dataset
@@ -485,6 +497,8 @@ def _check_ml_imports(config: TrainingConfig) -> Tuple[bool, List[str]]:
         required.extend(["torchvision", "diffusers"])
     if config.use_4bit_qlora:
         required.append("bitsandbytes")
+    if config.get_model_family() == ModelFamily.ORPHEUS_3B:
+        required.append("snac")
     missing: List[str] = []
     for mod in required:
         try:
@@ -1498,7 +1512,8 @@ def _run_voice_training(
             def __getitem__(self, idx: int):
                 clip = transcribed[idx]
                 wav = _load_audio_mono(clip.audio_path, config.sample_rate, config.max_audio_seconds)
-                enc = processor(text=clip.transcript, audio_target=wav, sampling_rate=config.sample_rate, return_tensors="pt")
+                norm_text = normalize_text_for_speecht5(clip.transcript) or clip.transcript
+                enc = processor(text=norm_text, audio_target=wav, sampling_rate=config.sample_rate, return_tensors="pt")
                 return {"input_ids": enc["input_ids"][0], "labels": enc["labels"][0]}
 
         def _collate_t5(batch):
@@ -1532,6 +1547,150 @@ def _run_voice_training(
             processor.save_pretrained(str(path))
             if (out_dir / "speaker_embedding.pt").exists() and path != out_dir:
                 (path / "speaker_embedding.pt").write_bytes((out_dir / "speaker_embedding.pt").read_bytes())
+
+    elif model_family == ModelFamily.ORPHEUS_3B:
+        from snac import SNAC  # type: ignore
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        emit_event("stage", stage="Pre-encoding voice clips to 24 kHz SNAC audio tokens...")
+        snac_model = SNAC.from_pretrained(ORPHEUS_SNAC_REPO).eval().to(device)
+        encoded_audio: List[Tuple[str, List[int]]] = []
+        skipped_empty = 0
+        for idx, clip in enumerate(transcribed):
+            if _flag_set(cancel_flag):
+                emit_event("cancelled", message="Training cancelled during SNAC audio encoding.")
+                return 0
+            wav_24k = _load_audio_mono(clip.audio_path, ORPHEUS_SAMPLE_RATE, effective_max_sec)
+            audio_tokens = encode_waveform_to_orpheus_tokens(wav_24k, snac_model, device)
+            if len(audio_tokens) < ORPHEUS_TOKENS_PER_FRAME:
+                skipped_empty += 1
+                continue
+            encoded_audio.append((clip.transcript, audio_tokens))
+            if (idx + 1) % 10 == 0 or (idx + 1) == len(transcribed):
+                emit_event("log", message=f"Encoded {idx + 1}/{len(transcribed)} voice clips into 24 kHz SNAC tokens.")
+
+        del snac_model
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+        if not encoded_audio:
+            emit_event("error", message="No audio clips produced valid 24 kHz SNAC tokens. Verify your .wav files contain audible speech.")
+            return 1
+        if skipped_empty:
+            emit_event("log", message=f"Skipped {skipped_empty} near-silent clip(s) with insufficient audio tokens.")
+
+        emit_event("stage", stage=f"Loading {model_spec.short_name} base model...")
+        tokenizer = AutoTokenizer.from_pretrained(config.base_model.strip())
+        if tokenizer.pad_token_id is None:
+            tokenizer.pad_token_id = ORPHEUS_PAD_TOKEN
+
+        use_qlora = bool(config.use_4bit_qlora)
+        if use_qlora:
+            if device.type != "cuda":
+                emit_event(
+                    "error",
+                    message="4-Bit QLoRA requires an NVIDIA CUDA GPU. Turn off 4-Bit QLoRA on Step 3 or enable Dry-Run Mode.",
+                )
+                return 1
+            from peft import prepare_model_for_kbit_training
+            from transformers import BitsAndBytesConfig
+
+            __import__("bitsandbytes")
+            emit_event("log", message="Loading Orpheus 3B in 4-bit NF4 QLoRA mode via bitsandbytes...")
+            qcfg = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_use_double_quant=True,
+                bnb_4bit_compute_dtype=weight_dtype,
+            )
+            base_model = AutoModelForCausalLM.from_pretrained(
+                config.base_model.strip(),
+                quantization_config=qcfg,
+                device_map="auto",
+            )
+            base_model = prepare_model_for_kbit_training(
+                base_model,
+                use_gradient_checkpointing=config.gradient_checkpointing,
+                gradient_checkpointing_kwargs={"use_reentrant": False},
+            )
+        else:
+            base_model = AutoModelForCausalLM.from_pretrained(
+                config.base_model.strip(),
+                torch_dtype=weight_dtype,
+            ).to(device)
+            if config.gradient_checkpointing and hasattr(base_model, "gradient_checkpointing_enable"):
+                base_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+
+        base_model.config.use_cache = False
+        model = get_peft_model(
+            base_model,
+            LoraConfig(
+                r=config.lora_rank,
+                lora_alpha=config.lora_alpha,
+                lora_dropout=0.05,
+                bias="none",
+                task_type="CAUSAL_LM",
+                target_modules=list(model_spec.lora_target_modules),
+            ),
+        )
+
+        max_seq = max(512, int(config.max_seq_length or 2048))
+        speaker_label = (config.speaker_name or config.safe_project_slug()).strip()
+        orpheus_rows: List[Tuple[List[int], List[int]]] = []
+        for transcript, audio_tokens in encoded_audio:
+            prompt_str = format_orpheus_prompt_text(transcript, speaker_label)
+            text_ids = list(tokenizer(prompt_str, add_special_tokens=False).input_ids)
+            in_ids, lbls = build_orpheus_training_sequence(text_ids, audio_tokens)
+            if len(in_ids) > max_seq:
+                # Truncate cleanly at a 7-token SNAC frame boundary, keeping END_OF_SPEECH + END_OF_AI
+                prompt_len = len(in_ids) - len(audio_tokens) - 2
+                avail_audio = max(0, max_seq - prompt_len - 2)
+                avail_audio -= avail_audio % ORPHEUS_TOKENS_PER_FRAME
+                if avail_audio < ORPHEUS_TOKENS_PER_FRAME:
+                    continue
+                in_ids, lbls = build_orpheus_training_sequence(text_ids, audio_tokens[:avail_audio])
+            orpheus_rows.append((in_ids, lbls))
+
+        if not orpheus_rows:
+            emit_event("error", message="All Orpheus training examples exceeded max sequence length. Raise Max Sequence Length or shorten clips.")
+            return 1
+
+        class OrpheusDataset(Dataset):
+            def __len__(self) -> int:
+                return len(orpheus_rows)
+
+            def __getitem__(self, idx: int):
+                ids, lbls = orpheus_rows[idx]
+                return {"input_ids": ids, "labels": lbls}
+
+        def _collate_orpheus(batch):
+            max_l = max(len(b["input_ids"]) for b in batch)
+            in_ids, attn, lbls = [], [], []
+            for b in batch:
+                pad_n = max_l - len(b["input_ids"])
+                in_ids.append(b["input_ids"] + [ORPHEUS_PAD_TOKEN] * pad_n)
+                attn.append([1] * len(b["input_ids"]) + [0] * pad_n)
+                lbls.append(b["labels"] + [-100] * pad_n)
+            return {
+                "input_ids": torch.tensor(in_ids, dtype=torch.long),
+                "attention_mask": torch.tensor(attn, dtype=torch.long),
+                "labels": torch.tensor(lbls, dtype=torch.long),
+            }
+
+        dataloader = DataLoader(OrpheusDataset(), batch_size=config.batch_size, shuffle=True, collate_fn=_collate_orpheus)
+        target_dev = next(model.parameters()).device
+
+        def forward_step(b):
+            return model(
+                input_ids=b["input_ids"].to(target_dev),
+                attention_mask=b["attention_mask"].to(target_dev),
+                labels=b["labels"].to(target_dev),
+            ).loss
+
+        def save_fn(path: Path) -> None:
+            model.save_pretrained(str(path))
+            tokenizer.save_pretrained(str(path))
     else:
         emit_event("error", message=f"Unsupported voice model family: {config.model_family}")
         return 1

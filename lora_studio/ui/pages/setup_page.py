@@ -7,6 +7,7 @@ from typing import Dict
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -165,9 +166,10 @@ class SetupPage(QWidget):
         self.model_heading.setObjectName("SectionTitle")
         layout.addWidget(self.model_heading)
 
-        self.model_row = QHBoxLayout()
-        self.model_row.setSpacing(12)
-        layout.addLayout(self.model_row)
+        self.model_grid = QGridLayout()
+        self.model_grid.setContentsMargins(0, 0, 0, 0)
+        self.model_grid.setSpacing(12)
+        layout.addLayout(self.model_grid)
 
         # 4. Preset section
         preset_heading = QLabel("4. Choose Your Guided Preset")
@@ -287,8 +289,8 @@ class SetupPage(QWidget):
             card.set_details_visible(checked)
 
     def _rebuild_model_cards(self, modality: Modality) -> None:
-        while self.model_row.count():
-            child = self.model_row.takeAt(0)
+        while self.model_grid.count():
+            child = self.model_grid.takeAt(0)
             if child.widget():
                 w = child.widget()
                 w.setParent(None)
@@ -296,8 +298,10 @@ class SetupPage(QWidget):
         self._model_cards.clear()
 
         mod_spec = get_modality_spec(modality)
+        models = get_models_for_modality(modality)
+        cols = 2 if len(models) > 3 else max(1, len(models))
         self.model_heading.setText(f"3. Choose Your {mod_spec.short_name} Base Model")
-        for spec in get_models_for_modality(modality):
+        for idx, spec in enumerate(models):
             card = SelectableCard(
                 key=spec.id.value,
                 title=spec.name,
@@ -310,7 +314,9 @@ class SetupPage(QWidget):
             )
             card.clicked.connect(self._on_model_clicked)
             self._model_cards[spec.id] = card
-            self.model_row.addWidget(card, 1)
+            self.model_grid.addWidget(card, idx // cols, idx % cols)
+        for c in range(3):
+            self.model_grid.setColumnStretch(c, 1 if c < cols else 0)
         self._rendered_modality = modality
 
     def _on_modality_clicked(self, key: str) -> None:
@@ -364,7 +370,7 @@ class SetupPage(QWidget):
             elif current_mod == Modality.TEXT:
                 extra = f"{hp.max_seq_length} tok" + (" • QLoRA" if hp.use_4bit_qlora else "")
             else:
-                extra = f"{hp.sample_rate // 1000} kHz"
+                extra = f"{hp.sample_rate // 1000} kHz" + (" • 4-bit QLoRA" if hp.use_4bit_qlora else "")
             card.set_footer(
                 f"Rank {hp.lora_rank} • LR {hp.learning_rate:.0e} • {hp.epochs} ep • {extra} • "
                 f"~{hp.estimated_vram_gb:.1f} GB VRAM • {hp.estimated_time_hint}"
@@ -398,7 +404,8 @@ class SetupPage(QWidget):
             detail_part = f"Max Length {self.config.max_seq_length} tokens, {qlora_lbl}"
             self.next_btn.setText("Next: Prepare Your Text Dataset →")
         else:
-            detail_part = f"Sample Rate {self.config.sample_rate} Hz, Max Clip {self.config.max_audio_seconds}s"
+            q_note = ", 4-Bit QLoRA ON" if self.config.use_4bit_qlora else ""
+            detail_part = f"Sample Rate {self.config.sample_rate} Hz, Max Clip {self.config.max_audio_seconds}s{q_note}"
             self.next_btn.setText("Next: Prepare Your Voice Clips →")
 
         self.preset_breakdown.setText(

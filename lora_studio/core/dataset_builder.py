@@ -895,13 +895,13 @@ GOAL_BLUEPRINTS: Dict[str, GoalBlueprint] = {
     "voice_tts": GoalBlueprint(
         id="voice_tts",
         modality=Modality.VOICE,
-        title="Custom Speaking Voice (SpeechT5 TTS)",
+        title="Custom Speaking Voice (Orpheus 3B / SpeechT5)",
         badge="50–80 clips",
-        summary="Build a clean studio dataset to fine-tune a reusable neural speaking voice using our built-in phonetic script, live level meter, and 1-click recorder.",
+        summary="Build a clean studio dataset to clone a lifelike 24 kHz neural voice with Orpheus 3B (or lightweight SpeechT5) using our built-in phonetic script, live meter, and 1-click recorder.",
         ideal_count_label="60–80 studio clips across all 5 phonetic categories (4–10s each, ~8–15 min total)",
         min_recommended=30,
         ideal_recommended=60,
-        recommended_model=ModelFamily.SPEECHT5_TTS,
+        recommended_model=ModelFamily.ORPHEUS_3B,
         recommended_preset=QualityPreset.BALANCED,
         shot_categories=_voice_shot_categories(
             {
@@ -921,7 +921,7 @@ GOAL_BLUEPRINTS: Dict[str, GoalBlueprint] = {
             "A complete 80-line phonetically balanced script and built-in studio recorder are ready in Stage 3 — press Spacebar to record, play back, or re-record any line.",
             "Audio cleanliness beats everything: watch the live meter before recording and eliminate fans, AC hum, echo, and desk bumps.",
             "LoRA Studio automatically saves every take as mono 16-bit PCM WAV at your mic's native sample rate (zero lossy downsampling) with optional silence trimming (>0.25s) and -18 dBFS RMS average-loudness matching.",
-            "Install 'speechbrain' via Learn & Setup so SpeechT5 extracts your real speaker x-vector embedding alongside your trained LoRA.",
+            "For the most natural, human-sounding voice on 10+ GB GPUs, train on Orpheus 3B (24 kHz SNAC). For 6–8 GB GPUs, SpeechT5 TTS extracts your SpeechBrain x-vector alongside the LoRA.",
         ),
         dos=(
             "Use Stage 3's Play Back button on your first 2 takes to check for echo or mouth clicks.",

@@ -23,9 +23,10 @@ class ModelFamily(str, Enum):
     LLAMA32_3B = "llama32_3b"
     QWEN25_7B = "qwen25_7b"
     # Voice / Audio models (real audio-grounded models only)
+    ORPHEUS_3B = "orpheus_3b"
+    SPEECHT5_TTS = "speecht5_tts"
     WHISPER_SMALL = "whisper_small"
     WHISPER_MEDIUM = "whisper_medium"
-    SPEECHT5_TTS = "speecht5_tts"
 
 
 class QualityPreset(str, Enum):
@@ -123,9 +124,9 @@ MODALITY_SPECS: Dict[Modality, ModalitySpec] = {
         id=Modality.VOICE,
         name="Voice / Audio LoRA",
         short_name="Voice / Audio",
-        tagline="Adapt Whisper to your voice/accent or fine-tune a SpeechT5 neural voice.",
+        tagline="Clone a realistic 24 kHz studio voice (Orpheus 3B), train SpeechT5 TTS, or adapt Whisper ASR.",
         dataset_hint="Folder of short 3–15s .wav clips + matching transcripts (.txt or metadata.csv)",
-        output_hint="PEFT Audio/Voice LoRA adapter + saved speaker embedding (TTS)",
+        output_hint="PEFT Voice/Audio LoRA adapter (24 kHz Orpheus SNAC, SpeechT5, or Whisper)",
         accent_hex="#8B5CF6",
     ),
 }
@@ -253,6 +254,50 @@ MODEL_SPECS: Dict[ModelFamily, ModelSpec] = {
         supports_qlora=True,
     ),
     # --- VOICE / AUDIO MODELS ---
+    ModelFamily.ORPHEUS_3B: ModelSpec(
+        id=ModelFamily.ORPHEUS_3B,
+        modality=Modality.VOICE,
+        name="Orpheus 3B (Studio Voice Cloning)",
+        short_name="Orpheus 3B",
+        default_repo_id="unsloth/orpheus-3b-0.1-ft",
+        badge_meta="24 kHz • 8+ GB VRAM • Best Realism",
+        resolution=0,
+        max_seq_length=2048,
+        sample_rate=24000,
+        min_vram_gb=8.0,
+        recommended_vram_gb=12.0,
+        summary="Human-grade 24 kHz neural voice cloning with natural cadence, breath, and emotion (no HF token needed).",
+        best_for="Realistic custom speaking voices, narration, podcasts, and lifelike voice clones from 30–80 clean clips.",
+        beginner_note=(
+            "Encodes your .wav clips into 24 kHz SNAC neural audio tokens and fine-tunes Llama-3B Orpheus in 4-bit QLoRA "
+            "(~8–10 GB VRAM). Far more natural and expressive than SpeechT5!"
+        ),
+        default_precision="bf16",
+        lora_target_modules=("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"),
+        supports_qlora=True,
+        requires_hf_token=False,
+    ),
+    ModelFamily.SPEECHT5_TTS: ModelSpec(
+        id=ModelFamily.SPEECHT5_TTS,
+        modality=Modality.VOICE,
+        name="SpeechT5 (Lightweight TTS)",
+        short_name="SpeechT5 TTS",
+        default_repo_id="microsoft/speecht5_tts",
+        badge_meta="16 kHz • 6+ GB VRAM • Fast",
+        resolution=0,
+        max_seq_length=256,
+        sample_rate=16000,
+        min_vram_gb=6.0,
+        recommended_vram_gb=8.0,
+        summary="Compact 16 kHz text-to-speech model for smaller GPUs or ultra-fast voice experiments.",
+        best_for="Low-VRAM GPUs (6–8 GB) or quick TTS tests. For maximum voice realism, pick Orpheus 3B instead.",
+        beginner_note=(
+            "Unlocks attention + feed-forward vocal timbre layers (fc1/fc2), normalizes numbers/currency, and saves "
+            "a SpeechBrain x-vector speaker_embedding.pt right alongside your LoRA."
+        ),
+        default_precision="fp32",
+        lora_target_modules=("q_proj", "k_proj", "v_proj", "out_proj", "fc1", "fc2"),
+    ),
     ModelFamily.WHISPER_SMALL: ModelSpec(
         id=ModelFamily.WHISPER_SMALL,
         modality=Modality.VOICE,
@@ -288,27 +333,6 @@ MODEL_SPECS: Dict[ModelFamily, ModelSpec] = {
         beginner_note="Noticeably stronger accuracy than Whisper Small while still fitting easily on 12–16 GB GPUs.",
         default_precision="bf16",
         lora_target_modules=("q_proj", "v_proj"),
-    ),
-    ModelFamily.SPEECHT5_TTS: ModelSpec(
-        id=ModelFamily.SPEECHT5_TTS,
-        modality=Modality.VOICE,
-        name="SpeechT5 (Neural Voice TTS)",
-        short_name="SpeechT5 TTS",
-        default_repo_id="microsoft/speecht5_tts",
-        badge_meta="16 kHz • 6+ GB VRAM",
-        resolution=0,
-        max_seq_length=256,
-        sample_rate=16000,
-        min_vram_gb=6.0,
-        recommended_vram_gb=8.0,
-        summary="Lightweight open-source text-to-speech model with saved speaker voice embedding.",
-        best_for="Training a reusable speaking voice cleanly on consumer GPUs.",
-        beginner_note=(
-            "Extracts (via SpeechBrain x-vector when installed, or deterministic acoustic embedding) and saves "
-            "speaker_embedding.pt right alongside your LoRA so you can reuse the exact voice later."
-        ),
-        default_precision="fp32",
-        lora_target_modules=("q_proj", "k_proj", "v_proj", "out_proj"),
     ),
 }
 
@@ -376,9 +400,10 @@ PRESET_SPECS: Dict[QualityPreset, PresetSpec] = {
             ModelFamily.LLAMA32_3B: _hp(rank=8, alpha=16, lr=2e-4, epochs=3, batch=1, accum=4, sched="cosine", warmup=15, prec="bf16", grad_ckpt=True, seq=512, qlora=False, save_every=1, vram=9.5, time_hint="~3-8 min (200 rows)"),
             ModelFamily.QWEN25_7B: _hp(rank=8, alpha=16, lr=1.5e-4, epochs=2, batch=1, accum=4, sched="cosine", warmup=15, prec="bf16", grad_ckpt=True, seq=512, qlora=True, save_every=1, vram=10.5, time_hint="~6-12 min (4-bit QLoRA)"),
             # Voice / Audio
+            ModelFamily.ORPHEUS_3B: _hp(rank=16, alpha=32, lr=2e-4, epochs=3, batch=1, accum=4, sched="cosine", warmup=10, prec="bf16", grad_ckpt=True, seq=2048, sr=24000, qlora=True, save_every=1, vram=7.5, time_hint="~5-10 min (60 clips)"),
+            ModelFamily.SPEECHT5_TTS: _hp(rank=16, alpha=32, lr=2e-4, epochs=20, batch=1, accum=2, sched="cosine", warmup=25, prec="fp32", grad_ckpt=False, sr=16000, save_every=5, vram=5.5, time_hint="~4-8 min (60 clips)"),
             ModelFamily.WHISPER_SMALL: _hp(rank=8, alpha=16, lr=5e-4, epochs=4, batch=2, accum=2, sched="cosine", warmup=15, prec="bf16", grad_ckpt=False, sr=16000, save_every=2, vram=4.5, time_hint="~3-6 min (50 clips)"),
             ModelFamily.WHISPER_MEDIUM: _hp(rank=8, alpha=16, lr=3e-4, epochs=4, batch=1, accum=4, sched="cosine", warmup=15, prec="bf16", grad_ckpt=True, sr=16000, save_every=2, vram=8.5, time_hint="~6-12 min (50 clips)"),
-            ModelFamily.SPEECHT5_TTS: _hp(rank=8, alpha=16, lr=2e-4, epochs=5, batch=2, accum=2, sched="cosine", warmup=20, prec="fp32", grad_ckpt=False, sr=16000, save_every=2, vram=5.5, time_hint="~5-10 min (50 clips)"),
         },
     ),
     QualityPreset.BALANCED: PresetSpec(
@@ -402,9 +427,10 @@ PRESET_SPECS: Dict[QualityPreset, PresetSpec] = {
             ModelFamily.LLAMA32_3B: _hp(rank=16, alpha=32, lr=1.5e-4, epochs=4, batch=1, accum=8, sched="cosine", warmup=30, prec="bf16", grad_ckpt=True, seq=1024, qlora=False, save_every=1, vram=11.0, time_hint="~8-18 min (500 rows)"),
             ModelFamily.QWEN25_7B: _hp(rank=16, alpha=32, lr=1e-4, epochs=3, batch=1, accum=8, sched="cosine", warmup=30, prec="bf16", grad_ckpt=True, seq=1024, qlora=True, save_every=1, vram=12.5, time_hint="~15-30 min (4-bit QLoRA)"),
             # Voice / Audio
+            ModelFamily.ORPHEUS_3B: _hp(rank=32, alpha=64, lr=1.5e-4, epochs=5, batch=1, accum=4, sched="cosine", warmup=15, prec="bf16", grad_ckpt=True, seq=2048, sr=24000, qlora=True, save_every=1, vram=8.5, time_hint="~10-18 min (60 clips)"),
+            ModelFamily.SPEECHT5_TTS: _hp(rank=24, alpha=48, lr=1.5e-4, epochs=40, batch=1, accum=2, sched="cosine", warmup=30, prec="fp32", grad_ckpt=False, sr=16000, save_every=10, vram=6.0, time_hint="~8-15 min (60 clips)"),
             ModelFamily.WHISPER_SMALL: _hp(rank=16, alpha=32, lr=3e-4, epochs=6, batch=2, accum=4, sched="cosine", warmup=30, prec="bf16", grad_ckpt=False, sr=16000, save_every=2, vram=5.5, time_hint="~6-12 min (100 clips)"),
             ModelFamily.WHISPER_MEDIUM: _hp(rank=16, alpha=32, lr=2e-4, epochs=6, batch=1, accum=8, sched="cosine", warmup=30, prec="bf16", grad_ckpt=True, sr=16000, save_every=2, vram=10.5, time_hint="~12-22 min (100 clips)"),
-            ModelFamily.SPEECHT5_TTS: _hp(rank=16, alpha=32, lr=1.5e-4, epochs=10, batch=2, accum=4, sched="cosine", warmup=40, prec="fp32", grad_ckpt=False, sr=16000, save_every=2, vram=6.5, time_hint="~12-22 min (100 clips)"),
         },
     ),
     QualityPreset.HIGH_QUALITY: PresetSpec(
@@ -428,9 +454,10 @@ PRESET_SPECS: Dict[QualityPreset, PresetSpec] = {
             ModelFamily.LLAMA32_3B: _hp(rank=32, alpha=64, lr=8e-5, epochs=5, batch=1, accum=8, sched="cosine", warmup=50, prec="bf16", grad_ckpt=True, seq=2048, qlora=False, save_every=1, vram=13.5, time_hint="~20-40 min (1k rows)"),
             ModelFamily.QWEN25_7B: _hp(rank=32, alpha=64, lr=6e-5, epochs=4, batch=1, accum=8, sched="cosine", warmup=50, prec="bf16", grad_ckpt=True, seq=2048, qlora=True, save_every=1, vram=14.5, time_hint="~35-65 min (4-bit QLoRA)"),
             # Voice / Audio
+            ModelFamily.ORPHEUS_3B: _hp(rank=64, alpha=64, lr=1e-4, epochs=8, batch=1, accum=4, sched="cosine", warmup=20, prec="bf16", grad_ckpt=True, seq=2048, sr=24000, qlora=True, save_every=2, vram=9.5, time_hint="~18-30 min (60 clips)"),
+            ModelFamily.SPEECHT5_TTS: _hp(rank=32, alpha=64, lr=1e-4, epochs=60, batch=1, accum=2, sched="cosine", warmup=40, prec="fp32", grad_ckpt=False, sr=16000, save_every=15, vram=6.5, time_hint="~12-22 min (60 clips)"),
             ModelFamily.WHISPER_SMALL: _hp(rank=32, alpha=64, lr=1.5e-4, epochs=10, batch=2, accum=4, sched="cosine", warmup=50, prec="bf16", grad_ckpt=False, sr=16000, save_every=2, vram=6.5, time_hint="~15-25 min (200 clips)"),
             ModelFamily.WHISPER_MEDIUM: _hp(rank=32, alpha=64, lr=1e-4, epochs=10, batch=1, accum=8, sched="cosine", warmup=50, prec="bf16", grad_ckpt=True, sr=16000, save_every=2, vram=12.5, time_hint="~25-45 min (200 clips)"),
-            ModelFamily.SPEECHT5_TTS: _hp(rank=32, alpha=64, lr=8e-5, epochs=16, batch=2, accum=4, sched="cosine", warmup=60, prec="fp32", grad_ckpt=False, sr=16000, save_every=4, vram=7.5, time_hint="~25-45 min (200 clips)"),
         },
     ),
 }
@@ -449,7 +476,7 @@ def default_model_for_modality(modality: Modality, gpu_vram_gb: float = 0.0) -> 
         return ModelFamily.SDXL if gpu_vram_gb >= 12.0 else ModelFamily.SD15
     if modality == Modality.TEXT:
         return ModelFamily.QWEN25_3B
-    return ModelFamily.WHISPER_SMALL
+    return ModelFamily.ORPHEUS_3B if gpu_vram_gb >= 10.0 else ModelFamily.SPEECHT5_TTS
 
 
 def get_model_spec(model: ModelFamily) -> ModelSpec:
@@ -476,6 +503,8 @@ def estimate_effective_vram_gb(
         return max(24.0, hp.estimated_vram_gb + 12.5)
     if model == ModelFamily.QWEN25_7B and not use_4bit_qlora:
         return max(18.0, hp.estimated_vram_gb + 7.5)
+    if model == ModelFamily.ORPHEUS_3B and not use_4bit_qlora:
+        return max(12.0, hp.estimated_vram_gb + 4.5)
     if model in (ModelFamily.QWEN25_3B, ModelFamily.LLAMA32_3B) and use_4bit_qlora:
         return max(6.0, hp.estimated_vram_gb - 3.0)
     return hp.estimated_vram_gb

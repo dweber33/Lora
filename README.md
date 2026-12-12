@@ -25,14 +25,14 @@ LoRA Studio replaces cryptic command-line scripts and scattered config files wit
 | :--- | :--- | :--- | :--- |
 | **Image LoRA** | Stable Diffusion 1.5, SDXL 1.0, Flux.1 | Folder of photos + `.txt` captions | `.safetensors` for ComfyUI, A1111, Forge, Diffusers |
 | **Text / LLM LoRA** | Qwen 2.5 (3B / 7B QLoRA), Llama 3.2 (3B) | `.jsonl`, `.json`, or `.csv` Prompt → Response pairs | PEFT LoRA adapter (`adapter_model.safetensors`) for Transformers, vLLM, Ollama, LM Studio |
-| **Voice / Audio LoRA** | Whisper Small, Whisper Medium, SpeechT5 TTS | Folder of short `.wav`/`.flac`/`.mp3` clips + `.txt` or `metadata.csv` | PEFT Voice/Audio adapter + saved `speaker_embedding.pt` (TTS) |
+| **Voice / Audio LoRA** | Orpheus 3B (24 kHz Studio Voice), SpeechT5 TTS, Whisper Small, Whisper Medium | Folder of short `.wav`/`.flac`/`.mp3` clips + `.txt` or `metadata.csv` | PEFT Voice/Audio adapter (24 kHz Orpheus SNAC, SpeechT5 + `speaker_embedding.pt`, or Whisper) |
 
 ---
 
 ## Highlights
 
 - **Native Desktop GUI (PySide6 / Qt 6)** — Fast startup, zero browser tabs, native file dialogs, and drag-and-drop folders.
-- **27 Guided Presets (9 Models × 3 Tiers)** — Pick **Beginner (Fast & Safe)**, **Balanced**, or **High Quality** for any Image, Text, or Voice model.
+- **30 Guided Presets (10 Models × 3 Tiers)** — Pick **Beginner (Fast & Safe)**, **Balanced**, or **High Quality** for any Image, Text, or Voice model — including **Orpheus 3B** (24 kHz SNAC studio-grade voice cloning in 4-bit QLoRA with zero HF token required).
 - **Automatic GPU & VRAM Fit Check** — Reads your NVIDIA GPU telemetry (e.g., RTX 5070 Ti 16 GB) and checks whether your chosen recipe fits comfortably in VRAM.
 - **✨ Guided Dataset Builder (Novice Coach)** — Click **✨ Guided Dataset Builder** on Step 2 to pick your goal (*Person/Face*, *Pet*, *Product/Object*, *Art Style*, *Writing Voice*, *Domain Q&A*, *Structured Assistant*, *Whisper Dictation*, or *SpeechT5 Voice*), follow a concrete **Shot-by-Shot Guide**, **Golden Rules of Captioning & Variety**, and **Good vs. Weak Caption** examples (while keeping your Step 1 model selection intact), then prepare your dataset:
   - **Interactive Per-Photo Coach (Images):** Step through imported photos one by one with a live **Coverage Progress** bar (Close-ups / Waist-up / Full-body / Side Profile), assign per-photo shot categories, build unique captions with clickable chips + unedited fallback, preview the live **square crop overlay** with **Top-Weighted (Portraits) / Center / Bottom** alignment so heads never get cut off, and catch blurry, dark, low-res (`<768px`), duplicate, or tall-portrait photos automatically.
