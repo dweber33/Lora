@@ -2,6 +2,17 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.18.0] — 2026-12-12
+
+### Added
+- **Microphone Native Sample-Rate Visibility, Capture Rate Control & Pop-Out Mic Guide (`lora_studio/ui/mic_guide_dialog.py`, `dataset_builder_dialog.py`, `guide_page.py`, `voice_dataset.py`):**
+  - **True Native Rate in Mic Picker:** Each microphone now shows its real hardware sample rate from `device.preferredFormat()` right in the dropdown (e.g., `Headset Microphone (Jabra Evolve2 55) — 48.0 kHz` vs. `Headset (Jabra Evolve2 55 Dweb) — 16.0 kHz`).
+  - **Capture Rate Picker (`Auto (Native)` + supported rates):** Defaults to the mic's true native rate so 16 kHz Bluetooth headsets are never silently software-upsampled to 48 kHz; manually selecting a rate above native clearly labels it `(upsampled from 16.0 kHz — no extra highs added)`.
+  - **Live Color-Coded Mic Quality Badge:** Green (`✓ 48.0 kHz Native — Studio HD`) for >= 24 kHz mics, or Amber (`▲ 16.0 kHz Native — Headset/Bluetooth Cap`) with inline USB-cable guidance for 16 kHz Bluetooth headsets, plus exact per-clip sample rates in the clip list & status bar.
+  - **Mixed Sample-Rate Readiness Check:** `scan_voice_dataset()` gently flags datasets containing mixed sample rates (e.g. `16.0 kHz + 48.0 kHz mixed`) in the Voice Dataset Readiness Checklist.
+  - **Pop-Out `🎙 Mic & Recording Guide` (`? Mic Help` & `Learn & Setup`):** Shows a Live Hardware Diagnostic card (device, native rate, active rate, channels, bit format, Whisper 16 kHz & Orpheus 24 kHz compatibility badges) plus 4 plain-English guides on kHz/Bluetooth vs. USB, mic distance & voice consistency, silence padding & expressive tags, and Windows Sound Settings.
+  - Added `tests/test_mic_quality_and_guide.py` (**103 total tests passing**).
+
 ## [0.17.0] — 2026-12-12
 
 ### Added

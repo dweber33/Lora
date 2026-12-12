@@ -23,6 +23,7 @@ from lora_studio.core.concept_library import list_concepts
 from lora_studio.core.dependencies import CUDA_TORCH_INDEX_URL, ML_CORE_PACKAGES, TORCH_PACKAGES
 from lora_studio.core.system_info import inspect_environment
 from lora_studio.ui.edu_widgets import ConceptCard, DepthSwitchBar
+from lora_studio.ui.mic_guide_dialog import MicGuideDialog
 from lora_studio.ui.theme import PALETTE
 
 
@@ -117,6 +118,14 @@ class GuidePage(QWidget):
         refresh_btn.setObjectName("SecondaryButton")
         refresh_btn.clicked.connect(self.refresh_status)
         top_row.addWidget(refresh_btn)
+
+        self.mic_guide_btn = QPushButton("🎙 Mic & Recording Guide")
+        self.mic_guide_btn.setObjectName("SecondaryButton")
+        self.mic_guide_btn.setToolTip(
+            "Inspect your microphone's true hardware sample rate (16 kHz Bluetooth vs. 48 kHz wired USB) and read plain-English recording tips."
+        )
+        self.mic_guide_btn.clicked.connect(self._open_mic_guide)
+        top_row.addWidget(self.mic_guide_btn)
 
         self.install_btn = QPushButton("Install / Update GPU Training Engine")
         self.install_btn.setObjectName("PrimaryButton")
@@ -216,6 +225,10 @@ class GuidePage(QWidget):
         self.guide_depth_switch.set_depth(depth, emit_signal=False)
         for card in self._concept_cards:
             card.set_depth(depth)
+
+    def _open_mic_guide(self) -> None:
+        dlg = MicGuideDialog(parent=self)
+        dlg.exec()
 
     def refresh_status(self) -> None:
         env = inspect_environment()

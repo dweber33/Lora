@@ -117,6 +117,13 @@ from lora_studio.core.presets import (
     get_preset_spec,
 )
 from lora_studio.core.text_dataset import TextExample, save_text_dataset
+from lora_studio.ui.mic_guide_dialog import (
+    MicGuideDialog,
+    MicHardwareProfile,
+    format_mic_dropdown_label,
+    format_mic_quality_badge,
+    inspect_audio_input_device,
+)
 from lora_studio.ui.theme import PALETTE
 from lora_studio.ui.widgets import SelectableCard, install_scroll_wheel_guard
 
@@ -355,6 +362,7 @@ class VoiceAudioController(QObject):
         self._active_sample_rate: int = 16000
         self._active_channels: int = 1
         self._active_sample_fmt: str = "int16"
+        self._preferred_capture_rate: Optional[int] = None
         self._monitoring: bool = False
         self._recording: bool = False
         self._playing: bool = False
@@ -394,8 +402,12 @@ class VoiceAudioController(QObject):
             return "uint8"
         return "int16"
 
-    def _choose_input_format(self, device: Any) -> Any:
-        """Select the mic's native sample rate (preferring >=24 kHz studio rates; only falling back to 16 kHz)."""
+    def set_preferred_capture_rate(self, sample_rate: Optional[int]) -> None:
+        """Set manual capture rate override (Hz), or None for Auto (Native)."""
+        self._preferred_capture_rate = int(sample_rate) if (sample_rate is not None and int(sample_rate) > 0) else None
+
+    def _choose_input_format(self, device: Any, preferred_rate: Optional[int] = None) -> Any:
+        """Select the mic's true native rate (or explicit user rate) without silently upsampling 16 kHz headsets."""
 
         def _make_mono_int16(rate: int) -> Any:
             f = QAudioFormat()
@@ -403,6 +415,8 @@ class VoiceAudioController(QObject):
             f.setChannelCount(1)
             f.setSampleFormat(QAudioFormat.SampleFormat.Int16)
             return f
+
+        req_rate = preferred_rate if preferred_rate is not None else self._preferred_capture_rate
 
         try:
             if device is not None:
@@ -412,32 +426,30 @@ class VoiceAudioController(QObject):
                 pref_sf = pref.sampleFormat() if pref is not None else QAudioFormat.SampleFormat.Unknown
                 pref_valid = pref_rate >= 8000 and pref_ch >= 1 and pref_sf != QAudioFormat.SampleFormat.Unknown
 
-                # 1. Prefer the microphone's true native rate when it is >= 24 kHz (ideal for Orpheus 24 kHz SNAC)
-                if pref_valid and pref_rate >= 24000:
+                # 1. Explicit user-chosen capture rate from Capture Rate dropdown
+                if req_rate is not None and int(req_rate) > 0:
+                    manual_sr = int(req_rate)
+                    cand_mono = _make_mono_int16(manual_sr)
+                    if device.isFormatSupported(cand_mono):
+                        return cand_mono
+                    if pref_valid and manual_sr == pref_rate and device.isFormatSupported(pref):
+                        return pref
+
+                # 2. Auto (Native): ALWAYS honor the mic's true preferredFormat() sample rate when valid
+                #    (keeps 48 kHz USB mics at 48 kHz AND never silently software-upsamples 16 kHz Bluetooth mics!)
+                if pref_valid:
                     mono_native = _make_mono_int16(pref_rate)
                     if device.isFormatSupported(mono_native):
                         return mono_native
                     if device.isFormatSupported(pref):
                         return pref
 
-                # 2. Try standard studio mono Int16 rates in descending order (never silently downsampling to 16 kHz)
-                for rate in (48000, 44100, 24000):
+                # 3. Fallback when preferredFormat() is unavailable: try studio rates descending before 16 kHz
+                for rate in (48000, 44100, 24000, 16000):
                     cand = _make_mono_int16(rate)
                     if device.isFormatSupported(cand):
                         return cand
 
-                # 3. Use device.preferredFormat() even if < 24 kHz (e.g. a 16 kHz-only Bluetooth headset)
-                if pref_valid:
-                    mono_pref = _make_mono_int16(pref_rate)
-                    if device.isFormatSupported(mono_pref):
-                        return mono_pref
-                    if device.isFormatSupported(pref):
-                        return pref
-
-                # 4. Final fallback: 16 kHz mono Int16 if nothing higher is supported
-                fb16 = _make_mono_int16(16000)
-                if device.isFormatSupported(fb16):
-                    return fb16
                 if pref is not None and pref_rate > 0:
                     return pref
         except Exception:
@@ -1529,19 +1541,44 @@ class DatasetBuilderDialog(QDialog):
         self.tp_open_btn.clicked.connect(self._open_voice_folder)
         grid.addWidget(self.tp_open_btn, 1, 6)
 
-        # Row 2 inside config card: Microphone selector + audio processing checkboxes
+        # Row 2 inside config card: Microphone picker + Capture Rate + Refresh/Help + Audio options
         grid.addWidget(QLabel("Microphone:"), 2, 0)
+        mic_row = QHBoxLayout()
+        mic_row.setSpacing(6)
         self.v_mic_combo = QComboBox()
-        self.v_mic_combo.setMinimumWidth(210)
+        self.v_mic_combo.setMinimumWidth(220)
         self.v_mic_combo.currentIndexChanged.connect(self._on_mic_selection_changed)
-        grid.addWidget(self.v_mic_combo, 2, 1, 1, 2)
+        mic_row.addWidget(self.v_mic_combo, 2)
 
+        rate_lbl = QLabel("Capture Rate:")
+        rate_lbl.setStyleSheet("font-size: 11px; color: #94A3B8; background: transparent;")
+        mic_row.addWidget(rate_lbl)
+        self.v_capture_rate_combo = QComboBox()
+        self.v_capture_rate_combo.setMinimumWidth(145)
+        self.v_capture_rate_combo.setToolTip(
+            "Defaults to Auto (Native) so your microphone records at its true hardware sample rate "
+            "without silent downsampling or misleading software upsampling."
+        )
+        self.v_capture_rate_combo.currentIndexChanged.connect(self._on_capture_rate_changed)
+        mic_row.addWidget(self.v_capture_rate_combo, 1)
+        grid.addLayout(mic_row, 2, 1, 1, 2)
+
+        mic_btns = QHBoxLayout()
+        mic_btns.setSpacing(5)
         self.v_refresh_mics_btn = QPushButton("↻ Mics")
         self.v_refresh_mics_btn.setObjectName("SecondaryButton")
-        self.v_refresh_mics_btn.setFixedWidth(74)
+        self.v_refresh_mics_btn.setFixedWidth(68)
         self.v_refresh_mics_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.v_refresh_mics_btn.clicked.connect(self._refresh_mic_devices)
-        grid.addWidget(self.v_refresh_mics_btn, 2, 3)
+        mic_btns.addWidget(self.v_refresh_mics_btn)
+
+        self.v_mic_help_btn = QPushButton("? Mic Help")
+        self.v_mic_help_btn.setObjectName("SecondaryButton")
+        self.v_mic_help_btn.setToolTip("Open the live Mic & Recording Guide (hardware kHz check, Bluetooth vs. USB, distance, and tags)")
+        self.v_mic_help_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.v_mic_help_btn.clicked.connect(self._open_mic_guide_dialog)
+        mic_btns.addWidget(self.v_mic_help_btn)
+        grid.addLayout(mic_btns, 2, 3)
 
         audio_opts = QHBoxLayout()
         audio_opts.setSpacing(10)
@@ -1571,6 +1608,22 @@ class DatasetBuilderDialog(QDialog):
         self.v_import_script_btn.clicked.connect(self._on_import_custom_script_clicked)
         audio_opts.addWidget(self.v_import_script_btn)
         grid.addLayout(audio_opts, 2, 4, 1, 3)
+
+        # Row 3 inside config card: Prominent Live Mic Quality Badge + Plain-English Inline Note
+        qual_row = QHBoxLayout()
+        qual_row.setSpacing(10)
+        self.v_mic_quality_badge = QLabel("No Microphone")
+        self.v_mic_quality_badge.setStyleSheet(
+            "background-color: rgba(51, 65, 85, 95); color: #CBD5E1; border: 1px solid #475569; "
+            "border-radius: 8px; padding: 3px 10px; font-size: 11px; font-weight: 700;"
+        )
+        qual_row.addWidget(self.v_mic_quality_badge)
+
+        self.v_mic_quality_note = QLabel("")
+        self.v_mic_quality_note.setWordWrap(True)
+        self.v_mic_quality_note.setStyleSheet("font-size: 11px; color: #CBD5E1; background: transparent;")
+        qual_row.addWidget(self.v_mic_quality_note, 1)
+        grid.addLayout(qual_row, 3, 0, 1, 7)
         layout.addWidget(cfg_card)
 
         # Row 2: Live Per-Category Progress & Total Duration Banner
@@ -2832,22 +2885,30 @@ class DatasetBuilderDialog(QDialog):
         except Exception:
             pass
 
-    def _refresh_mic_devices(self) -> None:
+    def _refresh_mic_devices(self, devices_override: Optional[List[Tuple[str, Any]]] = None) -> None:
         if not hasattr(self, "v_mic_combo"):
             return
         self._syncing_voice_ui = True
         try:
             self.v_mic_combo.clear()
-            self._voice_devices = VoiceAudioController.list_input_devices()
+            self._voice_devices = (
+                list(devices_override)
+                if devices_override is not None
+                else VoiceAudioController.list_input_devices()
+            )
             if not self._voice_devices:
                 self.v_mic_combo.addItem("No microphone detected")
                 self.v_mic_combo.setEnabled(False)
             else:
                 self.v_mic_combo.setEnabled(True)
-                for desc, _dev in self._voice_devices:
-                    self.v_mic_combo.addItem(desc)
+                for _desc, dev in self._voice_devices:
+                    prof = inspect_audio_input_device(dev)
+                    self.v_mic_combo.addItem(format_mic_dropdown_label(prof))
         finally:
             self._syncing_voice_ui = False
+
+        self._populate_capture_rates_for_current_mic()
+        self._refresh_mic_quality_badge()
 
         if (
             self.modality == Modality.VOICE
@@ -2866,11 +2927,86 @@ class DatasetBuilderDialog(QDialog):
             return self._voice_devices[idx][1]
         return self._voice_devices[0][1]
 
+    def _selected_capture_rate_override(self) -> Optional[int]:
+        if not hasattr(self, "v_capture_rate_combo"):
+            return None
+        val = self.v_capture_rate_combo.currentData()
+        return int(val) if val is not None else None
+
+    def current_mic_profile(self) -> MicHardwareProfile:
+        """Return live MicHardwareProfile for the currently selected microphone and capture rate."""
+        return inspect_audio_input_device(
+            self._selected_mic_device(),
+            preferred_capture_rate=self._selected_capture_rate_override(),
+        )
+
+    def _populate_capture_rates_for_current_mic(self) -> None:
+        if not hasattr(self, "v_capture_rate_combo"):
+            return
+        dev = self._selected_mic_device()
+        base_prof = inspect_audio_input_device(dev)
+        self._syncing_voice_ui = True
+        try:
+            self.v_capture_rate_combo.clear()
+            if base_prof.native_rate > 0:
+                self.v_capture_rate_combo.setEnabled(True)
+                self.v_capture_rate_combo.addItem(
+                    f"Auto (Native — {base_prof.native_rate / 1000.0:.1f} kHz)",
+                    None,
+                )
+                for sr in base_prof.supported_rates:
+                    khz = sr / 1000.0
+                    if sr > base_prof.native_rate:
+                        lbl = f"{khz:.1f} kHz (upsampled from {base_prof.native_rate / 1000.0:.1f} kHz)"
+                    elif sr == base_prof.native_rate:
+                        lbl = f"{khz:.1f} kHz (Native)"
+                    else:
+                        lbl = f"{khz:.1f} kHz"
+                    self.v_capture_rate_combo.addItem(lbl, sr)
+                self.v_capture_rate_combo.setCurrentIndex(0)
+            else:
+                self.v_capture_rate_combo.addItem("Auto (Native)", None)
+                self.v_capture_rate_combo.setEnabled(False)
+        finally:
+            self._syncing_voice_ui = False
+        self._audio_ctrl.set_preferred_capture_rate(None)
+
+    def _refresh_mic_quality_badge(self) -> None:
+        if not hasattr(self, "v_mic_quality_badge"):
+            return
+        prof = self.current_mic_profile()
+        badge_txt, note_txt, tone, tip = format_mic_quality_badge(prof)
+        styles = {
+            "good": (
+                "background-color: rgba(16, 185, 129, 36); color: #6EE7B7; border: 1px solid #10B981; "
+                "border-radius: 8px; padding: 3px 10px; font-size: 11px; font-weight: 700;"
+            ),
+            "warn": (
+                "background-color: rgba(245, 158, 11, 34); color: #FDE68A; border: 1px solid #F59E0B; "
+                "border-radius: 8px; padding: 3px 10px; font-size: 11px; font-weight: 700;"
+            ),
+            "muted": (
+                "background-color: rgba(51, 65, 85, 95); color: #CBD5E1; border: 1px solid #475569; "
+                "border-radius: 8px; padding: 3px 10px; font-size: 11px; font-weight: 700;"
+            ),
+        }
+        self.v_mic_quality_badge.setStyleSheet(styles.get(tone, styles["muted"]))
+        self.v_mic_quality_badge.setText(badge_txt)
+        self.v_mic_quality_badge.setToolTip(tip)
+        self.v_mic_quality_note.setText(note_txt)
+        self.v_mic_quality_note.setStyleSheet(
+            "font-size: 11px; color: #FDE68A; background: transparent;"
+            if tone == "warn"
+            else "font-size: 11px; color: #94A3B8; background: transparent;"
+        )
+
     def _on_mic_selection_changed(self, _idx: int) -> None:
         if self._syncing_voice_ui or self.modality != Modality.VOICE:
             return
         if self._audio_ctrl.is_recording:
             return
+        self._populate_capture_rates_for_current_mic()
+        self._refresh_mic_quality_badge()
         if (
             hasattr(self, "stage_stack")
             and self.stage_stack.currentIndex() == 2
@@ -2878,6 +3014,25 @@ class DatasetBuilderDialog(QDialog):
             and self._should_open_real_mic()
         ):
             self._start_mic_monitoring_if_available()
+
+    def _on_capture_rate_changed(self, _idx: int) -> None:
+        if self._syncing_voice_ui or self.modality != Modality.VOICE:
+            return
+        if self._audio_ctrl.is_recording:
+            return
+        self._audio_ctrl.set_preferred_capture_rate(self._selected_capture_rate_override())
+        self._refresh_mic_quality_badge()
+        if (
+            hasattr(self, "stage_stack")
+            and self.stage_stack.currentIndex() == 2
+            and self.v_monitor_check.isChecked()
+            and self._should_open_real_mic()
+        ):
+            self._start_mic_monitoring_if_available()
+
+    def _open_mic_guide_dialog(self) -> None:
+        dlg = MicGuideDialog(self.current_mic_profile(), parent=self)
+        dlg.exec()
 
     def _on_monitor_toggled(self, checked: bool) -> None:
         if self._audio_ctrl.is_recording:
@@ -3359,7 +3514,8 @@ class DatasetBuilderDialog(QDialog):
     def _format_voice_clip_row(self, draft: VoiceClipDraft) -> str:
         if draft.recorded:
             prefix = "⚠" if draft.warnings else "✓"
-            dur_str = f"  [{draft.duration_sec:.1f}s]"
+            sr_part = f" • {draft.sample_rate / 1000.0:.1f} kHz" if draft.sample_rate else ""
+            dur_str = f"  [{draft.duration_sec:.1f}s{sr_part}]"
         else:
             prefix = "○"
             dur_str = ""
@@ -3504,9 +3660,15 @@ class DatasetBuilderDialog(QDialog):
         draft = self._voice_drafts[self._voice_line_idx]
         self.tp_counter_lbl.setText(f"Line {self._voice_line_idx + 1} of {len(self._voice_drafts)}")
         self.tp_category_badge.setText(draft.line.category_label)
-        self.tp_filename_lbl.setText(
-            f"Clip: {draft.line.clip_filename}   •   Mono 16-bit PCM WAV at mic's native rate (auto-saved with .txt & metadata.csv)"
-        )
+        if draft.recorded and draft.sample_rate:
+            sr_note = f"Recorded at {draft.sample_rate / 1000.0:.1f} kHz mono 16-bit PCM WAV"
+        else:
+            prof = self.current_mic_profile()
+            if prof.native_rate > 0:
+                sr_note = f"Will capture at {prof.effective_capture_rate / 1000.0:.1f} kHz mono 16-bit PCM WAV"
+            else:
+                sr_note = "Mono 16-bit PCM WAV at mic's native rate"
+        self.tp_filename_lbl.setText(f"Clip: {draft.line.clip_filename}   •   {sr_note} (auto-saved with .txt & metadata.csv)")
         cue = (draft.line.delivery_cue or "").strip() or "Podcast Anchor — warm & engaged"
         if draft.line.category_key == "orpheus_tags" or any(tag in draft.line.text for tag in ("<chuckle>", "<laugh>", "<sigh>", "<gasp>")):
             self.tp_cue_badge.setStyleSheet(

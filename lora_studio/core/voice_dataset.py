@@ -277,6 +277,21 @@ def scan_voice_dataset(
             )
         )
 
+    distinct_rates = sorted({clip.sample_rate for clip in items if clip.sample_rate > 0})
+    if len(distinct_rates) > 1:
+        rates_str = " + ".join(f"{r / 1000.0:.1f} kHz" for r in distinct_rates)
+        checks.append(
+            HealthCheck(
+                status="warn",
+                title=f"Mixed sample rates detected ({rates_str} mixed)",
+                detail=(
+                    "Training still works (LoRA Studio auto-resamples every clip), but mixing 16 kHz Bluetooth clips "
+                    "with 48 kHz wired clips can make vocal brightness vary across sentences. For the cleanest voice clone, "
+                    "record an entire dataset with one consistent mic and sample rate."
+                ),
+            )
+        )
+
     if sr_mismatch > 0:
         checks.append(
             HealthCheck(
