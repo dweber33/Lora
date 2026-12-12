@@ -2,6 +2,13 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.18.2] — 2026-12-12
+
+### Fixed
+- **Prevented Stage 3 Teleprompter Overlap & Button Clipping When Opening Studio Setup (`lora_studio/ui/dataset_builder_dialog.py`):**
+  - Converted **⚙ Studio Setup** from an inline expandable drawer into a spacious pop-out modal dialog (`Studio & Script Setup`) organized into three clean cards (**1. Workspace & Script**, **2. Audio Capture & Cleanup**, and **3. Extra Words / Names to Practice (Optional)**) so opening setup never pushes down or smooshes the teleprompter and never clips buttons horizontally.
+  - Wrapped the right-side teleprompter card in a frameless `QScrollArea` so the prompt, Phonetic Helper, VU meter, and Record buttons can never overlap even at smaller window heights.
+
 ## [0.18.1] — 2026-12-12
 
 ### Fixed & Improved

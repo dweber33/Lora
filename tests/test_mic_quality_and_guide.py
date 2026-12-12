@@ -218,13 +218,14 @@ def test_gui_voice_teleprompter_mic_picker_capture_rate_badge_and_mic_help_dialo
     dlg.v_mic_combo.setCurrentIndex(0)
     assert dlg.v_mic_quality_note.isHidden() is True
 
-    # Decluttered Stage 3: Studio & Script Setup drawer is collapsed by default and toggles cleanly
-    assert dlg.v_setup_drawer.isHidden() is True
-    assert "Studio & Script Setup" in dlg.v_setup_toggle_btn.text()
+    # Decluttered Stage 3: Studio & Script Setup opens as a pop-out dialog (never smooshing the teleprompter)
+    assert dlg.v_setup_dialog.isVisible() is False
+    assert "Studio Setup" in dlg.v_setup_toggle_btn.text()
     dlg.v_setup_toggle_btn.click()
-    assert dlg.v_setup_drawer.isHidden() is False
-    assert "Hide Studio Setup" in dlg.v_setup_toggle_btn.text()
+    assert dlg.v_setup_dialog.isVisible() is True
     assert "Leave blank for normal voice cloning" in dlg.v_terms_edit.placeholderText()
+    dlg.v_setup_done_btn.click()
+    assert dlg.v_setup_dialog.isVisible() is False
 
     # Compact progress pills: never dumps 12+ truncated category pills in one row; full counts live in tooltip
     pill_widgets = [

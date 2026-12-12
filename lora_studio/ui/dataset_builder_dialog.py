@@ -1514,15 +1514,13 @@ class DatasetBuilderDialog(QDialog):
 
         toolbar.addSpacing(4)
 
-        self.v_setup_toggle_btn = QPushButton("⚙ Studio & Script Setup ▾")
+        self.v_setup_toggle_btn = QPushButton("⚙ Studio Setup")
         self.v_setup_toggle_btn.setObjectName("SecondaryButton")
-        self.v_setup_toggle_btn.setCheckable(True)
-        self.v_setup_toggle_btn.setChecked(False)
         self.v_setup_toggle_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.v_setup_toggle_btn.setToolTip(
-            "Expand or collapse workspace folder, script length, tier upgrade, script import, capture rate, audio processing, and optional practice words."
+            "Open Studio & Script Setup (workspace folder, script length, tier upgrade, script import, capture rate, audio processing, and optional practice words)."
         )
-        self.v_setup_toggle_btn.toggled.connect(self._on_voice_setup_drawer_toggled)
+        self.v_setup_toggle_btn.clicked.connect(lambda _c=False: self._open_voice_setup_dialog())
         toolbar.addWidget(self.v_setup_toggle_btn)
 
         self.v_resume_btn = QPushButton("Resume…")
@@ -1548,80 +1546,78 @@ class DatasetBuilderDialog(QDialog):
         self.v_mic_quality_note.setStyleSheet("font-size: 11px; color: #FDE68A; background: transparent;")
         self.v_mic_quality_note.setVisible(False)
         cfg_col.addWidget(self.v_mic_quality_note)
+        layout.addWidget(cfg_card)
 
-        # Collapsible Studio & Script Setup Drawer (collapsed by default to keep recording studio uncluttered)
-        self.v_setup_drawer = QFrame()
-        self.v_setup_drawer.setObjectName("SubCard")
-        drawer_lay = QVBoxLayout(self.v_setup_drawer)
-        drawer_lay.setContentsMargins(12, 10, 12, 10)
-        drawer_lay.setSpacing(8)
+        # Pop-out Studio & Script Setup Dialog (opens over the studio so it NEVER smooshes the teleprompter or clips buttons)
+        self.v_setup_dialog = QDialog(self)
+        self.v_setup_dialog.setWindowTitle("Studio & Script Setup — Voice Dataset Builder")
+        self.v_setup_dialog.setMinimumWidth(680)
+        self.v_setup_dialog.resize(740, 460)
+        self.v_setup_drawer = self.v_setup_dialog  # backwards-compatible alias
+        setup_root = QVBoxLayout(self.v_setup_dialog)
+        setup_root.setContentsMargins(18, 16, 18, 16)
+        setup_root.setSpacing(12)
 
-        # Drawer Row 1: Workspace & Script controls
-        ws_row = QHBoxLayout()
-        ws_row.setSpacing(8)
-        ws_row.addWidget(QLabel("Clip Prefix / Speaker:"))
+        setup_title = QLabel("Studio & Script Setup")
+        setup_title.setObjectName("SectionTitle")
+        setup_title.setStyleSheet("font-size: 16px; font-weight: 700; color: #F8FAFC; background: transparent;")
+        setup_root.addWidget(setup_title)
+
+        setup_sub = QLabel(
+            "Adjust your dataset folder, script length, tier upgrade, capture rate, audio cleanup, or optional custom practice words. "
+            "Changes apply directly to your active recording session."
+        )
+        setup_sub.setWordWrap(True)
+        setup_sub.setStyleSheet("font-size: 12px; color: #94A3B8; background: transparent;")
+        setup_root.addWidget(setup_sub)
+
+        # Card 1: Workspace & Script
+        ws_card = QFrame()
+        ws_card.setObjectName("Card")
+        ws_col = QVBoxLayout(ws_card)
+        ws_col.setContentsMargins(14, 12, 14, 12)
+        ws_col.setSpacing(10)
+
+        ws_hdr = QLabel("1. Workspace & Script")
+        ws_hdr.setStyleSheet("font-size: 13px; font-weight: 700; color: #E2E8F0; background: transparent;")
+        ws_col.addWidget(ws_hdr)
+
+        ws_row1 = QHBoxLayout()
+        ws_row1.setSpacing(10)
+        ws_row1.addWidget(QLabel("Clip Prefix / Speaker:"))
         self.v_speaker_edit = QLineEdit("clip")
-        self.v_speaker_edit.setMaximumWidth(180)
         self.v_speaker_edit.setToolTip("Used for output filenames (e.g. clip_001.wav) and speaker metadata.")
-        ws_row.addWidget(self.v_speaker_edit)
+        ws_row1.addWidget(self.v_speaker_edit, 1)
 
-        ws_row.addWidget(QLabel("Script Clips:"))
+        ws_row1.addWidget(QLabel("Script Clips:"))
         self.v_count_spin = QSpinBox()
         self.v_count_spin.setRange(5, 1200)
         self.v_count_spin.setValue(30)
-        self.v_count_spin.setFixedWidth(82)
-        ws_row.addWidget(self.v_count_spin)
+        self.v_count_spin.setFixedWidth(92)
+        ws_row1.addWidget(self.v_count_spin)
+        ws_col.addLayout(ws_row1)
 
-        ws_row.addWidget(QLabel("Dataset Folder:"))
+        ws_row2 = QHBoxLayout()
+        ws_row2.setSpacing(8)
+        ws_row2.addWidget(QLabel("Dataset Folder:"))
         self.v_out_edit = QLineEdit(str(default_datasets_dir() / "my_voice_dataset"))
         self.v_out_edit.editingFinished.connect(self._check_and_resume_voice_dir)
-        ws_row.addWidget(self.v_out_edit, 1)
+        ws_row2.addWidget(self.v_out_edit, 1)
 
         v_browse_btn = QPushButton("Browse…")
         v_browse_btn.setObjectName("SecondaryButton")
         v_browse_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         v_browse_btn.clicked.connect(self._browse_voice_out)
-        ws_row.addWidget(v_browse_btn)
-        drawer_lay.addLayout(ws_row)
+        ws_row2.addWidget(v_browse_btn)
+        ws_col.addLayout(ws_row2)
 
-        # Drawer Row 2: Script actions + Capture Rate + Audio Processing
-        audio_row = QHBoxLayout()
-        audio_row.setSpacing(10)
-
-        rate_lbl = QLabel("Capture Rate:")
-        rate_lbl.setStyleSheet("font-size: 12px; color: #CBD5E1; background: transparent;")
-        audio_row.addWidget(rate_lbl)
-        self.v_capture_rate_combo = QComboBox()
-        self.v_capture_rate_combo.setMinimumWidth(165)
-        self.v_capture_rate_combo.setToolTip(
-            "Defaults to Auto (Native) so your microphone records at its true hardware sample rate "
-            "without silent downsampling or misleading software upsampling."
-        )
-        self.v_capture_rate_combo.currentIndexChanged.connect(self._on_capture_rate_changed)
-        audio_row.addWidget(self.v_capture_rate_combo)
-
-        self.v_monitor_check = QCheckBox("Live mic meter")
-        self.v_monitor_check.setChecked(True)
-        self.v_monitor_check.toggled.connect(self._on_monitor_toggled)
-        audio_row.addWidget(self.v_monitor_check)
-
-        self.v_trim_check = QCheckBox("Auto-trim silence (>0.25s)")
-        self.v_trim_check.setChecked(True)
-        audio_row.addWidget(self.v_trim_check)
-
-        self.v_norm_check = QCheckBox("Match loudness (-18 dBFS RMS)")
-        self.v_norm_check.setToolTip(
-            "Normalizes average speech loudness across clips to -18 dBFS RMS with a -1 dBFS ceiling (more consistent for TTS than peak-only normalization)."
-        )
-        self.v_norm_check.setChecked(True)
-        audio_row.addWidget(self.v_norm_check)
-        audio_row.addStretch()
-
+        ws_btn_row = QHBoxLayout()
+        ws_btn_row.setSpacing(8)
         self.v_build_btn = QPushButton("Build / Update Script")
         self.v_build_btn.setObjectName("PrimaryButton")
         self.v_build_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.v_build_btn.clicked.connect(self._run_voice_workspace_build)
-        audio_row.addWidget(self.v_build_btn)
+        ws_btn_row.addWidget(self.v_build_btn)
 
         self.v_upgrade_btn = QPushButton("⬆ Upgrade Tier…")
         self.v_upgrade_btn.setObjectName("SecondaryButton")
@@ -1630,7 +1626,7 @@ class DatasetBuilderDialog(QDialog):
         )
         self.v_upgrade_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.v_upgrade_btn.clicked.connect(self._on_upgrade_voice_tier_clicked)
-        audio_row.addWidget(self.v_upgrade_btn)
+        ws_btn_row.addWidget(self.v_upgrade_btn)
 
         self.v_import_script_btn = QPushButton("📄 Import / Paste Script (.txt)…")
         self.v_import_script_btn.setObjectName("SecondaryButton")
@@ -1639,15 +1635,69 @@ class DatasetBuilderDialog(QDialog):
             "Load a .txt file or paste any article, story, or public-domain book excerpt — automatically splits it into smooth 10–18 word teleprompter lines and appends them after your existing recordings."
         )
         self.v_import_script_btn.clicked.connect(self._on_import_custom_script_clicked)
-        audio_row.addWidget(self.v_import_script_btn)
-        drawer_lay.addLayout(audio_row)
+        ws_btn_row.addWidget(self.v_import_script_btn)
+        ws_btn_row.addStretch()
+        ws_col.addLayout(ws_btn_row)
+        setup_root.addWidget(ws_card)
 
-        # Drawer Row 3: Optional Practice Words with clear plain-English explanation
-        terms_row = QHBoxLayout()
-        terms_row.setSpacing(8)
-        terms_lbl = QLabel("Extra Words / Names (Optional):")
-        terms_lbl.setStyleSheet("font-size: 12px; color: #CBD5E1; background: transparent;")
-        terms_row.addWidget(terms_lbl)
+        # Card 2: Audio Capture & Processing
+        aud_card = QFrame()
+        aud_card.setObjectName("Card")
+        aud_col = QVBoxLayout(aud_card)
+        aud_col.setContentsMargins(14, 12, 14, 12)
+        aud_col.setSpacing(10)
+
+        aud_hdr = QLabel("2. Audio Capture & Cleanup")
+        aud_hdr.setStyleSheet("font-size: 13px; font-weight: 700; color: #E2E8F0; background: transparent;")
+        aud_col.addWidget(aud_hdr)
+
+        rate_row = QHBoxLayout()
+        rate_row.setSpacing(10)
+        rate_lbl = QLabel("Capture Rate:")
+        rate_lbl.setStyleSheet("font-size: 12px; color: #CBD5E1; background: transparent;")
+        rate_row.addWidget(rate_lbl)
+        self.v_capture_rate_combo = QComboBox()
+        self.v_capture_rate_combo.setMinimumWidth(260)
+        self.v_capture_rate_combo.setToolTip(
+            "Defaults to Auto (Native) so your microphone records at its true hardware sample rate "
+            "without silent downsampling or misleading software upsampling."
+        )
+        self.v_capture_rate_combo.currentIndexChanged.connect(self._on_capture_rate_changed)
+        rate_row.addWidget(self.v_capture_rate_combo, 1)
+        aud_col.addLayout(rate_row)
+
+        chk_row = QHBoxLayout()
+        chk_row.setSpacing(16)
+        self.v_monitor_check = QCheckBox("Live mic meter")
+        self.v_monitor_check.setChecked(True)
+        self.v_monitor_check.toggled.connect(self._on_monitor_toggled)
+        chk_row.addWidget(self.v_monitor_check)
+
+        self.v_trim_check = QCheckBox("Auto-trim silence (>0.25s)")
+        self.v_trim_check.setChecked(True)
+        chk_row.addWidget(self.v_trim_check)
+
+        self.v_norm_check = QCheckBox("Match loudness (-18 dBFS RMS)")
+        self.v_norm_check.setToolTip(
+            "Normalizes average speech loudness across clips to -18 dBFS RMS with a -1 dBFS ceiling (more consistent for TTS than peak-only normalization)."
+        )
+        self.v_norm_check.setChecked(True)
+        chk_row.addWidget(self.v_norm_check)
+        chk_row.addStretch()
+        aud_col.addLayout(chk_row)
+        setup_root.addWidget(aud_card)
+
+        # Card 3: Optional Extra Practice Words
+        terms_card = QFrame()
+        terms_card.setObjectName("Card")
+        terms_col = QVBoxLayout(terms_card)
+        terms_col.setContentsMargins(14, 12, 14, 12)
+        terms_col.setSpacing(8)
+
+        terms_hdr = QLabel("3. Extra Words / Names to Practice (Optional)")
+        terms_hdr.setStyleSheet("font-size: 13px; font-weight: 700; color: #E2E8F0; background: transparent;")
+        terms_col.addWidget(terms_hdr)
+
         self.v_terms_edit = QLineEdit()
         self.v_terms_edit.setPlaceholderText(
             "Leave blank for normal voice cloning — or enter names/brands (e.g. Antigravity, PyTorch = PIE-torch)"
@@ -1658,20 +1708,27 @@ class DatasetBuilderDialog(QDialog):
             "without adding '= HINT' to the saved .txt transcript."
         )
         self.v_terms_edit.textChanged.connect(self._on_voice_custom_terms_changed)
-        terms_row.addWidget(self.v_terms_edit, 1)
-        drawer_lay.addLayout(terms_row)
+        terms_col.addWidget(self.v_terms_edit)
 
         terms_help = QLabel(
             "What is this? Leave it blank for normal voice cloning. Only fill it in if your voice needs to say specific "
-            "uncommon names, brands, or jargon — then click 'Build / Update Script' to mix extra practice lines into your script."
+            "uncommon names, brands, or jargon — then click 'Build / Update Script' above to mix extra practice lines into your script."
         )
         terms_help.setWordWrap(True)
         terms_help.setStyleSheet("font-size: 11px; color: #94A3B8; background: transparent;")
-        drawer_lay.addWidget(terms_help)
+        terms_col.addWidget(terms_help)
+        setup_root.addWidget(terms_card)
 
-        self.v_setup_drawer.setVisible(False)
-        cfg_col.addWidget(self.v_setup_drawer)
-        layout.addWidget(cfg_card)
+        setup_root.addStretch()
+
+        setup_footer = QHBoxLayout()
+        setup_footer.addStretch()
+        self.v_setup_done_btn = QPushButton("Done")
+        self.v_setup_done_btn.setObjectName("PrimaryButton")
+        self.v_setup_done_btn.setMinimumWidth(110)
+        self.v_setup_done_btn.clicked.connect(self.v_setup_dialog.accept)
+        setup_footer.addWidget(self.v_setup_done_btn)
+        setup_root.addLayout(setup_footer)
 
         # Row 2: Live Per-Category Progress & Total Duration Banner
         self.voice_progress_card = QFrame()
@@ -1908,7 +1965,14 @@ class DatasetBuilderDialog(QDialog):
         self.v_status_lbl.setStyleSheet("font-size: 11px; color: #6EE7B7; background: transparent;")
         tp_lay.addWidget(self.v_status_lbl)
 
-        splitter.addWidget(tp_card)
+        tp_scroll = QScrollArea()
+        tp_scroll.setWidgetResizable(True)
+        tp_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        tp_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        tp_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        tp_scroll.setWidget(tp_card)
+
+        splitter.addWidget(tp_scroll)
         splitter.setStretchFactor(0, 2)
         splitter.setStretchFactor(1, 5)
         layout.addWidget(splitter, 1)
@@ -2932,13 +2996,13 @@ class DatasetBuilderDialog(QDialog):
         except Exception:
             pass
 
-    def _on_voice_setup_drawer_toggled(self, expanded: bool) -> None:
-        if hasattr(self, "v_setup_drawer"):
-            self.v_setup_drawer.setVisible(bool(expanded))
-        if hasattr(self, "v_setup_toggle_btn"):
-            self.v_setup_toggle_btn.setText(
-                "⚙ Hide Studio Setup ▴" if expanded else "⚙ Studio & Script Setup ▾"
-            )
+    def _open_voice_setup_dialog(self) -> None:
+        """Open Studio & Script Setup in a spacious modal pop-out dialog without smooshing the teleprompter."""
+        if hasattr(self, "v_setup_dialog"):
+            self.v_setup_dialog.setModal(True)
+            self.v_setup_dialog.open()
+            self.v_setup_dialog.raise_()
+            self.v_setup_dialog.activateWindow()
 
     def _on_refresh_mics_clicked(self) -> None:
         self._refresh_mic_devices()
