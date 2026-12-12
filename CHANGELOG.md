@@ -2,6 +2,15 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.14.1] — 2026-12-12
+
+### Fixed
+- **Prevented Voice Tier Switches from Overwriting Recorded `.txt` Transcripts (`lora_studio/core/dataset_builder.py`, `lora_studio/ui/dataset_builder_dialog.py`):**
+  - Added `protect_recorded=True` to `create_voice_workspace()` so any clip whose `.wav` already exists on disk never has its `.txt` transcript overwritten (preserving its real transcript in `.txt`, `metadata.csv`, and `RECORDING_SCRIPT.txt`).
+  - Automatically routed `_run_voice_workspace_build()` and `_ensure_voice_workspace_initialized()` through `upgrade_voice_workspace_tier()` whenever the target folder already contains recorded `.wav` clips — locking existing clips in place and appending new Medium/Pro lines cleanly after them.
+  - Updated Stage 3's script preview (`_preview_voice_script_without_disk_write()`) to keep existing recorded clips locked at their original indices and preview appended tier lines cleanly after them.
+  - Added regression tests in `tests/test_voice_dataset_tiers.py` (**85 total tests passing**).
+
 ## [0.14.0] — 2026-12-11
 
 ### Added

@@ -2767,28 +2767,92 @@ class DatasetBuilderDialog(QDialog):
         if dev is not None:
             self._audio_ctrl.start_monitoring(dev)
 
+    def _folder_has_recorded_wavs(self, out_dir: Path) -> bool:
+        try:
+            return out_dir.is_dir() and any(out_dir.glob("*.wav"))
+        except OSError:
+            return False
+
     def _preview_voice_script_without_disk_write(self) -> None:
-        """Populate Stage 3 with categorized, delivery-cued script lines & progress pills immediately on entry."""
+        """Populate Stage 3 with categorized, delivery-cued script lines & progress pills immediately on entry.
+
+        If the target folder already contains recorded `.wav` clips, their original locked transcripts are ALWAYS
+        preserved at their existing indices and new tier lines are previewed appended after them.
+        """
         terms = [t.strip() for t in self.v_terms_edit.text().split(",") if t.strip()]
         prefix = self.v_speaker_edit.text().strip() or "clip"
         out_dir = Path(self.v_out_edit.text().strip() or str(default_datasets_dir() / "my_voice_dataset"))
-        self._voice_categorized_lines = generate_tiered_voice_script(
-            self._voice_tier,
-            num_lines=self.v_count_spin.value(),
-            custom_terms=terms,
-            filename_prefix=prefix,
-        )
-        self._voice_script_lines = [ln.text for ln in self._voice_categorized_lines]
-        self._voice_drafts = build_voice_clip_drafts(out_dir, self._voice_categorized_lines)
-        if out_dir.exists():
-            scan_voice_drafts_from_disk(self._voice_drafts)
-        self._voice_line_idx = 0
-        self._rebuild_voice_clip_list()
+        desired_total = self.v_count_spin.value()
+
+        if self._folder_has_recorded_wavs(out_dir):
+            loaded = load_voice_session(out_dir)
+            base_drafts: List[VoiceClipDraft] = list(loaded.drafts) if loaded is not None else []
+            if not base_drafts:
+                for idx, wf in enumerate(sorted(out_dir.glob("*.wav")), start=1):
+                    txt_p = wf.with_suffix(".txt")
+                    tx = txt_p.read_text(encoding="utf-8").strip() if txt_p.is_file() else ""
+                    m_idx = re.search(r"(\d+)$", wf.stem)
+                    clip_idx = int(m_idx.group(1)) if m_idx else idx
+                    d = VoiceClipDraft(
+                        line=VoiceScriptLine(
+                            index=clip_idx,
+                            clip_filename=wf.name,
+                            category_key="existing",
+                            category_label="Existing Clips",
+                            text=tx,
+                            delivery_cue="Existing recorded clip",
+                        ),
+                        wav_path=wf,
+                    )
+                    base_drafts.append(d)
+                scan_voice_drafts_from_disk(base_drafts)
+
+            # Infer filename prefix and next free index from existing recorded clips
+            det_prefix = prefix
+            if base_drafts:
+                m_pre = re.match(r"^(.+?)_\d+\.wav$", base_drafts[0].line.clip_filename, re.IGNORECASE)
+                if m_pre:
+                    det_prefix = m_pre.group(1)
+            max_idx = max((d.line.index for d in base_drafts), default=0)
+            excl = [d.line.text for d in base_drafts if d.line.text.strip()]
+            needed = max(0, desired_total - len(base_drafts))
+            appended_lines = (
+                generate_tiered_voice_script(
+                    self._voice_tier,
+                    num_lines=needed,
+                    custom_terms=terms,
+                    filename_prefix=det_prefix,
+                    start_index=max_idx + 1,
+                    exclude_texts=excl,
+                )
+                if needed > 0
+                else []
+            )
+            appended_drafts = build_voice_clip_drafts(out_dir, appended_lines)
+            self._voice_drafts = base_drafts + appended_drafts
+            self._voice_categorized_lines = [d.line for d in self._voice_drafts]
+            self._voice_script_lines = [d.line.text for d in self._voice_drafts]
+            jump_idx = find_next_unrecorded_index(self._voice_drafts)
+            self._voice_line_idx = jump_idx if jump_idx is not None else 0
+        else:
+            self._voice_categorized_lines = generate_tiered_voice_script(
+                self._voice_tier,
+                num_lines=desired_total,
+                custom_terms=terms,
+                filename_prefix=prefix,
+            )
+            self._voice_script_lines = [ln.text for ln in self._voice_categorized_lines]
+            self._voice_drafts = build_voice_clip_drafts(out_dir, self._voice_categorized_lines)
+            if out_dir.exists():
+                scan_voice_drafts_from_disk(self._voice_drafts)
+            self._voice_line_idx = 0
+
+        self._rebuild_voice_clip_list(preserve_row=self._voice_line_idx)
         self.tp_prev_btn.setEnabled(bool(self._voice_drafts))
         self.tp_next_btn.setEnabled(bool(self._voice_drafts))
         self.tp_next_unrec_btn.setEnabled(bool(self._voice_drafts))
         if self._voice_drafts:
-            self._show_voice_line(0, save_session=False)
+            self._show_voice_line(self._voice_line_idx, save_session=False)
         self._refresh_voice_progress_bar()
 
     def _run_voice_workspace_build(self) -> None:
@@ -2799,6 +2863,12 @@ class DatasetBuilderDialog(QDialog):
         terms = [t.strip() for t in self.v_terms_edit.text().split(",") if t.strip()]
         out_dir = Path(self.v_out_edit.text().strip() or str(default_datasets_dir() / "my_voice_dataset"))
         speaker = self.v_speaker_edit.text().strip() or "clip"
+
+        # CRITICAL SAFETY GUARD: Never overwrite existing recorded clips' .txt transcripts!
+        # If the folder already contains recorded .wav files, safely upgrade/append via upgrade_voice_workspace_tier().
+        if self._folder_has_recorded_wavs(out_dir):
+            self.upgrade_current_voice_tier(self._voice_tier, target_total_lines=self.v_count_spin.value())
+            return
 
         self._voice_categorized_lines = generate_tiered_voice_script(
             self._voice_tier,
@@ -2812,6 +2882,7 @@ class DatasetBuilderDialog(QDialog):
             self._voice_script_lines,
             speaker_name=speaker,
             categorized_lines=self._voice_categorized_lines,
+            protect_recorded=True,
         )
         self._built_voice_dir = out_dir
         self._voice_drafts = build_voice_clip_drafts(out_dir, self._voice_categorized_lines)
@@ -2852,7 +2923,10 @@ class DatasetBuilderDialog(QDialog):
         speaker = self.v_speaker_edit.text().strip() or "clip"
         terms = [t.strip() for t in self.v_terms_edit.text().split(",") if t.strip()]
 
-        existing = self._voice_drafts if (self._built_voice_dir == out_dir and self._voice_drafts) else None
+        # Always load ground-truth locked clips from voice_session.json / disk so transient preview drafts never mask unbuilt lines
+        existing = None
+        if not (out_dir / VOICE_SESSION_FILENAME).is_file() and not self._folder_has_recorded_wavs(out_dir):
+            existing = self._voice_drafts if (self._built_voice_dir == out_dir and self._voice_drafts) else None
         combined, added = upgrade_voice_workspace_tier(
             out_dir,
             t_enum,
@@ -2915,6 +2989,9 @@ class DatasetBuilderDialog(QDialog):
     def _ensure_voice_workspace_initialized(self) -> None:
         out_dir = Path(self.v_out_edit.text().strip() or str(default_datasets_dir() / "my_voice_dataset"))
         if self._built_voice_dir != out_dir or not (out_dir / "metadata.csv").exists() or not self._voice_drafts:
+            if self._folder_has_recorded_wavs(out_dir):
+                self.upgrade_current_voice_tier(self._voice_tier, target_total_lines=self.v_count_spin.value())
+                return
             speaker = self.v_speaker_edit.text().strip() or "clip"
             if not self._voice_categorized_lines:
                 terms = [t.strip() for t in self.v_terms_edit.text().split(",") if t.strip()]
@@ -2930,6 +3007,7 @@ class DatasetBuilderDialog(QDialog):
                 self._voice_script_lines,
                 speaker_name=speaker,
                 categorized_lines=self._voice_categorized_lines,
+                protect_recorded=True,
             )
             self._built_voice_dir = out_dir
             if not self._voice_drafts or self._voice_drafts[0].wav_path.parent != out_dir:

@@ -1993,8 +1993,15 @@ def create_voice_workspace(
     script_lines: List[str],
     speaker_name: str = "custom_voice",
     categorized_lines: Sequence[VoiceScriptLine] | None = None,
+    *,
+    protect_recorded: bool = True,
 ) -> Tuple[Path, int]:
-    """Create a ready-to-record voice dataset folder with RECORDING_SCRIPT.txt, metadata.csv, and clip .txt files."""
+    """Create a ready-to-record voice dataset folder with RECORDING_SCRIPT.txt, metadata.csv, and clip .txt files.
+
+    When `protect_recorded` is True (default), any clip whose `.wav` already exists on disk will NEVER have its
+    existing `.txt` transcript overwritten — its existing transcript is preserved in `.txt`, `metadata.csv`,
+    and `RECORDING_SCRIPT.txt` so recorded audio and text can never drift out of sync.
+    """
     output_dir.mkdir(parents=True, exist_ok=True)
     slug = _slugify_voice_prefix(speaker_name)
 
@@ -2030,12 +2037,19 @@ def create_voice_workspace(
         if item.category_label != last_cat:
             script_doc.append(f"--- {item.category_label} ---")
             last_cat = item.category_label
-        write_transcript(output_dir / item.clip_filename, item.text)
+        wav_path = output_dir / item.clip_filename
+        txt_path = wav_path.with_suffix(".txt")
+        if protect_recorded and wav_path.is_file() and txt_path.is_file():
+            existing_txt = txt_path.read_text(encoding="utf-8").strip()
+            effective_text = existing_txt or item.text
+        else:
+            effective_text = item.text
+            write_transcript(wav_path, effective_text)
         cue_part = f"  [{item.delivery_cue}]" if item.delivery_cue else ""
         script_doc.append(f"[{item.index:03d}] {item.clip_filename}{cue_part}")
-        script_doc.append(f"     {item.text}")
+        script_doc.append(f"     {effective_text}")
         script_doc.append("")
-        safe = item.text.replace('"', '""')
+        safe = effective_text.replace('"', '""')
         rows.append(f'{item.clip_filename},"{safe}"')
 
     script_file = output_dir / "RECORDING_SCRIPT.txt"
@@ -2273,7 +2287,7 @@ def upgrade_voice_workspace_tier(
     t_enum = VoiceDatasetTier(target_tier) if isinstance(target_tier, str) else target_tier
     spec = get_voice_tier_spec(t_enum)
     desired_total = int(target_total_lines) if target_total_lines is not None else spec.default_clips
-    desired_total = max(spec.min_clips, min(spec.max_clips, desired_total))
+    desired_total = max(1, min(spec.max_clips, desired_total))
 
     base_drafts: List[VoiceClipDraft] = []
     detected_prefix = _slugify_voice_prefix(speaker_name)

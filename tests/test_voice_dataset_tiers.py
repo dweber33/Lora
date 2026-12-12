@@ -243,3 +243,69 @@ def test_voice_builder_dialog_tier_selector_delivery_cue_and_upgrade_ui(tmp_path
 
     dlg.close()
     app.processEvents()
+
+
+def test_create_voice_workspace_never_overwrites_recorded_wav_transcripts(tmp_path: Path):
+    ws = tmp_path / "protect_ws"
+    ws.mkdir()
+    _write_test_wav(ws / "clip_001.wav")
+    orig_base_txt = "The quick brown fox jumps calmly over the sleeping garden hound."
+    (ws / "clip_001.txt").write_text(orig_base_txt, encoding="utf-8")
+    (ws / "clip_002.txt").write_text("Old unrecorded line two.", encoding="utf-8")
+
+    # Attempt to rebuild workspace with brand-new Pro lines over the same filenames
+    pro_lines = generate_tiered_voice_script(VoiceDatasetTier.PRO, num_lines=5, filename_prefix="clip")
+    create_voice_workspace(ws, [ln.text for ln in pro_lines], speaker_name="clip", categorized_lines=pro_lines)
+
+    # Recorded clip_001.wav MUST keep its original .txt AND metadata.csv entry intact!
+    assert (ws / "clip_001.txt").read_text(encoding="utf-8").strip() == orig_base_txt
+    meta_txt = (ws / "metadata.csv").read_text(encoding="utf-8")
+    assert orig_base_txt in meta_txt
+    # Unrecorded clip_002.txt (no .wav) can safely update to the new script line
+    assert (ws / "clip_002.txt").read_text(encoding="utf-8").strip() == pro_lines[1].text
+
+
+def test_switching_base_to_pro_and_clicking_build_preserves_recorded_transcripts_and_appends(tmp_path: Path):
+    """Regression test for DanielVoice bug: Base (60 recorded) -> switch to Pro -> Build/Update must append, never overwrite."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    from lora_studio.ui.dataset_builder_dialog import DatasetBuilderDialog
+
+    app = QApplication.instance() or QApplication([])
+    ws = tmp_path / "DanielVoice_Repro"
+    dlg = DatasetBuilderDialog(Modality.VOICE, current_model=ModelFamily.ORPHEUS_3B, project_name="DanielVoice")
+
+    # 1. Build Base (60 clips) and record clips 1..5
+    dlg.select_voice_tier(VoiceDatasetTier.BASE)
+    dlg.v_out_edit.setText(str(ws))
+    dlg.v_count_spin.setValue(60)
+    dlg._run_voice_workspace_build()
+    base_texts = [d.line.text for d in dlg._voice_drafts]
+    assert len(base_texts) == 60
+
+    for i in range(1, 6):
+        _write_test_wav(ws / f"danielvoice_{i:03d}.wav")
+
+    # 2. Switch tier card to Pro on Stage 2 -> preview MUST keep Base lines 0..59 locked and append Pro at 60..549
+    dlg.select_voice_tier(VoiceDatasetTier.PRO)
+    assert len(dlg._voice_drafts) == 550
+    assert [d.line.text for d in dlg._voice_drafts[:60]] == base_texts
+    assert dlg._voice_drafts[60].line.clip_filename == "danielvoice_061.wav"
+
+    # 3. Click 'Build / Update Script' -> routes through upgrade_voice_workspace_tier, preserving 1..60 and writing 61..550!
+    dlg._run_voice_workspace_build()
+    for i in range(1, 61):
+        assert (ws / f"danielvoice_{i:03d}.txt").read_text(encoding="utf-8").strip() == base_texts[i - 1]
+    assert (ws / "danielvoice_061.txt").is_file()
+    assert (ws / "danielvoice_550.txt").is_file()
+
+    sess = load_voice_session(ws)
+    assert sess is not None
+    assert sess.dataset_tier == "pro"
+    assert len(sess.drafts) == 550
+    assert [d.line.text for d in sess.drafts[:60]] == base_texts
+    assert len({d.line.text.lower() for d in sess.drafts}) == 550
+
+    dlg.close()
+    app.processEvents()
