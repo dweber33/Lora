@@ -132,6 +132,46 @@ def test_process_error_resets_train_page_buttons():
     app.processEvents()
 
 
+def test_post_completion_teardown_crash_does_not_overwrite_done_state():
+    """Regression test: Windows CUDA DLL teardown crash (0xC0000005) after `completed` must NOT show Launch Error."""
+    import json
+    from lora_studio.core.trainer import EVENT_PREFIX
+
+    app = _get_app()
+    win = MainWindow()
+    fake = QProcess()
+    win.train_page._process = fake
+    win.train_page._received_terminal_event = False
+    win.train_page.start_btn.setEnabled(False)
+    win.train_page.stop_btn.setEnabled(True)
+
+    # Simulate worker emitting clean completed event right before Windows CUDA teardown crash
+    completed_line = EVENT_PREFIX + json.dumps({"event": "completed", "output_dir": "/tmp/fake_run", "output_file": "/tmp/fake_run"})
+    win.train_page._handle_line(completed_line)
+    assert win.train_page._received_terminal_event is True
+    assert win.train_page.stage_card.value_label.text() == "Done ✓"
+
+    # QProcess fires Crashed followed by finished(-1073741819)
+    win.train_page._on_process_error(fake, QProcess.ProcessError.Crashed)
+    win.train_page._on_process_finished(fake, -1073741819, QProcess.ExitStatus.CrashExit)
+    assert win.train_page.stage_card.value_label.text() == "Done ✓"
+    assert "Could not launch worker process" not in win.train_page.log_view.toPlainText()
+    assert win.train_page.stop_btn.isEnabled() is False
+
+    # Same protection on Step 5 TestLoRAPage
+    fake_t = QProcess()
+    win.test_page._process = fake_t
+    win.test_page._received_terminal_event = True
+    win.test_page.status_lbl.setText("Done ✓ — Click Play on either card below to listen side-by-side.")
+    win.test_page._on_error(fake_t, QProcess.ProcessError.Crashed)
+    win.test_page._on_finished(fake_t, -1073741819, QProcess.ExitStatus.CrashExit)
+    assert win.test_page.status_lbl.text().startswith("Done ✓")
+    assert win.test_page.run_btn.isEnabled() is True
+
+    win.close()
+    app.processEvents()
+
+
 def test_try_your_lora_tab_dry_run_comparison():
     """End-to-end GUI test for the new Step 5 'Try Your LoRA' playground."""
     app = _get_app()

@@ -147,6 +147,7 @@ class TestLoRAPage(QWidget):
         self._hf_token: str = ""
         self._process: Optional[QProcess] = None
         self._stdout_buffer = ""
+        self._received_terminal_event = False
         self._last_lora_audio: Optional[Path] = None
         self._last_base_audio: Optional[Path] = None
         self._playing_side: str = ""  # "base" | "lora" | ""
@@ -1033,6 +1034,7 @@ class TestLoRAPage(QWidget):
     def _launch_inference_request(self, req: InferenceRequest, tmp_dir: Path) -> None:
         req_file = req.save_json(tmp_dir / "infer_request.json")
         self._stdout_buffer = ""
+        self._received_terminal_event = False
         self.run_btn.setEnabled(False)
         self.cancel_btn.setEnabled(True)
         if self._grid_active_job is None:
@@ -1054,6 +1056,7 @@ class TestLoRAPage(QWidget):
         proc.start(sys.executable, ["-u", "-m", "lora_studio.worker", "--infer", str(req_file)])
 
     def cancel_test(self) -> None:
+        self._received_terminal_event = True
         self._grid_queue.clear()
         self._grid_active_job = None
         if self._process is not None and self._process.state() != QProcess.ProcessState.NotRunning:
@@ -1077,8 +1080,10 @@ class TestLoRAPage(QWidget):
         if etype == "stage":
             self.status_lbl.setText(str(evt.get("stage", "Working...")))
         elif etype == "error":
+            self._received_terminal_event = True
             self.status_lbl.setText(f"Error: {evt.get('message', '')}")
         elif etype == "infer_result":
+            self._received_terminal_event = True
             mod = evt.get("modality")
             if mod == "image" and self._grid_active_job is not None:
                 ck, strength = self._grid_active_job
@@ -1158,12 +1163,27 @@ class TestLoRAPage(QWidget):
     def _on_error(self, proc: QProcess, err) -> None:
         if proc is not self._process:
             return
+        try:
+            self._on_output(proc)
+        except Exception:
+            pass
+        if self._stdout_buffer.strip():
+            self._handle_line(self._stdout_buffer)
+            self._stdout_buffer = ""
+
+        # Ignore benign post-completion / user-cancelled teardown crashes on Windows
+        if self._received_terminal_event and err == QProcess.ProcessError.Crashed:
+            return
+
         self._process = None
         self._grid_queue.clear()
         self._grid_active_job = None
         self.run_btn.setEnabled(True)
         self.cancel_btn.setEnabled(False)
-        self.status_lbl.setText(f"Worker launch failed ({err}): {proc.errorString()}")
+        if err == QProcess.ProcessError.FailedToStart:
+            self.status_lbl.setText(f"Worker launch failed ({err}): {proc.errorString()}")
+        else:
+            self.status_lbl.setText(f"Inference worker stopped unexpectedly ({err}): {proc.errorString()}")
 
     def _on_finished(self, proc: QProcess, _code: int, _status) -> None:
         if proc is not self._process:
@@ -1171,6 +1191,7 @@ class TestLoRAPage(QWidget):
         if self._stdout_buffer.strip():
             self._handle_line(self._stdout_buffer)
             self._stdout_buffer = ""
+        self._received_terminal_event = False
         self._process = None
         if self._grid_active_job is not None:
             self._dispatch_next_grid_job()

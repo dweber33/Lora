@@ -77,6 +77,7 @@ class TrainPage(QWidget):
         self._temp_config_path: Optional[Path] = None
         self._last_output_dir: Optional[Path] = None
         self._stdout_buffer = ""
+        self._received_terminal_event = False
         self._last_line_was_cr = False
         self._gpu_poll_in_flight = False
         self._cached_gpu: GpuInfo = initial_gpu or GpuInfo()
@@ -545,6 +546,7 @@ class TrainPage(QWidget):
         self.open_notebook_btn.setEnabled(False)
         self.log_view.clear()
         self._stdout_buffer = ""
+        self._received_terminal_event = False
         self._last_line_was_cr = False
         self.progress_bar.setValue(0)
         self.progress_bar.setFormat("Starting…")
@@ -700,6 +702,7 @@ class TrainPage(QWidget):
             if sample_path:
                 self.add_preview_thumbnail(Path(sample_path), epoch_label=f"Epoch {epoch_val}", prompt=prompt_txt)
         elif etype == "completed":
+            self._received_terminal_event = True
             out_dir = evt.get("output_dir", "")
             out_file = evt.get("output_file", "")
             dry = bool(evt.get("dry_run", False))
@@ -719,10 +722,12 @@ class TrainPage(QWidget):
             if out_file or out_dir:
                 self.run_completed.emit(str(out_file or out_dir))
         elif etype == "cancelled":
+            self._received_terminal_event = True
             msg = evt.get("message", "Training stopped by user.")
             self.stage_card.set_metric("Stopped", msg, PALETTE["warning"])
             self._append_log(f"[Stopped] {msg}")
         elif etype == "error":
+            self._received_terminal_event = True
             msg = str(evt.get("message", "Unknown training error."))
             self.stage_card.set_metric("Error", "Check log below for details", PALETTE["danger"])
             self._append_log(f"[Error] {msg}")
@@ -750,16 +755,33 @@ class TrainPage(QWidget):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str((self._last_output_dir / "lab_notebook.html").resolve())))
 
     def _on_process_error(self, proc: QProcess, err) -> None:
-        """Handle worker launch failures cleanly so UI buttons never get stuck disabled."""
+        """Handle worker launch/runtime failures cleanly without clobbering already-completed runs."""
         if proc is not self._process:
             return
+        # Drain any pending stdout first in case `completed` arrived right before teardown
+        try:
+            self._on_process_output(proc)
+        except Exception:
+            pass
+        if self._stdout_buffer.strip():
+            self._handle_line(self._stdout_buffer)
+            self._stdout_buffer = ""
+
+        # Ignore benign post-completion teardown crashes (e.g. Windows CUDA DLL exit 0xC0000005)
+        if self._received_terminal_event and err == QProcess.ProcessError.Crashed:
+            return
+
         self._process = None
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
         self.stop_save_btn.setEnabled(False)
         self.dry_run_check.setEnabled(True)
-        self.stage_card.set_metric("Launch Error", "Worker failed to start", PALETTE["danger"])
-        self._append_log(f"[Error] Could not launch worker process ({err}): {proc.errorString()}")
+        if err == QProcess.ProcessError.FailedToStart:
+            self.stage_card.set_metric("Launch Error", "Worker failed to start", PALETTE["danger"])
+            self._append_log(f"[Error] Could not launch worker process ({err}): {proc.errorString()}")
+        else:
+            self.stage_card.set_metric("Worker Crashed", "Training process exited unexpectedly", PALETTE["danger"])
+            self._append_log(f"[Error] Worker process stopped unexpectedly ({err}): {proc.errorString()}")
         self.refresh_preflight()
 
     def _on_process_finished(self, proc: QProcess, exit_code: int, _exit_status) -> None:
@@ -775,7 +797,7 @@ class TrainPage(QWidget):
         self.stop_save_btn.setEnabled(False)
         self.dry_run_check.setEnabled(True)
 
-        if exit_code != 0 and self.stage_card.value_label.text() not in ("Error", "Stopped"):
+        if exit_code != 0 and not self._received_terminal_event and self.stage_card.value_label.text() not in ("Error", "Stopped", "Done ✓", "Saved ✓"):
             self.stage_card.set_metric("Exited", f"Process exited with code {exit_code}", PALETTE["danger"])
 
         self.refresh_preflight()

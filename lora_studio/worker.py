@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import os
+import sys
 from pathlib import Path
 
 from lora_studio.core.config import TrainingConfig
@@ -42,4 +44,16 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    exit_code = main()
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:
+        pass
+    # On Windows, PyTorch/CUDA/bitsandbytes DLL teardown during interpreter exit can
+    # sporadically trigger 0xC0000005 after training/inference has already saved and flushed
+    # all output cleanly. Exiting directly after flushing prevents spurious post-completion
+    # crash errors while the OS reclaims all GPU VRAM and RAM immediately.
+    if sys.platform == "win32":
+        os._exit(exit_code)
+    raise SystemExit(exit_code)

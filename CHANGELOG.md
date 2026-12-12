@@ -2,6 +2,14 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.16.1] — 2026-12-12
+
+### Fixed
+- **Eliminated Spurious Post-Completion Windows CUDA Teardown Crash Errors (`lora_studio/worker.py`, `train_page.py`, `test_page.py`):**
+  - Flush `stdout`/`stderr` and exit cleanly via `os._exit(exit_code)` on Windows in `lora_studio/worker.py` (`__main__`) after training or inference finishes, preventing PyTorch/CUDA/bitsandbytes DLL teardown from raising `0xC0000005` after all adapters and summaries have already saved cleanly.
+  - Updated `TrainPage._on_process_error()` and `TestLoRAPage._on_error()` to drain buffered stdout and ignore benign post-completion `ProcessError.Crashed` signals once a terminal event (`completed`, `cancelled`, `infer_result`, `error`) has already been received — and distinguish genuine mid-run crashes from launch failures (`FailedToStart`).
+  - Added regression test `test_post_completion_teardown_crash_does_not_overwrite_done_state` in `tests/test_gui_smoke.py` (**97 total tests passing**).
+
 ## [0.16.0] — 2026-12-12
 
 ### Added & Changed
