@@ -18,6 +18,15 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from PIL import Image, ImageFilter, ImageOps, ImageStat
 
 from lora_studio.core.dataset import SUPPORTED_IMAGE_EXTENSIONS, write_caption
+from lora_studio.core.phonetics import (
+    LinePhoneticAnalysis,
+    PhoneticCoverageSummary,
+    PronunciationHint,
+    analyze_line_phonetics,
+    compute_phonetic_coverage,
+    parse_custom_terms,
+    strip_custom_term_hints,
+)
 from lora_studio.core.presets import Modality, ModelFamily, QualityPreset
 from lora_studio.core.text_dataset import TextExample
 from lora_studio.core.voice_dataset import write_transcript
@@ -1325,7 +1334,8 @@ def generate_categorized_voice_script(
 
     selected: List[Tuple[str, str, str]] = []  # (cat_key, cat_label, text)
 
-    cleaned_terms = [t.strip() for t in (custom_terms or []) if t.strip()]
+    # Strip optional `Term = PRON-un-see-AY-shun` helper hints so saved transcripts stay pure
+    cleaned_terms = strip_custom_term_hints(custom_terms)
     if cleaned_terms:
         templates = (
             "Today we are testing accurate recognition for {term}.",
@@ -1437,7 +1447,8 @@ def generate_tiered_voice_script(
         ]
 
     # Medium (Expressive) and Pro (Ultimate Clone) tiers
-    cleaned_terms = [t.strip() for t in (custom_terms or []) if t.strip()]
+    # Strip optional `Term = PRON-un-see-AY-shun` helper hints so saved transcripts stay pure
+    cleaned_terms = strip_custom_term_hints(custom_terms)
     excl_list = list(exclude_texts or ())
     selected: List[Tuple[str, str, str, str]] = []
     if cleaned_terms:

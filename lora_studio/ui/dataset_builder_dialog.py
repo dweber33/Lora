@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import array
+import html
 import re
 import sys
 import wave
@@ -44,6 +45,14 @@ try:
     HAS_QT_MULTIMEDIA = True
 except Exception:  # pragma: no cover - defensive fallback if QtMultimedia plugin absent
     HAS_QT_MULTIMEDIA = False
+
+try:
+    from PySide6.QtTextToSpeech import QTextToSpeech
+
+    HAS_QT_TTS = True
+except Exception:  # pragma: no cover - defensive fallback if QtTextToSpeech plugin absent
+    QTextToSpeech = None  # type: ignore[assignment]
+    HAS_QT_TTS = False
 
 from lora_studio.core.dataset_builder import (
     BUILDER_SESSION_FILENAME,
@@ -88,6 +97,13 @@ from lora_studio.core.dataset_builder import (
     scan_voice_drafts_from_disk,
     suggest_trigger_word,
     upgrade_voice_workspace_tier,
+)
+from lora_studio.core.phonetics import (
+    LinePhoneticAnalysis,
+    PhoneticCoverageSummary,
+    analyze_line_phonetics,
+    compute_phonetic_coverage,
+    parse_custom_terms,
 )
 from lora_studio.core.presets import (
     Modality,
@@ -681,11 +697,18 @@ class DatasetBuilderDialog(QDialog):
         self._built_voice_dir: Optional[Path] = None
         self._voice_devices: List[Tuple[str, Any]] = []
         self._syncing_voice_ui: bool = False
+        self._current_phonetic_analysis: Optional[LinePhoneticAnalysis] = None
+        self._last_phonetic_coverage: Optional[PhoneticCoverageSummary] = None
+        self._tts_engine: Any = None
+        self._tts_available: bool = False
+        self._tts_speaking: bool = False
         self._audio_ctrl = VoiceAudioController(self)
         self._audio_ctrl.level_updated.connect(self._on_voice_level_updated)
         self._audio_ctrl.recording_elapsed.connect(self._on_voice_recording_elapsed)
         self._audio_ctrl.playback_finished.connect(self._on_voice_playback_finished)
         self._audio_ctrl.audio_error.connect(self._on_voice_audio_error)
+        if modality == Modality.VOICE:
+            self._init_tts_engine()
 
         mod_spec = get_modality_spec(modality)
         self.setWindowTitle(f"Guided Dataset Builder — {mod_spec.name}")
@@ -1418,7 +1441,12 @@ class DatasetBuilderDialog(QDialog):
 
         grid.addWidget(QLabel("Custom Words:"), 0, 4)
         self.v_terms_edit = QLineEdit()
-        self.v_terms_edit.setPlaceholderText("Optional comma-separated names or jargon")
+        self.v_terms_edit.setPlaceholderText("Optional: Term, or Term = PRON-un-see-AY-shun")
+        self.v_terms_edit.setToolTip(
+            "Comma-separated custom names or jargon. Optionally add '= HINT' (e.g. 'PyTorch = PIE-torch') "
+            "to show a pronunciation chip in the Phonetic Helper — the '= HINT' part is automatically stripped from saved .txt transcripts."
+        )
+        self.v_terms_edit.textChanged.connect(self._on_voice_custom_terms_changed)
         grid.addWidget(self.v_terms_edit, 0, 5)
 
         self.v_upgrade_btn = QPushButton("⬆ Upgrade Tier…")
@@ -1589,6 +1617,15 @@ class DatasetBuilderDialog(QDialog):
         tp_top.addWidget(self.tp_category_badge)
         tp_top.addStretch()
 
+        self.v_phonetic_check = QCheckBox("Show Phonetic Helper")
+        self.v_phonetic_check.setChecked(True)
+        self.v_phonetic_check.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.v_phonetic_check.setToolTip(
+            "Display plain-English pronunciation hints, light '/' pause markers, and sounds practiced below the line (display-only — never changes saved transcripts)."
+        )
+        self.v_phonetic_check.toggled.connect(self._on_phonetic_helper_toggled)
+        tp_top.addWidget(self.v_phonetic_check)
+
         self.tp_state_badge = QLabel("Ready")
         self.tp_state_badge.setStyleSheet(
             "background-color: rgba(51, 65, 85, 110); color: #CBD5E1; border: 1px solid #475569; "
@@ -1620,6 +1657,35 @@ class DatasetBuilderDialog(QDialog):
             "padding: 18px; font-size: 19px; font-weight: 600; color: #F8FAFC;"
         )
         tp_lay.addWidget(self.tp_sentence_lbl, 1)
+
+        # Toggleable Display-Only Phonetic Helper Card (never modifies saved transcripts)
+        self.tp_phonetic_card = QFrame()
+        self.tp_phonetic_card.setObjectName("PhoneticHelperCard")
+        self.tp_phonetic_card.setStyleSheet(
+            "QFrame#PhoneticHelperCard { background-color: rgba(15, 23, 42, 220); "
+            "border: 1px solid #334155; border-radius: 9px; }"
+        )
+        ph_lay = QVBoxLayout(self.tp_phonetic_card)
+        ph_lay.setContentsMargins(12, 8, 12, 8)
+        ph_lay.setSpacing(5)
+
+        self.tp_phonetic_chips_lbl = QLabel("Phonetic helper ready — pronunciation hints appear here.")
+        self.tp_phonetic_chips_lbl.setWordWrap(True)
+        self.tp_phonetic_chips_lbl.setTextFormat(Qt.TextFormat.RichText)
+        self.tp_phonetic_chips_lbl.setStyleSheet("font-size: 12px; color: #E2E8F0; background: transparent;")
+        ph_lay.addWidget(self.tp_phonetic_chips_lbl)
+
+        self.tp_pacing_lbl = QLabel("")
+        self.tp_pacing_lbl.setWordWrap(True)
+        self.tp_pacing_lbl.setStyleSheet("font-size: 11px; color: #CBD5E1; background: transparent;")
+        self.tp_pacing_lbl.setVisible(False)
+        ph_lay.addWidget(self.tp_pacing_lbl)
+
+        self.tp_sounds_lbl = QLabel("")
+        self.tp_sounds_lbl.setWordWrap(True)
+        self.tp_sounds_lbl.setStyleSheet("font-size: 11px; color: #94A3B8; background: transparent;")
+        ph_lay.addWidget(self.tp_sounds_lbl)
+        tp_lay.addWidget(self.tp_phonetic_card)
 
         # Live Input Volume / Clipping Meter section
         meter_box = QVBoxLayout()
@@ -1666,6 +1732,18 @@ class DatasetBuilderDialog(QDialog):
         self.v_rerecord_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.v_rerecord_btn.clicked.connect(self._rerecord_current_line)
         transport_row.addWidget(self.v_rerecord_btn)
+
+        self.v_hear_line_btn = QPushButton("🔊 Hear Line")
+        self.v_hear_line_btn.setObjectName("SecondaryButton")
+        self.v_hear_line_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.v_hear_line_btn.setEnabled(self._tts_available)
+        self.v_hear_line_btn.setToolTip(
+            "Hear this sentence read aloud before recording (automatically stops when you start recording)."
+            if self._tts_available
+            else "No OS Text-to-Speech speech engine is available on this system."
+        )
+        self.v_hear_line_btn.clicked.connect(self._toggle_hear_line)
+        transport_row.addWidget(self.v_hear_line_btn)
 
         self.v_auto_advance_check = QCheckBox("Auto-advance after save")
         self.v_auto_advance_check.setChecked(False)
@@ -1982,6 +2060,7 @@ class DatasetBuilderDialog(QDialog):
                 if self.v_monitor_check.isChecked() and self._should_open_real_mic():
                     self._start_mic_monitoring_if_available()
             else:
+                self._stop_tts_preview()
                 self._audio_ctrl.stop_all()
                 self._update_recording_ui_state()
 
@@ -2025,6 +2104,7 @@ class DatasetBuilderDialog(QDialog):
             self._save_text_session_if_active()
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._stop_tts_preview()
         self._persist_active_session_on_exit()
         self._audio_ctrl.stop_all()
         if self._photo_import_worker is not None and self._photo_import_worker.isRunning():
@@ -2032,6 +2112,7 @@ class DatasetBuilderDialog(QDialog):
         super().closeEvent(event)
 
     def done(self, result: int) -> None:
+        self._stop_tts_preview()
         self._persist_active_session_on_exit()
         self._audio_ctrl.stop_all()
         if self._photo_import_worker is not None and self._photo_import_worker.isRunning():
@@ -3109,6 +3190,39 @@ class DatasetBuilderDialog(QDialog):
                 "border-radius: 9px; padding: 3px 9px; font-size: 11px; font-weight: 700;"
             )
             self.voice_progress_pills_row.addWidget(pill)
+
+        # Compact Phonetic Coverage summary pill right next to category progress pills
+        cov = compute_phonetic_coverage(d.line.text for d in self._voice_drafts if d.recorded)
+        self._last_phonetic_coverage = cov
+        if cov.recorded_clip_count == 0:
+            cov_bg, cov_fg, cov_border = "rgba(51, 65, 85, 95)", "#CBD5E1", "#475569"
+        elif cov.covered_total >= cov.total_groups and cov.total_groups > 0:
+            cov_bg, cov_fg, cov_border = "rgba(16, 185, 129, 48)", "#6EE7B7", "#10B981"
+        else:
+            cov_bg, cov_fg, cov_border = "rgba(6, 182, 212, 38)", "#67E8F9", "#06B6D4"
+
+        tip_lines = [
+            f"English Sound-Group Coverage ({cov.covered_total}/{cov.total_groups} groups across {cov.recorded_clip_count} recorded clip(s)):",
+        ]
+        for grp in cov.covered_groups:
+            cnt = cov.covered_counts.get(grp.key, 0)
+            tip_lines.append(f"  ✓ {grp.label}: {cnt} clip(s)")
+        if cov.missing_groups:
+            tip_lines.append("")
+            tip_lines.append("Still unrecorded:")
+            for grp in cov.missing_groups:
+                tip_lines.append(f"  ○ {grp.label} (e.g. {grp.examples})")
+        else:
+            tip_lines.append("")
+            tip_lines.append("✓ Full sound-group coverage reached!")
+
+        self.voice_phonetic_cov_pill = QLabel(f"🔤 Sounds: {cov.covered_total}/{cov.total_groups}")
+        self.voice_phonetic_cov_pill.setToolTip("\n".join(tip_lines))
+        self.voice_phonetic_cov_pill.setStyleSheet(
+            f"background-color: {cov_bg}; color: {cov_fg}; border: 1px solid {cov_border}; "
+            "border-radius: 9px; padding: 3px 9px; font-size: 11px; font-weight: 700;"
+        )
+        self.voice_progress_pills_row.addWidget(self.voice_phonetic_cov_pill)
         self.voice_progress_pills_row.addStretch()
 
         multi_note = "  •  ✓ Multi-Session Auto-Save ON (resume anytime)" if tspec.multi_session_recommended else ""
@@ -3128,6 +3242,7 @@ class DatasetBuilderDialog(QDialog):
     def _on_voice_clip_selected(self, row: int) -> None:
         if self._syncing_voice_ui or row < 0 or row >= len(self._voice_drafts):
             return
+        self._stop_tts_preview()
         if self._audio_ctrl.is_recording and row != self._voice_line_idx:
             self._stop_and_save_recording()
         self._audio_ctrl.stop_playback()
@@ -3168,13 +3283,143 @@ class DatasetBuilderDialog(QDialog):
             )
             self.tp_cue_badge.setText(f"🎙 Delivery Cue: {cue}")
         self.tp_sentence_lbl.setText(draft.line.text)
+        self._refresh_phonetic_helper(draft.line.text)
         self._update_recording_ui_state()
         if save_session:
             self._save_voice_session_if_active()
 
+    # ------------------------------------------------------------------
+    # Phonetic Helper & Built-In "Hear Line" OS TTS Preview
+    # ------------------------------------------------------------------
+    def _init_tts_engine(self) -> None:
+        self._tts_engine = None
+        self._tts_available = False
+        self._tts_speaking = False
+        if not HAS_QT_TTS or QTextToSpeech is None:
+            return
+        try:
+            engines = [str(e) for e in QTextToSpeech.availableEngines()]
+            real_engines = [e for e in engines if e.lower() != "mock"]
+            if not real_engines:
+                return
+            chosen = next((e for e in ("winrt", "sapi") if e in real_engines), real_engines[0])
+            engine = QTextToSpeech(chosen, self)
+            engine.stateChanged.connect(self._on_tts_state_changed)
+            self._tts_engine = engine
+            self._tts_available = True
+        except Exception:
+            self._tts_engine = None
+            self._tts_available = False
+
+    def _on_tts_state_changed(self, state: Any) -> None:
+        if not HAS_QT_TTS or QTextToSpeech is None:
+            return
+        try:
+            self._tts_speaking = state == QTextToSpeech.State.Speaking
+        except Exception:
+            self._tts_speaking = False
+        self._update_recording_ui_state()
+
+    def _stop_tts_preview(self) -> None:
+        was_speaking = self._tts_speaking
+        if self._tts_engine is not None:
+            try:
+                self._tts_engine.stop()
+            except Exception:
+                pass
+        self._tts_speaking = False
+        if was_speaking:
+            self._update_recording_ui_state()
+
+    def _toggle_hear_line(self) -> None:
+        if not self._tts_available or self._tts_engine is None:
+            return
+        if self._audio_ctrl.is_recording:
+            return
+        if self._tts_speaking:
+            self._stop_tts_preview()
+            return
+        if not (0 <= self._voice_line_idx < len(self._voice_drafts)):
+            return
+        self._audio_ctrl.stop_playback()
+        analysis = self._current_phonetic_analysis or analyze_line_phonetics(self._voice_drafts[self._voice_line_idx].line.text)
+        spoken = analysis.tts_clean_text or self._voice_drafts[self._voice_line_idx].line.text
+        if not spoken.strip():
+            return
+        self._tts_speaking = True
+        self._update_recording_ui_state()
+        if self._should_open_real_mic():
+            try:
+                self._tts_engine.say(spoken)
+            except Exception:
+                self._tts_speaking = False
+                self._update_recording_ui_state()
+
+    def _on_phonetic_helper_toggled(self, checked: bool) -> None:
+        if hasattr(self, "tp_phonetic_card"):
+            self.tp_phonetic_card.setVisible(bool(checked))
+
+    def _on_voice_custom_terms_changed(self, _text: str) -> None:
+        if self.modality != Modality.VOICE or not self._voice_drafts:
+            return
+        if 0 <= self._voice_line_idx < len(self._voice_drafts):
+            self._refresh_phonetic_helper(self._voice_drafts[self._voice_line_idx].line.text)
+
+    def _refresh_phonetic_helper(self, line_text: str) -> None:
+        if not hasattr(self, "tp_phonetic_card"):
+            return
+        _, custom_hints = parse_custom_terms(self.v_terms_edit.text() if hasattr(self, "v_terms_edit") else "")
+        analysis = analyze_line_phonetics(line_text, custom_pronunciations=custom_hints)
+        self._current_phonetic_analysis = analysis
+
+        if analysis.hints:
+            chip_parts: List[str] = []
+            for h in analysis.hints:
+                w_esc = html.escape(h.word)
+                r_esc = html.escape(h.respelling)
+                if h.source == "custom":
+                    bg, fg = "#064E3B", "#A7F3D0"
+                elif h.source == "number":
+                    bg, fg = "#1E3A5F", "#BAE6FD"
+                else:
+                    bg, fg = "#312E81", "#E0E7FF"
+                chip_parts.append(
+                    f'<span style="background-color:{bg}; color:{fg}; padding:2px 6px; border-radius:5px;">'
+                    f"<b>{w_esc}</b> → {r_esc}</span>"
+                )
+            self.tp_phonetic_chips_lbl.setText(
+                '<span style="color:#94A3B8; font-weight:700;">Pronunciation:</span>&nbsp;&nbsp;'
+                + "&nbsp;&nbsp;".join(chip_parts)
+            )
+        else:
+            self.tp_phonetic_chips_lbl.setText(
+                '<span style="color:#94A3B8; font-weight:700;">Pronunciation:</span> '
+                '<span style="color:#94A3B8;">Straightforward phrasing — read smoothly in your natural voice.</span>'
+            )
+
+        pacing_parts: List[str] = []
+        if analysis.has_pauses:
+            pacing_parts.append(f"Pacing (/ = light breath): {analysis.pacing_guide}")
+        if analysis.tag_tips:
+            pacing_parts.extend(analysis.tag_tips)
+        if pacing_parts:
+            self.tp_pacing_lbl.setText("   •   ".join(pacing_parts))
+            self.tp_pacing_lbl.setVisible(True)
+        else:
+            self.tp_pacing_lbl.setText("")
+            self.tp_pacing_lbl.setVisible(False)
+
+        if analysis.sound_group_labels:
+            self.tp_sounds_lbl.setText("Sounds practiced: " + "  •  ".join(analysis.sound_group_labels))
+        else:
+            self.tp_sounds_lbl.setText("Sounds practiced: Everyday conversational vowels & cadence")
+
+        self.tp_phonetic_card.setVisible(self.v_phonetic_check.isChecked())
+
     def _step_voice_line(self, delta: int) -> None:
         if not self._voice_drafts:
             return
+        self._stop_tts_preview()
         if self._audio_ctrl.is_recording:
             self._stop_and_save_recording()
         self._audio_ctrl.stop_playback()
@@ -3183,6 +3428,7 @@ class DatasetBuilderDialog(QDialog):
     def _jump_to_next_unrecorded(self) -> None:
         if not self._voice_drafts:
             return
+        self._stop_tts_preview()
         if self._audio_ctrl.is_recording:
             self._stop_and_save_recording()
         self._audio_ctrl.stop_playback()
@@ -3203,6 +3449,8 @@ class DatasetBuilderDialog(QDialog):
             self._start_recording_current_line()
 
     def _start_recording_current_line(self) -> None:
+        # Stop OS TTS preview first so it can NEVER bleed into the microphone recording
+        self._stop_tts_preview()
         self._ensure_voice_workspace_initialized()
         dev = self._selected_mic_device()
         if self._should_open_real_mic():
@@ -3253,12 +3501,14 @@ class DatasetBuilderDialog(QDialog):
     def _rerecord_current_line(self) -> None:
         if not (0 <= self._voice_line_idx < len(self._voice_drafts)):
             return
+        self._stop_tts_preview()
         self._audio_ctrl.stop_playback()
         if self._audio_ctrl.is_recording:
             self._audio_ctrl.stop_recording(keep_monitoring=self.v_monitor_check.isChecked() and self._should_open_real_mic())
         self._start_recording_current_line()
 
     def _toggle_playback(self) -> None:
+        self._stop_tts_preview()
         if self._audio_ctrl.is_playing:
             self._audio_ctrl.stop_playback()
             self._update_recording_ui_state()
@@ -3324,6 +3574,9 @@ class DatasetBuilderDialog(QDialog):
             )
             self.v_play_btn.setEnabled(False)
             self.v_rerecord_btn.setEnabled(False)
+            if hasattr(self, "v_hear_line_btn"):
+                self.v_hear_line_btn.setEnabled(False)
+                self.v_hear_line_btn.setText("🔊 Hear Line")
         else:
             self.v_record_btn.setText("● Record (Space)")
             self.v_record_btn.setStyleSheet(
@@ -3339,6 +3592,9 @@ class DatasetBuilderDialog(QDialog):
             self.v_play_btn.setEnabled(has_take)
             self.v_play_btn.setText("■ Stop Playback" if playing else "▶ Play Back")
             self.v_rerecord_btn.setEnabled(has_take)
+            if hasattr(self, "v_hear_line_btn"):
+                self.v_hear_line_btn.setEnabled(self._tts_available and bool(self._voice_drafts))
+                self.v_hear_line_btn.setText("■ Stop Preview" if self._tts_speaking else "🔊 Hear Line")
 
             if playing:
                 self.tp_state_badge.setText("▶ PLAYING")

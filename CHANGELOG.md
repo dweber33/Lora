@@ -2,6 +2,17 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.15.0] — 2026-12-12
+
+### Added
+- **Offline Voice Teleprompter Phonetic Helper (`lora_studio/core/phonetics.py`, `dataset_builder.py`, `dataset_builder_dialog.py`):**
+  - **Plain-English Pronunciation Callouts (zero external dependencies):** Detects tricky words, loanwords, audio/AI jargon (`biscotti → bis-KOT-ee`, `sourdough → SOW-er-doh`, `café → ka-FAY`, `cadence → KAY-dens`, `acoustics → uh-KOO-stiks`, `nuance → NOO-ahns`, `LoRA → LOH-rah`, `QLoRA → Q-LOH-rah`, `Orpheus → OR-fee-us`, `WAV → wave`, `dBFS → D-B-F-S`, `GPU → G-P-U`), numbers/times/prices (`9:30 → nine thirty`, `$42 → forty-two dollars`), and uppercase acronyms.
+  - **Pacing & Expressive Tag Guide:** Annotates light `/` pause markers at commas, em-dashes, and ellipses, and displays brief performance tips whenever `<chuckle>`, `<laugh>`, `<sigh>`, or `<gasp>` appears.
+  - **Custom `Term = PRON-un-see-AY-shun` Support:** Stage 3's Custom Words box accepts optional pronunciation hints shown in the helper while automatically stripping `= HINT` from generated `.txt` and `metadata.csv` transcripts.
+  - **Built-In `"🔊 Hear Line"` OS TTS Preview (`PySide6.QtTextToSpeech.QTextToSpeech`):** Reads any teleprompter line aloud (stripping inline `<tag>` markup), gracefully disables if no OS speech engine is available, and stops automatically before microphone recording starts so audio never bleeds into takes.
+  - **English Sound-Group Coverage Pill:** Tracks recorded coverage across 8 key phonetic/prosody families (plosives, fricatives `th/sh/zh`, liquids `r/l`, diphthongs, consonant clusters, rising questions, numbers/acronyms, and cadence/expression) with a tooltip listing any still-unrecorded groups.
+  - Added unit and GUI smoke tests in `tests/test_phonetics.py` (**92 total tests passing**).
+
 ## [0.14.2] — 2026-12-12
 
 ### Fixed
