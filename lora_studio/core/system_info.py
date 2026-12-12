@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import importlib.metadata
+import json
 import os
 import platform
 import shutil
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import psutil
 
@@ -48,6 +51,137 @@ def save_hf_token(token: str) -> Path:
     token_file.parent.mkdir(parents=True, exist_ok=True)
     token_file.write_text(token.strip(), encoding="utf-8")
     return token_file
+
+
+def validate_hf_token_format(token: str) -> Tuple[bool, str]:
+    """Quick local check catching common beginner mistakes (blank, token nickname instead of hf_... secret)."""
+    cleaned = (token or "").strip()
+    if not cleaned:
+        return False, "No token entered yet. Paste your Hugging Face Read token (starts with 'hf_')."
+    if " " in cleaned or "\n" in cleaned:
+        return False, "Token contains spaces — copy only the single secret string starting with 'hf_'."
+    if not cleaned.startswith("hf_"):
+        return (
+            False,
+            "That doesn't look like a Hugging Face token (tokens always start with 'hf_'). "
+            "Make sure you copied the secret token after clicking 'Create token', not the token name.",
+        )
+    if len(cleaned) < 20:
+        return False, "That token looks too short — make sure you copied the full 'hf_...' string."
+    return True, "Token format looks valid."
+
+
+def verify_hf_token(token: str, model_repo: str = "") -> Dict[str, Any]:
+    """Verify a Hugging Face token online and (if gated model_repo given) check repository license access."""
+    cleaned = (token or "").strip() or (detect_hf_token() or "")
+    ok_fmt, fmt_msg = validate_hf_token_format(cleaned)
+    if not ok_fmt:
+        return {"ok": False, "username": "", "repo_access": None, "needs_license": False, "message": fmt_msg}
+
+    username = ""
+    try:
+        req = urllib.request.Request(
+            "https://huggingface.co/api/whoami-v2",
+            headers={"Authorization": f"Bearer {cleaned}", "User-Agent": "LoRA-Studio"},
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            username = str(data.get("name") or data.get("fullname") or "authenticated user")
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            return {
+                "ok": False,
+                "username": "",
+                "repo_access": None,
+                "needs_license": False,
+                "message": "Hugging Face rejected this token. Double-check you copied the full 'hf_...' secret from a Read token.",
+            }
+        return {
+            "ok": False,
+            "username": "",
+            "repo_access": None,
+            "needs_license": False,
+            "message": f"Could not verify token right now (HTTP {exc.code}).",
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "username": "",
+            "repo_access": None,
+            "needs_license": False,
+            "message": f"Network error while contacting Hugging Face: {exc}",
+        }
+
+    repo = (model_repo or "").strip()
+    if repo and "/" in repo and not Path(repo).exists():
+        try:
+            # Checking access to config/model_index file reliably tests gated repo license acceptance
+            check_url = f"https://huggingface.co/{repo}/resolve/main/model_index.json"
+            req_m = urllib.request.Request(
+                check_url,
+                method="HEAD",
+                headers={"Authorization": f"Bearer {cleaned}", "User-Agent": "LoRA-Studio"},
+            )
+            with urllib.request.urlopen(req_m, timeout=8):
+                return {
+                    "ok": True,
+                    "username": username,
+                    "repo_access": True,
+                    "needs_license": False,
+                    "message": f"✓ Connected as @{username} — access to {repo} is confirmed!",
+                }
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                # Non-diffusers repo (e.g. Llama 3.2) uses config.json instead of model_index.json
+                try:
+                    req_c = urllib.request.Request(
+                        f"https://huggingface.co/{repo}/resolve/main/config.json",
+                        method="HEAD",
+                        headers={"Authorization": f"Bearer {cleaned}", "User-Agent": "LoRA-Studio"},
+                    )
+                    with urllib.request.urlopen(req_c, timeout=8):
+                        return {
+                            "ok": True,
+                            "username": username,
+                            "repo_access": True,
+                            "needs_license": False,
+                            "message": f"✓ Connected as @{username} — access to {repo} is confirmed!",
+                        }
+                except urllib.error.HTTPError as exc2:
+                    if exc2.code in (401, 403):
+                        return {
+                            "ok": True,
+                            "username": username,
+                            "repo_access": False,
+                            "needs_license": True,
+                            "message": (
+                                f"✓ Token valid (@{username}), but you still need to accept the license on "
+                                f"huggingface.co/{repo} (click 'Agree and access repository')."
+                            ),
+                        }
+                except Exception:
+                    pass
+            elif exc.code in (401, 403):
+                return {
+                    "ok": True,
+                    "username": username,
+                    "repo_access": False,
+                    "needs_license": True,
+                    "message": (
+                        f"✓ Token valid (@{username}), but you still need to accept the license on "
+                        f"huggingface.co/{repo} (click 'Agree and access repository')."
+                    ),
+                }
+        except Exception:
+            pass
+
+    return {
+        "ok": True,
+        "username": username,
+        "repo_access": None,
+        "needs_license": False,
+        "message": f"✓ Connected to Hugging Face as @{username}!",
+    }
 
 
 @dataclass

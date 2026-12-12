@@ -347,6 +347,7 @@ class MainWindow(QMainWindow):
                 self.project_state.save_current_project(remember=True)
             except Exception:
                 pass
+        self.settings_page.shutdown()
         self.train_page.shutdown()
         self.test_page.shutdown()
         self.projects_page.shutdown()

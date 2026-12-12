@@ -345,3 +345,49 @@ def test_voice_evaluation_peft_file_normalization_checkpoints_and_builtin_player
     assert len(win.test_page.base_waveform._bars) > 10
 
     win.close()
+
+
+def test_hf_token_format_validation_guide_dialog_and_step3_model_status():
+    from PySide6.QtWidgets import QLabel
+    from lora_studio.core.system_info import validate_hf_token_format
+    from lora_studio.ui.hf_token_dialog import HFTokenGuideDialog
+
+    # Format checks catch common beginner mistakes (blank, nickname instead of secret, spaces, too short)
+    ok, _ = validate_hf_token_format("")
+    assert ok is False
+    ok, msg = validate_hf_token_format("LoRA Studio")
+    assert ok is False and "spaces" in msg.lower()
+    ok, msg = validate_hf_token_format("MyTokenNameWithoutPrefix")
+    assert ok is False and "hf_" in msg
+    ok, _ = validate_hf_token_format("hf_short")
+    assert ok is False
+    ok, _ = validate_hf_token_format("hf_" + "a" * 34)
+    assert ok is True
+
+    app = _get_app()
+    win = MainWindow()
+    win.show()
+    app.processEvents()
+
+    # Open model (SDXL / SD1.5) clearly states NO token needed
+    win.select_page(3)
+    assert "not needed" in win.settings_page.hf_status_lbl.text().lower()
+
+    # Gated model (FLUX.1-dev) explains Read token + license acceptance
+    win.setup_page._on_model_clicked(ModelFamily.FLUX.value)
+    win.select_page(3)
+    assert "flux" in win.settings_page.hf_status_lbl.text().lower()
+    assert win.settings_page.hf_guide_btn.isVisible()
+
+    # Guide dialog renders exact Read-token + license instructions cleanly
+    dlg = HFTokenGuideDialog(
+        model_name="Flux.1",
+        model_repo="black-forest-labs/FLUX.1-dev",
+        requires_token=True,
+    )
+    all_text = " ".join(lbl.text() for lbl in dlg.findChildren(QLabel))
+    assert "Read" in all_text
+    assert "Agree and access repository" in all_text
+    assert "hf_..." in all_text
+    dlg.close()
+    win.close()

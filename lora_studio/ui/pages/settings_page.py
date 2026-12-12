@@ -26,7 +26,9 @@ from PySide6.QtWidgets import (
 
 from lora_studio.core.config import FIELD_EXPLANATIONS, TrainingConfig
 from lora_studio.core.presets import Modality, ModelFamily, get_modality_spec, get_model_spec, get_preset_spec
-from lora_studio.core.system_info import detect_hf_token, save_hf_token
+from lora_studio.core.system_info import detect_hf_token, save_hf_token, validate_hf_token_format
+from lora_studio.ui.hf_token_dialog import HFTokenGuideDialog, _TokenVerifyWorker
+from lora_studio.ui.theme import PALETTE
 
 
 def _explained_block(field_key: str, widget: QWidget) -> QWidget:
@@ -78,6 +80,7 @@ class SettingsPage(QWidget):
         super().__init__(parent)
         self.config = config
         self._syncing = False
+        self._hf_verify_worker: _TokenVerifyWorker | None = None
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -181,28 +184,56 @@ class SettingsPage(QWidget):
         out_row.addWidget(browse_out)
         basics_layout.addWidget(_explained_block("output_dir", out_wrap), 2, 0, 1, 2)
 
-        # Optional Hugging Face Token (detects existing hf auth login; optional Save to HF cache, never config.json!)
+        # Optional Hugging Face Token (model-aware status + 2-minute Step-by-Step Guide + Live Verify)
         hf_wrap = QWidget()
         hf_wrap.setStyleSheet("background: transparent;")
-        hf_row = QHBoxLayout(hf_wrap)
+        hf_col = QVBoxLayout(hf_wrap)
+        hf_col.setContentsMargins(0, 0, 0, 0)
+        hf_col.setSpacing(6)
+
+        hf_row = QHBoxLayout()
         hf_row.setContentsMargins(0, 0, 0, 0)
         hf_row.setSpacing(6)
         self.hf_token_edit = QLineEdit()
         self.hf_token_edit.setEchoMode(QLineEdit.EchoMode.Password)
         existing_tok = detect_hf_token()
         self.hf_token_edit.setPlaceholderText(
-            "✓ Existing Hugging Face login detected (leave blank or paste new token)"
+            "✓ Existing Hugging Face login detected (leave blank or paste new hf_... token)"
             if existing_tok
-            else "hf_... (only needed for gated models like Llama 3.2 or FLUX.1-dev)"
+            else "hf_... (free 'Read' token — only needed for gated models like FLUX.1-dev or Llama 3.2)"
         )
-        self.hf_token_edit.textChanged.connect(lambda txt: self.hf_token_changed.emit(txt.strip()))
+        self.hf_token_edit.textChanged.connect(self._on_hf_token_text_changed)
         hf_row.addWidget(self.hf_token_edit, 1)
+
+        self.hf_guide_btn = QPushButton("How to Get Token…")
+        self.hf_guide_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.hf_guide_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {PALETTE['accent']}; color: #FFFFFF; border: none; "
+            "border-radius: 8px; padding: 8px 14px; font-weight: 600; font-size: 13px; }"
+            f"QPushButton:hover {{ background-color: {PALETTE['accent_hover']}; }}"
+        )
+        self.hf_guide_btn.setToolTip("2-minute step-by-step guide showing the exact clicks on Hugging Face (Read token + license).")
+        self.hf_guide_btn.clicked.connect(self._open_hf_token_guide)
+        hf_row.addWidget(self.hf_guide_btn)
+
+        self.hf_verify_btn = QPushButton("Verify")
+        self.hf_verify_btn.setObjectName("SecondaryButton")
+        self.hf_verify_btn.setToolTip("Test your Hugging Face token and check gated model license access.")
+        self.hf_verify_btn.clicked.connect(self._verify_hf_token_live)
+        hf_row.addWidget(self.hf_verify_btn)
 
         save_hf_btn = QPushButton("Remember Token")
         save_hf_btn.setObjectName("SecondaryButton")
-        save_hf_btn.setToolTip("Saves token to standard ~/.cache/huggingface/token (never inside config.json).")
+        save_hf_btn.setToolTip("Saves token privately to ~/.cache/huggingface/token (never inside config.json).")
         save_hf_btn.clicked.connect(self._save_hf_token)
         hf_row.addWidget(save_hf_btn)
+        hf_col.addLayout(hf_row)
+
+        self.hf_status_lbl = QLabel("")
+        self.hf_status_lbl.setWordWrap(True)
+        self.hf_status_lbl.setStyleSheet(f"font-size: 11px; color: {PALETTE['text_muted']}; background: transparent;")
+        hf_col.addWidget(self.hf_status_lbl)
+
         basics_layout.addWidget(_explained_block("hf_token", hf_wrap), 3, 0, 1, 2)
 
         # Optional Checkpoint Preview Prompts (Image mode)
@@ -453,6 +484,7 @@ class SettingsPage(QWidget):
                     combo.setCurrentIndex(idx)
 
             self._update_preset_summary()
+            self._refresh_hf_status_hint()
         finally:
             self._syncing = False
 
@@ -515,13 +547,93 @@ class SettingsPage(QWidget):
         self._update_preset_summary()
         self.config_changed.emit()
 
+    def _on_hf_token_text_changed(self, txt: str) -> None:
+        self.hf_token_changed.emit(txt.strip())
+        self._refresh_hf_status_hint()
+
+    def _refresh_hf_status_hint(self) -> None:
+        mspec = get_model_spec(self.config.get_model_family())
+        has_tok = bool(self.hf_token_edit.text().strip() or detect_hf_token())
+        if not mspec.requires_hf_token:
+            self.hf_status_lbl.setStyleSheet(f"font-size: 11px; color: {PALETTE['success_soft']}; background: transparent;")
+            self.hf_status_lbl.setText(
+                f"✓ Not needed for {mspec.short_name} (open model) — you can leave this blank."
+            )
+        elif has_tok:
+            self.hf_status_lbl.setStyleSheet(f"font-size: 11px; color: {PALETTE['accent_soft']}; background: transparent;")
+            self.hf_status_lbl.setText(
+                f"✓ Token ready for {mspec.short_name}. Click 'Verify' to confirm you also accepted its license on Hugging Face."
+            )
+        else:
+            self.hf_status_lbl.setStyleSheet(f"font-size: 11px; color: {PALETTE['warning_soft']}; background: transparent;")
+            self.hf_status_lbl.setText(
+                f"⚠ Required for {mspec.short_name} (gated model) — needs a free 'Read' token (starting with hf_) "
+                "plus accepting its license. Click 'How to Get Token…' for exact clicks."
+            )
+
+    def _open_hf_token_guide(self) -> None:
+        mspec = get_model_spec(self.config.get_model_family())
+        dlg = HFTokenGuideDialog(
+            model_name=mspec.short_name,
+            model_repo=self.config.base_model or mspec.default_repo_id,
+            requires_token=mspec.requires_hf_token,
+            current_token=self.hf_token_edit.text().strip(),
+            parent=self,
+        )
+        if dlg.exec() == HFTokenGuideDialog.DialogCode.Accepted and dlg.saved_token:
+            self.hf_token_edit.setText(dlg.saved_token)
+            self.hf_token_changed.emit(dlg.saved_token)
+        self._refresh_hf_status_hint()
+
+    def _verify_hf_token_live(self) -> None:
+        if self._hf_verify_worker is not None and self._hf_verify_worker.isRunning():
+            return
+        tok = self.hf_token_edit.text().strip() or (detect_hf_token() or "")
+        ok_fmt, fmt_msg = validate_hf_token_format(tok)
+        if not ok_fmt:
+            self.hf_status_lbl.setStyleSheet(f"font-size: 11px; color: {PALETTE['warning_soft']}; background: transparent;")
+            self.hf_status_lbl.setText(fmt_msg)
+            return
+        mspec = get_model_spec(self.config.get_model_family())
+        self.hf_verify_btn.setEnabled(False)
+        self.hf_status_lbl.setStyleSheet(f"font-size: 11px; color: {PALETTE['accent_soft']}; background: transparent;")
+        self.hf_status_lbl.setText("Verifying token with Hugging Face…")
+        worker = _TokenVerifyWorker(
+            tok,
+            model_repo=(self.config.base_model or mspec.default_repo_id) if mspec.requires_hf_token else "",
+            parent=self,
+        )
+        worker.finished_result.connect(self._on_hf_verify_done)
+        self._hf_verify_worker = worker
+        worker.start()
+
+    def _on_hf_verify_done(self, res: dict) -> None:
+        self.hf_verify_btn.setEnabled(True)
+        if res.get("ok") and not res.get("needs_license"):
+            color = PALETTE["success_soft"]
+        elif res.get("needs_license"):
+            color = PALETTE["warning_soft"]
+        else:
+            color = PALETTE["danger_soft"]
+        self.hf_status_lbl.setStyleSheet(f"font-size: 11px; color: {color}; background: transparent;")
+        self.hf_status_lbl.setText(str(res.get("message", "")))
+
     def _save_hf_token(self) -> None:
         tok = self.hf_token_edit.text().strip()
         if not tok:
-            QMessageBox.information(self, "Enter a Token First", "Paste your Hugging Face token first to remember it.")
+            QMessageBox.information(
+                self,
+                "Enter a Token First",
+                "Paste your Hugging Face Read token (starts with 'hf_') first, or click 'How to Get Token…' for a 2-minute walkthrough.",
+            )
+            return
+        ok_fmt, fmt_msg = validate_hf_token_format(tok)
+        if not ok_fmt:
+            QMessageBox.warning(self, "Check Token Format", fmt_msg)
             return
         dest = save_hf_token(tok)
         self.hf_token_changed.emit(tok)
+        self._refresh_hf_status_hint()
         QMessageBox.information(
             self,
             "Token Saved",
@@ -576,3 +688,7 @@ class SettingsPage(QWidget):
             setattr(self.config, key, value)
         self.refresh_from_config()
         self.config_loaded.emit()
+
+    def shutdown(self) -> None:
+        if self._hf_verify_worker is not None and self._hf_verify_worker.isRunning():
+            self._hf_verify_worker.wait(1500)

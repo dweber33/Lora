@@ -84,13 +84,14 @@ FIELD_EXPLANATIONS: Dict[str, FieldExplanation] = {
         tip="Leave the default unless you want to train specifically on a custom checkpoint.",
     ),
     "hf_token": FieldExplanation(
-        label="Hugging Face Token (optional — for gated models)",
-        short_help="Needed only for gated models like Llama 3.2 or FLUX.1-dev. Never saved inside config.json.",
+        label="Hugging Face Token (only for gated models like FLUX.1-dev or Llama 3.2)",
+        short_help="Free 'Read' token starting with hf_... (not needed for SD 1.5, SDXL, Qwen 2.5, Whisper, or SpeechT5).",
         plain_english=(
-            "Passed securely to the isolated worker via the HF_TOKEN environment variable so gated models can "
-            "download without failing. You can create a free Read token at huggingface.co/settings/tokens."
+            "Only needed to download gated models (FLUX.1-dev, Llama 3.2). On Hugging Face, create a simple 'Read' token "
+            "(no Write/Fine-grained/Billing permissions needed) and click 'Agree and access repository' on the model's page. "
+            "Never saved inside config.json."
         ),
-        tip="Leave blank for open models like SD 1.5, SDXL, Qwen 2.5, Whisper, and SpeechT5.",
+        tip="Click 'How to Get Token…' for a 2-minute step-by-step walkthrough with direct links.",
     ),
     "dataset_dir": FieldExplanation(
         label="Dataset Path",
