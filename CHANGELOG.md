@@ -2,6 +2,16 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.20.0] — 2026-12-12
+
+### Added
+- **Voice Recording Start/End Buffer Helper & Edge-Cut Protection (`lora_studio/ui/dataset_builder_dialog.py`, `lora_studio/core/dataset_builder.py`):**
+  - **Start Lead-In Cue (default `0.6s`, configurable in `⚙ Studio Setup`):** Pressing `● Record (Space)` pre-warms the mic and shows a brief warm-amber `⏳ Get ready…` countdown so your Spacebar click clears before capture begins, then flashes emerald green **`🎙 SPEAK NOW`** the instant recording starts. Pressing Spacebar during lead-in cancels cleanly without saving.
+  - **Automatic End Tail Hold (default `0.4s`, configurable in `⚙ Studio Setup`):** Pressing `■ Stop & Save (Space)` holds capture quietly for `0.4s` (`⏳ Holding tail…`) before saving so trailing consonants (`s`, `t`, `d`) and natural breath decay are never chopped off even if you tap Stop a split-second early.
+  - **Quick Transport Toggle (`Start/End buffer`):** Enabled by default right on the recorder transport bar, with customizable timings (`Off` / `0.3–1.0s`) inside `⚙ Studio Setup → Audio Capture & Cleanup`.
+  - **Edge-Cut Detector & 10 ms Micro-Fade Cushion:** Automatically detects rushed starts (`0.0s`) or cut-off endings (`cut_start` / `cut_end`) with plain-English warnings, and applies a subtle 10 ms edge fade so saved WAV boundaries never click or pop.
+  - Added `test_recording_buffer_helper_lead_in_tail_hold_and_edge_cut_warnings` in `tests/test_mic_quality_and_guide.py` (**105 total tests passing**).
+
 ## [0.19.0] — 2026-12-12
 
 ### Added & Improved

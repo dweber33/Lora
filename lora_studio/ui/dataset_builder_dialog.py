@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from PySide6.QtCore import QBuffer, QByteArray, QEvent, QIODevice, QObject, QRectF, QSize, Qt, QThread, QUrl, Signal
+from PySide6.QtCore import QBuffer, QByteArray, QEvent, QIODevice, QObject, QRectF, QSize, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QImageReader, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -753,6 +753,15 @@ class DatasetBuilderDialog(QDialog):
         self._tts_engine: Any = None
         self._tts_available: bool = False
         self._tts_speaking: bool = False
+        self._rec_phase: str = "idle"  # "idle" | "lead_in" | "recording" | "tail_hold"
+        self._buffer_remaining_ms: int = 0
+        self._force_buffer_timers_for_test: bool = False
+        self._lead_in_timer = QTimer(self)
+        self._lead_in_timer.setInterval(50)
+        self._lead_in_timer.timeout.connect(self._on_lead_in_tick)
+        self._tail_hold_timer = QTimer(self)
+        self._tail_hold_timer.setInterval(50)
+        self._tail_hold_timer.timeout.connect(self._on_tail_hold_tick)
         self._audio_ctrl = VoiceAudioController(self)
         self._audio_ctrl.level_updated.connect(self._on_voice_level_updated)
         self._audio_ctrl.recording_elapsed.connect(self._on_voice_recording_elapsed)
@@ -1685,6 +1694,31 @@ class DatasetBuilderDialog(QDialog):
         chk_row.addWidget(self.v_norm_check)
         chk_row.addStretch()
         aud_col.addLayout(chk_row)
+
+        buf_row = QHBoxLayout()
+        buf_row.setSpacing(10)
+        buf_row.addWidget(QLabel("Start Lead-In:"))
+        self.v_lead_in_combo = QComboBox()
+        self.v_lead_in_combo.addItem("0.6s — Get Ready → SPEAK (Recommended)", 600)
+        self.v_lead_in_combo.addItem("0.4s — Quick lead-in", 400)
+        self.v_lead_in_combo.addItem("1.0s — Relaxed lead-in", 1000)
+        self.v_lead_in_combo.addItem("Off (0.0s — start immediately)", 0)
+        self.v_lead_in_combo.setToolTip(
+            "Brief visual countdown before recording starts so you never clip the first consonant or capture your Spacebar click."
+        )
+        buf_row.addWidget(self.v_lead_in_combo, 1)
+
+        buf_row.addWidget(QLabel("End Tail Hold:"))
+        self.v_tail_hold_combo = QComboBox()
+        self.v_tail_hold_combo.addItem("0.4s — Protect final word (Recommended)", 400)
+        self.v_tail_hold_combo.addItem("0.3s — Quick tail", 300)
+        self.v_tail_hold_combo.addItem("0.6s — Extra safe tail", 600)
+        self.v_tail_hold_combo.addItem("Off (0.0s — stop immediately)", 0)
+        self.v_tail_hold_combo.setToolTip(
+            "Keeps capturing briefly after you press Stop so trailing consonants and natural breath decay are never chopped off."
+        )
+        buf_row.addWidget(self.v_tail_hold_combo, 1)
+        aud_col.addLayout(buf_row)
         setup_root.addWidget(aud_card)
 
         # Card 3: Optional Extra Practice Words
@@ -1952,6 +1986,14 @@ class DatasetBuilderDialog(QDialog):
         self.v_auto_advance_check = QCheckBox("Auto-advance after save")
         self.v_auto_advance_check.setChecked(False)
         transport_row.addWidget(self.v_auto_advance_check)
+
+        self.v_buffer_helper_check = QCheckBox("Start/End buffer")
+        self.v_buffer_helper_check.setChecked(True)
+        self.v_buffer_helper_check.setToolTip(
+            "Adds a brief 0.6s 'Get Ready → SPEAK' lead-in before recording and a 0.4s tail hold after Stop "
+            "so you never rush the start or clip your last word (customize timings in ⚙ Studio Setup)."
+        )
+        transport_row.addWidget(self.v_buffer_helper_check)
         transport_row.addStretch()
         tp_lay.addLayout(transport_row)
 
@@ -2315,6 +2357,7 @@ class DatasetBuilderDialog(QDialog):
             self._save_text_session_if_active()
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._abort_buffer_timers(flush_tail=False)
         self._stop_tts_preview()
         self._persist_active_session_on_exit()
         self._audio_ctrl.stop_all()
@@ -2323,6 +2366,7 @@ class DatasetBuilderDialog(QDialog):
         super().closeEvent(event)
 
     def done(self, result: int) -> None:
+        self._abort_buffer_timers(flush_tail=False)
         self._stop_tts_preview()
         self._persist_active_session_on_exit()
         self._audio_ctrl.stop_all()
@@ -3802,8 +3846,10 @@ class DatasetBuilderDialog(QDialog):
         if self._syncing_voice_ui or row < 0 or row >= len(self._voice_drafts):
             return
         self._stop_tts_preview()
-        if self._audio_ctrl.is_recording and row != self._voice_line_idx:
-            self._stop_and_save_recording()
+        if row != self._voice_line_idx:
+            self._abort_buffer_timers(flush_tail=True)
+            if self._audio_ctrl.is_recording:
+                self._stop_and_save_recording()
         self._audio_ctrl.stop_playback()
         self._show_voice_line(row)
 
@@ -3973,6 +4019,7 @@ class DatasetBuilderDialog(QDialog):
         if not self._voice_drafts:
             return
         self._stop_tts_preview()
+        self._abort_buffer_timers(flush_tail=True)
         if self._audio_ctrl.is_recording:
             self._stop_and_save_recording()
         self._audio_ctrl.stop_playback()
@@ -3982,6 +4029,7 @@ class DatasetBuilderDialog(QDialog):
         if not self._voice_drafts:
             return
         self._stop_tts_preview()
+        self._abort_buffer_timers(flush_tail=True)
         if self._audio_ctrl.is_recording:
             self._stop_and_save_recording()
         self._audio_ctrl.stop_playback()
@@ -3991,13 +4039,60 @@ class DatasetBuilderDialog(QDialog):
             return
         self.v_status_lbl.setText("All script lines are recorded! Review any warnings or click 'Use This Dataset'.")
 
+    def _use_buffer_timers(self) -> bool:
+        """Use live lead-in / tail-hold timers on desktop, or when explicitly enabled in automated tests."""
+        if not hasattr(self, "v_buffer_helper_check") or not self.v_buffer_helper_check.isChecked():
+            return False
+        return self._should_open_real_mic() or self._force_buffer_timers_for_test
+
+    def _lead_in_ms(self) -> int:
+        if not self._use_buffer_timers() or not hasattr(self, "v_lead_in_combo"):
+            return 0
+        val = self.v_lead_in_combo.currentData()
+        return max(0, int(val)) if val is not None else 0
+
+    def _tail_hold_ms(self) -> int:
+        if not self._use_buffer_timers() or not hasattr(self, "v_tail_hold_combo"):
+            return 0
+        val = self.v_tail_hold_combo.currentData()
+        return max(0, int(val)) if val is not None else 0
+
+    def _abort_buffer_timers(self, *, flush_tail: bool = False) -> None:
+        if self._lead_in_timer.isActive():
+            self._lead_in_timer.stop()
+        if self._tail_hold_timer.isActive():
+            self._tail_hold_timer.stop()
+        if self._rec_phase == "lead_in":
+            self._rec_phase = "idle"
+            self._buffer_remaining_ms = 0
+        elif self._rec_phase == "tail_hold":
+            self._rec_phase = "idle"
+            self._buffer_remaining_ms = 0
+            if flush_tail and self._audio_ctrl.is_recording:
+                self._stop_and_save_recording()
+
+    def _cancel_recording_lead_in(self) -> None:
+        self._lead_in_timer.stop()
+        self._rec_phase = "idle"
+        self._buffer_remaining_ms = 0
+        self._update_recording_ui_state()
+        if hasattr(self, "v_clip_diag_lbl"):
+            self.v_clip_diag_lbl.setStyleSheet("font-size: 11px; color: #94A3B8; background: transparent;")
+            self.v_clip_diag_lbl.setText("Lead-in canceled — press Spacebar or click ● Record whenever you're ready.")
+
     def _toggle_recording(self) -> None:
         if not self._voice_drafts:
             self._preview_voice_script_without_disk_write()
         if not self._voice_drafts:
             return
+        if self._rec_phase == "lead_in":
+            self._cancel_recording_lead_in()
+            return
+        if self._rec_phase == "tail_hold":
+            # Ignore extra Spacebar taps while holding the brief end-tail cushion
+            return
         if self._audio_ctrl.is_recording:
-            self._stop_and_save_recording()
+            self._request_stop_recording()
         else:
             self._start_recording_current_line()
 
@@ -4006,15 +4101,75 @@ class DatasetBuilderDialog(QDialog):
         self._stop_tts_preview()
         self._ensure_voice_workspace_initialized()
         dev = self._selected_mic_device()
+
+        # Pre-warm microphone stream before countdown so capture starts with 0 ms hardware lag
+        if self._should_open_real_mic() and not self._audio_ctrl.is_monitoring:
+            if not self._audio_ctrl.start_monitoring(dev):
+                return
+
+        lead_ms = self._lead_in_ms()
+        if lead_ms > 0:
+            self._rec_phase = "lead_in"
+            self._buffer_remaining_ms = lead_ms
+            self._update_recording_ui_state()
+            self._lead_in_timer.start()
+            return
+
+        self._begin_actual_audio_capture()
+
+    def _on_lead_in_tick(self) -> None:
+        if self._rec_phase != "lead_in":
+            self._lead_in_timer.stop()
+            return
+        self._buffer_remaining_ms = max(0, self._buffer_remaining_ms - self._lead_in_timer.interval())
+        if self._buffer_remaining_ms <= 0:
+            self._lead_in_timer.stop()
+            self._begin_actual_audio_capture()
+        else:
+            self._update_recording_ui_state()
+
+    def _begin_actual_audio_capture(self) -> None:
+        dev = self._selected_mic_device()
         if self._should_open_real_mic():
             started = self._audio_ctrl.start_recording(dev)
             if not started:
+                self._rec_phase = "idle"
+                self._update_recording_ui_state()
                 return
         else:
             self._audio_ctrl.start_simulated_recording(sample_rate=16000)
+        self._rec_phase = "recording"
+        self._buffer_remaining_ms = 0
         self._update_recording_ui_state()
 
+    def _request_stop_recording(self) -> None:
+        if not self._audio_ctrl.is_recording:
+            return
+        tail_ms = self._tail_hold_ms()
+        if tail_ms > 0:
+            self._rec_phase = "tail_hold"
+            self._buffer_remaining_ms = tail_ms
+            self._update_recording_ui_state()
+            self._tail_hold_timer.start()
+            return
+        self._stop_and_save_recording()
+
+    def _on_tail_hold_tick(self) -> None:
+        if self._rec_phase != "tail_hold":
+            self._tail_hold_timer.stop()
+            return
+        self._buffer_remaining_ms = max(0, self._buffer_remaining_ms - self._tail_hold_timer.interval())
+        if self._buffer_remaining_ms <= 0:
+            self._tail_hold_timer.stop()
+            self._stop_and_save_recording()
+        else:
+            self._update_recording_ui_state()
+
     def _stop_and_save_recording(self) -> None:
+        self._lead_in_timer.stop()
+        self._tail_hold_timer.stop()
+        self._rec_phase = "idle"
+        self._buffer_remaining_ms = 0
         keep_mon = self.v_monitor_check.isChecked() and self._should_open_real_mic()
         samples, src_rate = self._audio_ctrl.stop_recording(keep_monitoring=keep_mon)
         if not (0 <= self._voice_line_idx < len(self._voice_drafts)):
@@ -4055,6 +4210,7 @@ class DatasetBuilderDialog(QDialog):
         if not (0 <= self._voice_line_idx < len(self._voice_drafts)):
             return
         self._stop_tts_preview()
+        self._abort_buffer_timers(flush_tail=False)
         self._audio_ctrl.stop_playback()
         if self._audio_ctrl.is_recording:
             self._audio_ctrl.stop_recording(keep_monitoring=self.v_monitor_check.isChecked() and self._should_open_real_mic())
@@ -4091,12 +4247,29 @@ class DatasetBuilderDialog(QDialog):
         self.mic_meter_lbl.setText(f"Peak: {peak_db:.1f} dBFS (RMS {rms_db:.1f})  •  {hint}")
 
     def _on_voice_recording_elapsed(self, elapsed_sec: float) -> None:
+        if self._rec_phase == "tail_hold":
+            return
         mins, secs = divmod(max(0.0, elapsed_sec), 60.0)
-        self.tp_state_badge.setText(f"● REC  {int(mins)}:{secs:04.1f}")
-        self.tp_state_badge.setStyleSheet(
-            "background-color: rgba(239, 68, 68, 65); color: #FCA5A5; border: 1px solid #EF4444; "
-            "border-radius: 9px; padding: 2px 10px; font-size: 11px; font-weight: 700;"
-        )
+        if elapsed_sec < 0.6 and self._use_buffer_timers():
+            self.tp_state_badge.setText(f"● SPEAK NOW  {int(mins)}:{secs:04.1f}")
+            self.tp_state_badge.setStyleSheet(
+                "background-color: rgba(16, 185, 129, 65); color: #A7F3D0; border: 1px solid #10B981; "
+                "border-radius: 9px; padding: 2px 10px; font-size: 11px; font-weight: 700;"
+            )
+            self.tp_sentence_lbl.setStyleSheet(
+                "background-color: #0B1120; border: 2px solid #10B981; border-radius: 10px; "
+                "padding: 18px; font-size: 19px; font-weight: 600; color: #F8FAFC;"
+            )
+        else:
+            self.tp_state_badge.setText(f"● REC  {int(mins)}:{secs:04.1f}")
+            self.tp_state_badge.setStyleSheet(
+                "background-color: rgba(239, 68, 68, 65); color: #FCA5A5; border: 1px solid #EF4444; "
+                "border-radius: 9px; padding: 2px 10px; font-size: 11px; font-weight: 700;"
+            )
+            self.tp_sentence_lbl.setStyleSheet(
+                "background-color: #0B1120; border: 2px solid #EF4444; border-radius: 10px; "
+                "padding: 18px; font-size: 19px; font-weight: 600; color: #F8FAFC;"
+            )
 
     def _on_voice_playback_finished(self) -> None:
         self._update_recording_ui_state()
@@ -4111,9 +4284,63 @@ class DatasetBuilderDialog(QDialog):
             return
         recording = self._audio_ctrl.is_recording
         playing = self._audio_ctrl.is_playing
+        phase = self._rec_phase
         draft = self._voice_drafts[self._voice_line_idx] if 0 <= self._voice_line_idx < len(self._voice_drafts) else None
         has_take = draft is not None and draft.recorded and draft.wav_path.exists()
 
+        if phase == "lead_in":
+            rem_sec = self._buffer_remaining_ms / 1000.0
+            self.v_record_btn.setEnabled(True)
+            self.v_record_btn.setText("✕ Cancel Lead-In (Space)")
+            self.v_record_btn.setStyleSheet(
+                "QPushButton { background-color: #B45309; color: #FFFFFF; border: 2px solid #F59E0B; "
+                "border-radius: 8px; padding: 8px 16px; font-size: 13px; font-weight: 700; }"
+                "QPushButton:hover { background-color: #92400E; }"
+            )
+            self.tp_sentence_lbl.setStyleSheet(
+                "background-color: #0B1120; border: 2px solid #F59E0B; border-radius: 10px; "
+                "padding: 18px; font-size: 19px; font-weight: 600; color: #FDE68A;"
+            )
+            self.tp_state_badge.setText(f"⏳ Get ready… {rem_sec:.1f}s")
+            self.tp_state_badge.setStyleSheet(
+                "background-color: rgba(245, 158, 11, 60); color: #FDE68A; border: 1px solid #F59E0B; "
+                "border-radius: 9px; padding: 2px 10px; font-size: 11px; font-weight: 700;"
+            )
+            self.v_clip_diag_lbl.setStyleSheet("font-size: 11px; font-weight: 600; color: #FDE68A; background: transparent;")
+            self.v_clip_diag_lbl.setText(f"⏳ Hold steady ({rem_sec:.1f}s) — wait for the green SPEAK cue so your first word isn't clipped.")
+            self.v_play_btn.setEnabled(False)
+            self.v_rerecord_btn.setEnabled(False)
+            if hasattr(self, "v_hear_line_btn"):
+                self.v_hear_line_btn.setEnabled(False)
+                self.v_hear_line_btn.setText("🔊 Hear Line")
+            return
+
+        if phase == "tail_hold":
+            rem_sec = self._buffer_remaining_ms / 1000.0
+            self.v_record_btn.setEnabled(False)
+            self.v_record_btn.setText(f"⏳ Saving tail… {rem_sec:.1f}s")
+            self.v_record_btn.setStyleSheet(
+                "QPushButton { background-color: #0369A1; color: #E0F2FE; border: 2px solid #38BDF8; "
+                "border-radius: 8px; padding: 8px 16px; font-size: 13px; font-weight: 700; }"
+            )
+            self.tp_sentence_lbl.setStyleSheet(
+                "background-color: #0B1120; border: 2px solid #38BDF8; border-radius: 10px; "
+                "padding: 18px; font-size: 19px; font-weight: 600; color: #E0F2FE;"
+            )
+            self.tp_state_badge.setText(f"⏳ Holding tail… {rem_sec:.1f}s")
+            self.tp_state_badge.setStyleSheet(
+                "background-color: rgba(56, 189, 248, 55); color: #BAE6FD; border: 1px solid #38BDF8; "
+                "border-radius: 9px; padding: 2px 10px; font-size: 11px; font-weight: 700;"
+            )
+            self.v_clip_diag_lbl.setStyleSheet("font-size: 11px; font-weight: 600; color: #7DD3FC; background: transparent;")
+            self.v_clip_diag_lbl.setText("⏳ Holding quiet end-tail so your final syllable & breath decay save cleanly…")
+            self.v_play_btn.setEnabled(False)
+            self.v_rerecord_btn.setEnabled(False)
+            if hasattr(self, "v_hear_line_btn"):
+                self.v_hear_line_btn.setEnabled(False)
+            return
+
+        self.v_record_btn.setEnabled(True)
         if recording:
             self.v_record_btn.setText("■ Stop && Save (Space)")
             self.v_record_btn.setStyleSheet(
@@ -4121,10 +4348,18 @@ class DatasetBuilderDialog(QDialog):
                 "border-radius: 8px; padding: 8px 16px; font-size: 13px; font-weight: 700; }"
                 "QPushButton:hover { background-color: #7F1D1D; }"
             )
-            self.tp_sentence_lbl.setStyleSheet(
-                "background-color: #0B1120; border: 2px solid #EF4444; border-radius: 10px; "
-                "padding: 18px; font-size: 19px; font-weight: 600; color: #F8FAFC;"
-            )
+            if self._use_buffer_timers():
+                self.tp_sentence_lbl.setStyleSheet(
+                    "background-color: #0B1120; border: 2px solid #10B981; border-radius: 10px; "
+                    "padding: 18px; font-size: 19px; font-weight: 600; color: #F8FAFC;"
+                )
+                self.v_clip_diag_lbl.setStyleSheet("font-size: 11px; font-weight: 600; color: #6EE7B7; background: transparent;")
+                self.v_clip_diag_lbl.setText("🎙 SPEAK NOW — pause half a beat after your last word before pressing Space.")
+            else:
+                self.tp_sentence_lbl.setStyleSheet(
+                    "background-color: #0B1120; border: 2px solid #EF4444; border-radius: 10px; "
+                    "padding: 18px; font-size: 19px; font-weight: 600; color: #F8FAFC;"
+                )
             self.v_play_btn.setEnabled(False)
             self.v_rerecord_btn.setEnabled(False)
             if hasattr(self, "v_hear_line_btn"):

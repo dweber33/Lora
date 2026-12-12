@@ -245,3 +245,98 @@ def test_gui_voice_teleprompter_mic_picker_capture_rate_badge_and_mic_help_dialo
 
     dlg.close()
     app.processEvents()
+
+
+def test_recording_buffer_helper_lead_in_tail_hold_and_edge_cut_warnings(tmp_path: Path):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    from lora_studio.core.dataset_builder import apply_edge_fade_mono, detect_speech_edge_cuts
+    from lora_studio.ui.dataset_builder_dialog import DatasetBuilderDialog
+
+    app = QApplication.instance() or QApplication([])
+
+    # 1. Core edge-cut detector & micro-fade unit checks
+    sr = 16000
+    sil = [0.0] * int(sr * 0.25)
+    speech = _make_tone(sr, 1.0)
+    assert detect_speech_edge_cuts(sil + speech + sil, sr) == (False, False)
+    assert detect_speech_edge_cuts(speech + sil, sr) == (True, False)
+    assert detect_speech_edge_cuts(sil + speech, sr) == (False, True)
+    assert detect_speech_edge_cuts(speech, sr) == (True, True)
+
+    faded = apply_edge_fade_mono(speech, sr, fade_ms=10.0)
+    assert abs(faded[0]) < 1e-6 and abs(faded[-1]) < 1e-6
+
+    # 2. GUI Start/End Buffer Helper state machine: idle -> lead_in -> cancel -> lead_in -> recording -> tail_hold -> saved
+    ws = tmp_path / "buffer_helper_ws"
+    dlg = DatasetBuilderDialog(Modality.VOICE, current_model=ModelFamily.ORPHEUS_3B, project_name="BufTest")
+    dlg.v_out_edit.setText(str(ws))
+    dlg.go_to_stage(2)
+    dlg._force_buffer_timers_for_test = True
+
+    assert dlg.v_buffer_helper_check.isChecked() is True
+    assert dlg._lead_in_ms() == 600
+    assert dlg._tail_hold_ms() == 400
+
+    # Click Record -> enters lead_in (NOT recording yet!)
+    dlg.v_record_btn.click()
+    assert dlg._rec_phase == "lead_in"
+    assert dlg._audio_ctrl.is_recording is False
+    assert "Get ready" in dlg.tp_state_badge.text()
+    assert "Cancel Lead-In" in dlg.v_record_btn.text()
+
+    # Clicking again during lead_in cancels cleanly without saving anything
+    dlg.v_record_btn.click()
+    assert dlg._rec_phase == "idle"
+    assert dlg._audio_ctrl.is_recording is False
+    assert not (ws / "buftest_001.wav").exists()
+
+    # Start again and step lead-in timer to 0 -> begins actual capture with SPEAK NOW cue
+    dlg.v_record_btn.click()
+    assert dlg._rec_phase == "lead_in"
+    for _ in range(15):
+        if dlg._rec_phase != "lead_in":
+            break
+        dlg._on_lead_in_tick()
+    assert dlg._rec_phase == "recording"
+    assert dlg._audio_ctrl.is_recording is True
+    assert "SPEAK NOW" in dlg.v_clip_diag_lbl.text()
+
+    # Speak during recording (with clean leading silence), then click Stop -> enters tail_hold while STILL capturing!
+    dlg._audio_ctrl.inject_test_audio_chunk(sil + speech, sr)
+    dlg.v_record_btn.click()
+    assert dlg._rec_phase == "tail_hold"
+    assert dlg._audio_ctrl.is_recording is True
+    assert dlg.v_record_btn.isEnabled() is False
+    assert "Holding tail" in dlg.tp_state_badge.text()
+
+    # Trailing quiet cushion captured during tail_hold -> saves cleanly with zero edge-cut warnings!
+    dlg._audio_ctrl.inject_test_audio_chunk(sil, sr)
+    for _ in range(12):
+        if dlg._rec_phase != "tail_hold":
+            break
+        dlg._on_tail_hold_tick()
+
+    assert dlg._rec_phase == "idle"
+    assert dlg._audio_ctrl.is_recording is False
+    assert (ws / "buftest_001.wav").exists()
+    assert dlg._voice_drafts[0].recorded is True
+    assert dlg._voice_drafts[0].cut_start is False
+    assert dlg._voice_drafts[0].cut_end is False
+    assert dlg._voice_drafts[0].warnings == []
+
+    # Verify rushed start / cut-off end warning fires if user turns buffer OFF and cuts off speech
+    dlg.v_buffer_helper_check.setChecked(False)
+    dlg._step_voice_line(1)
+    dlg.v_record_btn.click()
+    assert dlg._rec_phase == "recording"
+    dlg._audio_ctrl.inject_test_audio_chunk(speech, sr)
+    dlg.v_record_btn.click()
+    assert dlg._voice_drafts[1].cut_start is True
+    assert dlg._voice_drafts[1].cut_end is True
+    assert any("Rushed start" in w for w in dlg._voice_drafts[1].warnings)
+    assert any("Ended too soon" in w for w in dlg._voice_drafts[1].warnings)
+
+    dlg.close()
+    app.processEvents()

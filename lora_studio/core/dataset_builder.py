@@ -205,6 +205,8 @@ class VoiceRecordingMetrics:
     too_quiet: bool = False
     too_long: bool = False
     too_short: bool = False
+    cut_start: bool = False
+    cut_end: bool = False
     updated_at: str = ""
 
 
@@ -225,6 +227,8 @@ class VoiceClipDraft:
     too_quiet: bool = False
     too_long: bool = False
     too_short: bool = False
+    cut_start: bool = False
+    cut_end: bool = False
     updated_at: str = ""
 
     @property
@@ -240,6 +244,10 @@ class VoiceClipDraft:
             notes.append(f"Over 15s ({self.duration_sec:.1f}s) — re-record a bit brisker for cleaner training")
         if self.too_short:
             notes.append(f"Very short ({self.duration_sec:.2f}s) — verify the full sentence was captured")
+        if self.cut_start:
+            notes.append("Rushed start — speech began right at 0.0s (wait for the green SPEAK cue)")
+        if self.cut_end:
+            notes.append("Ended too soon — speech was still active at Stop (pause a beat before stopping)")
         return notes
 
 
@@ -1805,6 +1813,51 @@ def normalize_rms_loudness(
     return [max(-1.0, min(1.0, s * gain)) for s in samples]
 
 
+def detect_speech_edge_cuts(
+    samples: Sequence[float],
+    sample_rate: int = 16000,
+    *,
+    edge_window_sec: float = 0.04,
+    active_dbfs: float = -34.0,
+) -> Tuple[bool, bool]:
+    """Detect if speech was already active right at 0.0s (rushed start) or still active at stop (cut-off end)."""
+    n = len(samples)
+    sr = max(8000, int(sample_rate or 16000))
+    if n < int(sr * 0.25):
+        return (False, False)
+
+    win = max(1, min(n // 4, int(round(sr * edge_window_sec))))
+    thresh = 10.0 ** (active_dbfs / 20.0)
+
+    def _window_rms(chunk: Sequence[float]) -> float:
+        if not chunk:
+            return 0.0
+        sq = sum(s * s for s in chunk)
+        return math.sqrt(sq / float(len(chunk)))
+
+    cut_start = _window_rms(samples[:win]) >= thresh
+    cut_end = _window_rms(samples[-win:]) >= thresh
+    return (cut_start, cut_end)
+
+
+def apply_edge_fade_mono(
+    samples: Sequence[float],
+    sample_rate: int = 16000,
+    fade_ms: float = 10.0,
+) -> List[float]:
+    """Apply a gentle micro fade-in and fade-out (default 10 ms) to prevent digital clicks at clip boundaries."""
+    out = list(samples)
+    n = len(out)
+    if n < 8 or sample_rate <= 0 or fade_ms <= 0.0:
+        return out
+    fade_len = min(n // 4, max(1, int(round(sample_rate * (fade_ms / 1000.0)))))
+    for i in range(fade_len):
+        gain = i / float(fade_len)
+        out[i] *= gain
+        out[n - 1 - i] *= gain
+    return out
+
+
 def save_recorded_wav(
     samples: Sequence[float],
     src_sample_rate: int,
@@ -1824,6 +1877,7 @@ def save_recorded_wav(
     raw_rms_db, raw_peak_db = compute_audio_levels_dbfs(samples)
     clipped = raw_peak_db >= -0.3
     too_quiet = len(samples) > 0 and raw_peak_db < -24.0
+    cut_start, cut_end = detect_speech_edge_cuts(samples, src_sample_rate)
 
     save_sr = int(target_sample_rate) if (target_sample_rate and target_sample_rate > 0) else max(8000, int(src_sample_rate or 16000))
     if save_sr != src_sample_rate:
@@ -1843,6 +1897,7 @@ def save_recorded_wav(
                 peak_ceiling_dbfs=peak_ceiling_dbfs,
                 sample_rate=save_sr,
             )
+    processed = apply_edge_fade_mono(processed, sample_rate=save_sr, fade_ms=10.0)
 
     final_rms_db, final_peak_db = compute_audio_levels_dbfs(processed)
     pcm16 = mono_floats_to_pcm16_bytes(processed)
@@ -1867,6 +1922,8 @@ def save_recorded_wav(
         too_quiet=too_quiet,
         too_long=duration_sec > max_duration_sec,
         too_short=0.0 < duration_sec < 1.0,
+        cut_start=cut_start,
+        cut_end=cut_end,
     )
 
 
@@ -1936,6 +1993,8 @@ def apply_metrics_to_voice_draft(
     draft.too_quiet = metrics.too_quiet
     draft.too_long = metrics.too_long
     draft.too_short = metrics.too_short
+    draft.cut_start = metrics.cut_start
+    draft.cut_end = metrics.cut_end
     draft.updated_at = timestamp if timestamp is not None else datetime.now().isoformat(timespec="seconds")
 
 
