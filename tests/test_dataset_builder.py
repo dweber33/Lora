@@ -647,3 +647,60 @@ def test_voice_teleprompter_recording_ui_states_and_progress(tmp_path: Path):
     assert prog.total_duration_sec > 3.5
 
     dlg.close()
+
+
+def test_choose_input_format_prefers_native_studio_rate_over_16khz():
+    """Recorder must prefer native preferredFormat() / 48k / 44.1k / 24k instead of letting WASAPI downsample to 16 kHz."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtMultimedia import QAudioFormat
+    from PySide6.QtWidgets import QApplication
+
+    from lora_studio.ui.dataset_builder_dialog import VoiceAudioController
+
+    _ = QApplication.instance() or QApplication([])
+    ctrl = VoiceAudioController()
+
+    class _FakeAudioDevice:
+        def __init__(self, pref_rate: int, pref_ch: int, pref_sf, supported_rates: set[int], mono_ok: bool = True):
+            self._pref = QAudioFormat()
+            self._pref.setSampleRate(pref_rate)
+            self._pref.setChannelCount(pref_ch)
+            self._pref.setSampleFormat(pref_sf)
+            self._supported_rates = supported_rates
+            self._mono_ok = mono_ok
+
+        def preferredFormat(self):  # noqa: N802
+            return self._pref
+
+        def isFormatSupported(self, fmt) -> bool:  # noqa: N802
+            if fmt.sampleRate() not in self._supported_rates:
+                return False
+            if fmt.channelCount() == 1 and not self._mono_ok:
+                return False
+            return True
+
+    # 1. Windows WASAPI mic that accepts BOTH 16 kHz and 48 kHz -> MUST pick 48 kHz (never silently downsample to 16 kHz!)
+    wasapi_48k = _FakeAudioDevice(48000, 2, QAudioFormat.SampleFormat.Float, {16000, 44100, 48000}, mono_ok=True)
+    chosen = ctrl._choose_input_format(wasapi_48k)
+    assert chosen.sampleRate() == 48000
+    assert chosen.channelCount() == 1
+    assert chosen.sampleFormat() == QAudioFormat.SampleFormat.Int16
+
+    # 2. Studio mic whose WASAPI shared mode only allows native stereo Float32 at 48 kHz -> returns preferredFormat() at 48 kHz
+    stereo_only_48k = _FakeAudioDevice(48000, 2, QAudioFormat.SampleFormat.Float, {48000}, mono_ok=False)
+    chosen_s = ctrl._choose_input_format(stereo_only_48k)
+    assert chosen_s.sampleRate() == 48000
+    assert chosen_s.channelCount() == 2
+    assert chosen_s.sampleFormat() == QAudioFormat.SampleFormat.Float
+
+    # 3. 44.1 kHz mic that also accepts 16 kHz -> picks 44.1 kHz
+    mic_44k = _FakeAudioDevice(44100, 1, QAudioFormat.SampleFormat.Int16, {16000, 44100}, mono_ok=True)
+    assert ctrl._choose_input_format(mic_44k).sampleRate() == 44100
+
+    # 4. Device with empty/invalid preferredFormat() supporting 24 kHz & 16 kHz -> picks 24 kHz over 16 kHz
+    mic_24k = _FakeAudioDevice(0, 0, QAudioFormat.SampleFormat.Unknown, {16000, 24000}, mono_ok=True)
+    assert ctrl._choose_input_format(mic_24k).sampleRate() == 24000
+
+    # 5. True 16 kHz-only headset (no higher rate supported) -> cleanly falls back to 16 kHz
+    headset_16k = _FakeAudioDevice(16000, 1, QAudioFormat.SampleFormat.Int16, {16000}, mono_ok=True)
+    assert ctrl._choose_input_format(headset_16k).sampleRate() == 16000

@@ -395,18 +395,54 @@ class VoiceAudioController(QObject):
         return "int16"
 
     def _choose_input_format(self, device: Any) -> Any:
-        fmt = QAudioFormat()
-        fmt.setSampleRate(16000)
-        fmt.setChannelCount(1)
-        fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+        """Select the mic's native sample rate (preferring >=24 kHz studio rates; only falling back to 16 kHz)."""
+
+        def _make_mono_int16(rate: int) -> Any:
+            f = QAudioFormat()
+            f.setSampleRate(rate)
+            f.setChannelCount(1)
+            f.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+            return f
+
         try:
-            if device is not None and device.isFormatSupported(fmt):
-                return fmt
             if device is not None:
-                return device.preferredFormat()
+                pref = device.preferredFormat()
+                pref_rate = int(pref.sampleRate() or 0) if pref is not None else 0
+                pref_ch = int(pref.channelCount() or 0) if pref is not None else 0
+                pref_sf = pref.sampleFormat() if pref is not None else QAudioFormat.SampleFormat.Unknown
+                pref_valid = pref_rate >= 8000 and pref_ch >= 1 and pref_sf != QAudioFormat.SampleFormat.Unknown
+
+                # 1. Prefer the microphone's true native rate when it is >= 24 kHz (ideal for Orpheus 24 kHz SNAC)
+                if pref_valid and pref_rate >= 24000:
+                    mono_native = _make_mono_int16(pref_rate)
+                    if device.isFormatSupported(mono_native):
+                        return mono_native
+                    if device.isFormatSupported(pref):
+                        return pref
+
+                # 2. Try standard studio mono Int16 rates in descending order (never silently downsampling to 16 kHz)
+                for rate in (48000, 44100, 24000):
+                    cand = _make_mono_int16(rate)
+                    if device.isFormatSupported(cand):
+                        return cand
+
+                # 3. Use device.preferredFormat() even if < 24 kHz (e.g. a 16 kHz-only Bluetooth headset)
+                if pref_valid:
+                    mono_pref = _make_mono_int16(pref_rate)
+                    if device.isFormatSupported(mono_pref):
+                        return mono_pref
+                    if device.isFormatSupported(pref):
+                        return pref
+
+                # 4. Final fallback: 16 kHz mono Int16 if nothing higher is supported
+                fb16 = _make_mono_int16(16000)
+                if device.isFormatSupported(fb16):
+                    return fb16
+                if pref is not None and pref_rate > 0:
+                    return pref
         except Exception:
             pass
-        return fmt
+        return _make_mono_int16(16000)
 
     def start_monitoring(self, device: Any) -> bool:
         if not HAS_QT_MULTIMEDIA or device is None:

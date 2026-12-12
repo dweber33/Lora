@@ -2,6 +2,13 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.16.3] — 2026-12-12
+
+### Fixed
+- **Capture True Native Studio Microphone Rate Instead of 16 kHz WASAPI Downsampling (`lora_studio/ui/dataset_builder_dialog.py`):**
+  - Updated `VoiceAudioController._choose_input_format()` to prefer the microphone's native `device.preferredFormat()` (>= 24 kHz) and studio mono Int16 rates (`48,000` → `44,100` → `24,000` Hz), falling back to `16,000` Hz only when no higher rate is supported — preserving full 24 kHz high-frequency fidelity for Orpheus 3B SNAC voice cloning.
+  - Added unit test `test_choose_input_format_prefers_native_studio_rate_over_16khz` in `tests/test_dataset_builder.py` (**99 total tests passing**).
+
 ## [0.16.2] — 2026-12-12
 
 ### Fixed
