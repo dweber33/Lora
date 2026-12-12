@@ -1471,35 +1471,157 @@ class DatasetBuilderDialog(QDialog):
         layout.setContentsMargins(0, 4, 0, 0)
         layout.setSpacing(8)
 
-        # Row 1: Compact Workspace, Script & Microphone Config Card
+        # Row 1: Compact 1-Row Primary Studio Toolbar (Mic + Quality Badge + Quick Actions)
         cfg_card = QFrame()
         cfg_card.setObjectName("Card")
-        grid = QGridLayout(cfg_card)
-        grid.setContentsMargins(12, 10, 12, 10)
-        grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(6)
+        cfg_col = QVBoxLayout(cfg_card)
+        cfg_col.setContentsMargins(12, 8, 12, 8)
+        cfg_col.setSpacing(6)
 
-        grid.addWidget(QLabel("Clip Prefix / Speaker:"), 0, 0)
+        toolbar = QHBoxLayout()
+        toolbar.setSpacing(8)
+
+        mic_lbl = QLabel("Mic:")
+        mic_lbl.setStyleSheet("font-size: 12px; font-weight: 700; color: #CBD5E1; background: transparent;")
+        toolbar.addWidget(mic_lbl)
+
+        self.v_mic_combo = QComboBox()
+        self.v_mic_combo.setMinimumWidth(240)
+        self.v_mic_combo.currentIndexChanged.connect(self._on_mic_selection_changed)
+        toolbar.addWidget(self.v_mic_combo, 2)
+
+        self.v_mic_quality_badge = QLabel("No Microphone")
+        self.v_mic_quality_badge.setStyleSheet(
+            "background-color: rgba(51, 65, 85, 95); color: #CBD5E1; border: 1px solid #475569; "
+            "border-radius: 8px; padding: 3px 10px; font-size: 11px; font-weight: 700;"
+        )
+        toolbar.addWidget(self.v_mic_quality_badge)
+
+        self.v_refresh_mics_btn = QPushButton("↻")
+        self.v_refresh_mics_btn.setObjectName("SecondaryButton")
+        self.v_refresh_mics_btn.setFixedWidth(36)
+        self.v_refresh_mics_btn.setToolTip("Refresh connected microphones")
+        self.v_refresh_mics_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.v_refresh_mics_btn.clicked.connect(lambda _checked=False: self._on_refresh_mics_clicked())
+        toolbar.addWidget(self.v_refresh_mics_btn)
+
+        self.v_mic_help_btn = QPushButton("? Mic Help")
+        self.v_mic_help_btn.setObjectName("SecondaryButton")
+        self.v_mic_help_btn.setToolTip("Open the live Mic & Recording Guide (hardware kHz check, Bluetooth vs. USB, distance, and tags)")
+        self.v_mic_help_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.v_mic_help_btn.clicked.connect(self._open_mic_guide_dialog)
+        toolbar.addWidget(self.v_mic_help_btn)
+
+        toolbar.addSpacing(4)
+
+        self.v_setup_toggle_btn = QPushButton("⚙ Studio & Script Setup ▾")
+        self.v_setup_toggle_btn.setObjectName("SecondaryButton")
+        self.v_setup_toggle_btn.setCheckable(True)
+        self.v_setup_toggle_btn.setChecked(False)
+        self.v_setup_toggle_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.v_setup_toggle_btn.setToolTip(
+            "Expand or collapse workspace folder, script length, tier upgrade, script import, capture rate, audio processing, and optional practice words."
+        )
+        self.v_setup_toggle_btn.toggled.connect(self._on_voice_setup_drawer_toggled)
+        toolbar.addWidget(self.v_setup_toggle_btn)
+
+        self.v_resume_btn = QPushButton("Resume…")
+        self.v_resume_btn.setObjectName("SecondaryButton")
+        self.v_resume_btn.setToolTip("Load voice_session.json from an existing folder to resume right where you left off")
+        self.v_resume_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.v_resume_btn.clicked.connect(self._browse_resume_voice_session)
+        toolbar.addWidget(self.v_resume_btn)
+
+        self.tp_open_btn = QPushButton("Open Folder")
+        self.tp_open_btn.setObjectName("SecondaryButton")
+        self.tp_open_btn.setEnabled(False)
+        self.tp_open_btn.setToolTip("Open the current recording folder in File Explorer")
+        self.tp_open_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.tp_open_btn.clicked.connect(self._open_voice_folder)
+        toolbar.addWidget(self.tp_open_btn)
+
+        cfg_col.addLayout(toolbar)
+
+        # Inline warning note (shown only when mic is capped/upsampled/missing; hidden when clean Studio HD)
+        self.v_mic_quality_note = QLabel("")
+        self.v_mic_quality_note.setWordWrap(True)
+        self.v_mic_quality_note.setStyleSheet("font-size: 11px; color: #FDE68A; background: transparent;")
+        self.v_mic_quality_note.setVisible(False)
+        cfg_col.addWidget(self.v_mic_quality_note)
+
+        # Collapsible Studio & Script Setup Drawer (collapsed by default to keep recording studio uncluttered)
+        self.v_setup_drawer = QFrame()
+        self.v_setup_drawer.setObjectName("SubCard")
+        drawer_lay = QVBoxLayout(self.v_setup_drawer)
+        drawer_lay.setContentsMargins(12, 10, 12, 10)
+        drawer_lay.setSpacing(8)
+
+        # Drawer Row 1: Workspace & Script controls
+        ws_row = QHBoxLayout()
+        ws_row.setSpacing(8)
+        ws_row.addWidget(QLabel("Clip Prefix / Speaker:"))
         self.v_speaker_edit = QLineEdit("clip")
+        self.v_speaker_edit.setMaximumWidth(180)
         self.v_speaker_edit.setToolTip("Used for output filenames (e.g. clip_001.wav) and speaker metadata.")
-        grid.addWidget(self.v_speaker_edit, 0, 1)
+        ws_row.addWidget(self.v_speaker_edit)
 
-        grid.addWidget(QLabel("Script Clips:"), 0, 2)
+        ws_row.addWidget(QLabel("Script Clips:"))
         self.v_count_spin = QSpinBox()
         self.v_count_spin.setRange(5, 1200)
         self.v_count_spin.setValue(30)
         self.v_count_spin.setFixedWidth(82)
-        grid.addWidget(self.v_count_spin, 0, 3)
+        ws_row.addWidget(self.v_count_spin)
 
-        grid.addWidget(QLabel("Custom Words:"), 0, 4)
-        self.v_terms_edit = QLineEdit()
-        self.v_terms_edit.setPlaceholderText("Optional: Term, or Term = PRON-un-see-AY-shun")
-        self.v_terms_edit.setToolTip(
-            "Comma-separated custom names or jargon. Optionally add '= HINT' (e.g. 'PyTorch = PIE-torch') "
-            "to show a pronunciation chip in the Phonetic Helper — the '= HINT' part is automatically stripped from saved .txt transcripts."
+        ws_row.addWidget(QLabel("Dataset Folder:"))
+        self.v_out_edit = QLineEdit(str(default_datasets_dir() / "my_voice_dataset"))
+        self.v_out_edit.editingFinished.connect(self._check_and_resume_voice_dir)
+        ws_row.addWidget(self.v_out_edit, 1)
+
+        v_browse_btn = QPushButton("Browse…")
+        v_browse_btn.setObjectName("SecondaryButton")
+        v_browse_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        v_browse_btn.clicked.connect(self._browse_voice_out)
+        ws_row.addWidget(v_browse_btn)
+        drawer_lay.addLayout(ws_row)
+
+        # Drawer Row 2: Script actions + Capture Rate + Audio Processing
+        audio_row = QHBoxLayout()
+        audio_row.setSpacing(10)
+
+        rate_lbl = QLabel("Capture Rate:")
+        rate_lbl.setStyleSheet("font-size: 12px; color: #CBD5E1; background: transparent;")
+        audio_row.addWidget(rate_lbl)
+        self.v_capture_rate_combo = QComboBox()
+        self.v_capture_rate_combo.setMinimumWidth(165)
+        self.v_capture_rate_combo.setToolTip(
+            "Defaults to Auto (Native) so your microphone records at its true hardware sample rate "
+            "without silent downsampling or misleading software upsampling."
         )
-        self.v_terms_edit.textChanged.connect(self._on_voice_custom_terms_changed)
-        grid.addWidget(self.v_terms_edit, 0, 5)
+        self.v_capture_rate_combo.currentIndexChanged.connect(self._on_capture_rate_changed)
+        audio_row.addWidget(self.v_capture_rate_combo)
+
+        self.v_monitor_check = QCheckBox("Live mic meter")
+        self.v_monitor_check.setChecked(True)
+        self.v_monitor_check.toggled.connect(self._on_monitor_toggled)
+        audio_row.addWidget(self.v_monitor_check)
+
+        self.v_trim_check = QCheckBox("Auto-trim silence (>0.25s)")
+        self.v_trim_check.setChecked(True)
+        audio_row.addWidget(self.v_trim_check)
+
+        self.v_norm_check = QCheckBox("Match loudness (-18 dBFS RMS)")
+        self.v_norm_check.setToolTip(
+            "Normalizes average speech loudness across clips to -18 dBFS RMS with a -1 dBFS ceiling (more consistent for TTS than peak-only normalization)."
+        )
+        self.v_norm_check.setChecked(True)
+        audio_row.addWidget(self.v_norm_check)
+        audio_row.addStretch()
+
+        self.v_build_btn = QPushButton("Build / Update Script")
+        self.v_build_btn.setObjectName("PrimaryButton")
+        self.v_build_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.v_build_btn.clicked.connect(self._run_voice_workspace_build)
+        audio_row.addWidget(self.v_build_btn)
 
         self.v_upgrade_btn = QPushButton("⬆ Upgrade Tier…")
         self.v_upgrade_btn.setObjectName("SecondaryButton")
@@ -1508,96 +1630,7 @@ class DatasetBuilderDialog(QDialog):
         )
         self.v_upgrade_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.v_upgrade_btn.clicked.connect(self._on_upgrade_voice_tier_clicked)
-        grid.addWidget(self.v_upgrade_btn, 0, 6)
-
-        grid.addWidget(QLabel("Dataset Folder:"), 1, 0)
-        self.v_out_edit = QLineEdit(str(default_datasets_dir() / "my_voice_dataset"))
-        self.v_out_edit.editingFinished.connect(self._check_and_resume_voice_dir)
-        grid.addWidget(self.v_out_edit, 1, 1, 1, 2)
-
-        v_browse_btn = QPushButton("Browse…")
-        v_browse_btn.setObjectName("SecondaryButton")
-        v_browse_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        v_browse_btn.clicked.connect(self._browse_voice_out)
-        grid.addWidget(v_browse_btn, 1, 3)
-
-        self.v_resume_btn = QPushButton("Resume Saved Session…")
-        self.v_resume_btn.setObjectName("SecondaryButton")
-        self.v_resume_btn.setToolTip("Load voice_session.json from an existing folder to resume right where you left off")
-        self.v_resume_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.v_resume_btn.clicked.connect(self._browse_resume_voice_session)
-        grid.addWidget(self.v_resume_btn, 1, 4)
-
-        self.v_build_btn = QPushButton("Build / Update Script")
-        self.v_build_btn.setObjectName("PrimaryButton")
-        self.v_build_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.v_build_btn.clicked.connect(self._run_voice_workspace_build)
-        grid.addWidget(self.v_build_btn, 1, 5)
-
-        self.tp_open_btn = QPushButton("Open Recording Folder")
-        self.tp_open_btn.setObjectName("SecondaryButton")
-        self.tp_open_btn.setEnabled(False)
-        self.tp_open_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.tp_open_btn.clicked.connect(self._open_voice_folder)
-        grid.addWidget(self.tp_open_btn, 1, 6)
-
-        # Row 2 inside config card: Microphone picker + Capture Rate + Refresh/Help + Audio options
-        grid.addWidget(QLabel("Microphone:"), 2, 0)
-        mic_row = QHBoxLayout()
-        mic_row.setSpacing(6)
-        self.v_mic_combo = QComboBox()
-        self.v_mic_combo.setMinimumWidth(220)
-        self.v_mic_combo.currentIndexChanged.connect(self._on_mic_selection_changed)
-        mic_row.addWidget(self.v_mic_combo, 2)
-
-        rate_lbl = QLabel("Capture Rate:")
-        rate_lbl.setStyleSheet("font-size: 11px; color: #94A3B8; background: transparent;")
-        mic_row.addWidget(rate_lbl)
-        self.v_capture_rate_combo = QComboBox()
-        self.v_capture_rate_combo.setMinimumWidth(145)
-        self.v_capture_rate_combo.setToolTip(
-            "Defaults to Auto (Native) so your microphone records at its true hardware sample rate "
-            "without silent downsampling or misleading software upsampling."
-        )
-        self.v_capture_rate_combo.currentIndexChanged.connect(self._on_capture_rate_changed)
-        mic_row.addWidget(self.v_capture_rate_combo, 1)
-        grid.addLayout(mic_row, 2, 1, 1, 2)
-
-        mic_btns = QHBoxLayout()
-        mic_btns.setSpacing(5)
-        self.v_refresh_mics_btn = QPushButton("↻ Mics")
-        self.v_refresh_mics_btn.setObjectName("SecondaryButton")
-        self.v_refresh_mics_btn.setFixedWidth(68)
-        self.v_refresh_mics_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.v_refresh_mics_btn.clicked.connect(self._refresh_mic_devices)
-        mic_btns.addWidget(self.v_refresh_mics_btn)
-
-        self.v_mic_help_btn = QPushButton("? Mic Help")
-        self.v_mic_help_btn.setObjectName("SecondaryButton")
-        self.v_mic_help_btn.setToolTip("Open the live Mic & Recording Guide (hardware kHz check, Bluetooth vs. USB, distance, and tags)")
-        self.v_mic_help_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.v_mic_help_btn.clicked.connect(self._open_mic_guide_dialog)
-        mic_btns.addWidget(self.v_mic_help_btn)
-        grid.addLayout(mic_btns, 2, 3)
-
-        audio_opts = QHBoxLayout()
-        audio_opts.setSpacing(10)
-        self.v_monitor_check = QCheckBox("Live mic meter")
-        self.v_monitor_check.setChecked(True)
-        self.v_monitor_check.toggled.connect(self._on_monitor_toggled)
-        audio_opts.addWidget(self.v_monitor_check)
-
-        self.v_trim_check = QCheckBox("Auto-trim silence (>0.25s)")
-        self.v_trim_check.setChecked(True)
-        audio_opts.addWidget(self.v_trim_check)
-
-        self.v_norm_check = QCheckBox("Match loudness (-18 dBFS RMS)")
-        self.v_norm_check.setToolTip(
-            "Normalizes average speech loudness across clips to -18 dBFS RMS with a -1 dBFS ceiling (more consistent for TTS than peak-only normalization)."
-        )
-        self.v_norm_check.setChecked(True)
-        audio_opts.addWidget(self.v_norm_check)
-        audio_opts.addStretch()
+        audio_row.addWidget(self.v_upgrade_btn)
 
         self.v_import_script_btn = QPushButton("📄 Import / Paste Script (.txt)…")
         self.v_import_script_btn.setObjectName("SecondaryButton")
@@ -1606,24 +1639,38 @@ class DatasetBuilderDialog(QDialog):
             "Load a .txt file or paste any article, story, or public-domain book excerpt — automatically splits it into smooth 10–18 word teleprompter lines and appends them after your existing recordings."
         )
         self.v_import_script_btn.clicked.connect(self._on_import_custom_script_clicked)
-        audio_opts.addWidget(self.v_import_script_btn)
-        grid.addLayout(audio_opts, 2, 4, 1, 3)
+        audio_row.addWidget(self.v_import_script_btn)
+        drawer_lay.addLayout(audio_row)
 
-        # Row 3 inside config card: Prominent Live Mic Quality Badge + Plain-English Inline Note
-        qual_row = QHBoxLayout()
-        qual_row.setSpacing(10)
-        self.v_mic_quality_badge = QLabel("No Microphone")
-        self.v_mic_quality_badge.setStyleSheet(
-            "background-color: rgba(51, 65, 85, 95); color: #CBD5E1; border: 1px solid #475569; "
-            "border-radius: 8px; padding: 3px 10px; font-size: 11px; font-weight: 700;"
+        # Drawer Row 3: Optional Practice Words with clear plain-English explanation
+        terms_row = QHBoxLayout()
+        terms_row.setSpacing(8)
+        terms_lbl = QLabel("Extra Words / Names (Optional):")
+        terms_lbl.setStyleSheet("font-size: 12px; color: #CBD5E1; background: transparent;")
+        terms_row.addWidget(terms_lbl)
+        self.v_terms_edit = QLineEdit()
+        self.v_terms_edit.setPlaceholderText(
+            "Leave blank for normal voice cloning — or enter names/brands (e.g. Antigravity, PyTorch = PIE-torch)"
         )
-        qual_row.addWidget(self.v_mic_quality_badge)
+        self.v_terms_edit.setToolTip(
+            "Optional: type uncommon names, brands, or jargon you want extra practice sentences generated for "
+            "(then click 'Build / Update Script'). Add '= HINT' after a word to show a speaking hint in the Phonetic Helper "
+            "without adding '= HINT' to the saved .txt transcript."
+        )
+        self.v_terms_edit.textChanged.connect(self._on_voice_custom_terms_changed)
+        terms_row.addWidget(self.v_terms_edit, 1)
+        drawer_lay.addLayout(terms_row)
 
-        self.v_mic_quality_note = QLabel("")
-        self.v_mic_quality_note.setWordWrap(True)
-        self.v_mic_quality_note.setStyleSheet("font-size: 11px; color: #CBD5E1; background: transparent;")
-        qual_row.addWidget(self.v_mic_quality_note, 1)
-        grid.addLayout(qual_row, 3, 0, 1, 7)
+        terms_help = QLabel(
+            "What is this? Leave it blank for normal voice cloning. Only fill it in if your voice needs to say specific "
+            "uncommon names, brands, or jargon — then click 'Build / Update Script' to mix extra practice lines into your script."
+        )
+        terms_help.setWordWrap(True)
+        terms_help.setStyleSheet("font-size: 11px; color: #94A3B8; background: transparent;")
+        drawer_lay.addWidget(terms_help)
+
+        self.v_setup_drawer.setVisible(False)
+        cfg_col.addWidget(self.v_setup_drawer)
         layout.addWidget(cfg_card)
 
         # Row 2: Live Per-Category Progress & Total Duration Banner
@@ -2885,9 +2932,31 @@ class DatasetBuilderDialog(QDialog):
         except Exception:
             pass
 
-    def _refresh_mic_devices(self, devices_override: Optional[List[Tuple[str, Any]]] = None) -> None:
+    def _on_voice_setup_drawer_toggled(self, expanded: bool) -> None:
+        if hasattr(self, "v_setup_drawer"):
+            self.v_setup_drawer.setVisible(bool(expanded))
+        if hasattr(self, "v_setup_toggle_btn"):
+            self.v_setup_toggle_btn.setText(
+                "⚙ Hide Studio Setup ▴" if expanded else "⚙ Studio & Script Setup ▾"
+            )
+
+    def _on_refresh_mics_clicked(self) -> None:
+        self._refresh_mic_devices()
+        if hasattr(self, "v_status_lbl"):
+            count = len(self._voice_devices)
+            if count:
+                cur = self.v_mic_combo.currentText()
+                self.v_status_lbl.setText(f"✓ Refreshed microphones ({count} found) — active: {cur}")
+            else:
+                self.v_status_lbl.setText("⚠ No microphones detected — check your USB/Bluetooth connection and click ↻.")
+
+    def _refresh_mic_devices(self, *, devices_override: Optional[List[Tuple[str, Any]]] = None) -> None:
         if not hasattr(self, "v_mic_combo"):
             return
+        prev_desc = ""
+        if self._voice_devices and 0 <= self.v_mic_combo.currentIndex() < len(self._voice_devices):
+            prev_desc = str(self._voice_devices[self.v_mic_combo.currentIndex()][0] or "")
+
         self._syncing_voice_ui = True
         try:
             self.v_mic_combo.clear()
@@ -2901,9 +2970,13 @@ class DatasetBuilderDialog(QDialog):
                 self.v_mic_combo.setEnabled(False)
             else:
                 self.v_mic_combo.setEnabled(True)
-                for _desc, dev in self._voice_devices:
+                restore_idx = 0
+                for idx, (desc, dev) in enumerate(self._voice_devices):
                     prof = inspect_audio_input_device(dev)
                     self.v_mic_combo.addItem(format_mic_dropdown_label(prof))
+                    if prev_desc and str(desc or "") == prev_desc:
+                        restore_idx = idx
+                self.v_mic_combo.setCurrentIndex(restore_idx)
         finally:
             self._syncing_voice_ui = False
 
@@ -2999,6 +3072,8 @@ class DatasetBuilderDialog(QDialog):
             if tone == "warn"
             else "font-size: 11px; color: #94A3B8; background: transparent;"
         )
+        # Keep the toolbar super clean when mic is Studio HD; show inline note whenever there's a warning or no mic
+        self.v_mic_quality_note.setVisible(bool(note_txt) and tone != "good")
 
     def _on_mic_selection_changed(self, _idx: int) -> None:
         if self._syncing_voice_ui or self.modality != Modality.VOICE:
@@ -3576,20 +3651,40 @@ class DatasetBuilderDialog(QDialog):
         )
         self.voice_progress_pills_row.addWidget(tier_pill)
 
+        # Compact progress pill (replaces 12+ cramped/truncated category pills with crisp, readable pills)
+        all_done = summary.total_count > 0 and summary.recorded_count >= summary.total_count
+        prog_bg = "rgba(16, 185, 129, 45)" if all_done else "rgba(59, 130, 246, 36)"
+        prog_fg = "#6EE7B7" if all_done else "#DBEAFE"
+        prog_border = "#10B981" if all_done else "#3B82F6"
+        prog_pill = QLabel(
+            f"{'✓' if all_done else '●'} {summary.recorded_count} / {summary.total_count} clips • {summary.total_minutes:.1f} min"
+        )
+        prog_pill.setStyleSheet(
+            f"background-color: {prog_bg}; color: {prog_fg}; border: 1px solid {prog_border}; "
+            "border-radius: 9px; padding: 3px 9px; font-size: 11px; font-weight: 700;"
+        )
+        self.voice_progress_pills_row.addWidget(prog_pill)
+
+        # Compact Category Breakdown pill with full per-category counts on hover (never clips!)
+        done_cats = sum(1 for item in summary.categories if item.target > 0 and item.current >= item.target)
+        total_cats = len(summary.categories)
+        cat_tip_lines = [f"Script Category Progress ({done_cats}/{total_cats} complete):"]
         for item in summary.categories:
             met = item.target > 0 and item.current >= item.target
             cat_spec = VOICE_SCRIPT_CATEGORY_MAP.get(item.key)
-            short_lbl = tier_cat_short.get(item.key) or (cat_spec.short_label if cat_spec else item.label)
-            bg = "rgba(16, 185, 129, 45)" if met else "rgba(139, 92, 246, 38)"
-            fg = "#6EE7B7" if met else "#DDD6FE"
-            border = "#10B981" if met else "#8B5CF6"
-            pill = QLabel(f"{short_lbl}: {item.current}/{item.target}")
-            pill.setToolTip(f"{item.label}: {item.current} of {item.target} clips recorded")
-            pill.setStyleSheet(
-                f"background-color: {bg}; color: {fg}; border: 1px solid {border}; "
-                "border-radius: 9px; padding: 3px 9px; font-size: 11px; font-weight: 700;"
-            )
-            self.voice_progress_pills_row.addWidget(pill)
+            cat_lbl = item.label or (cat_spec.short_label if cat_spec else item.key)
+            cat_tip_lines.append(f"  {'✓' if met else '○'} {cat_lbl}: {item.current} / {item.target}")
+        cat_all_met = total_cats > 0 and done_cats >= total_cats
+        cat_bg = "rgba(16, 185, 129, 45)" if cat_all_met else "rgba(139, 92, 246, 38)"
+        cat_fg = "#6EE7B7" if cat_all_met else "#DDD6FE"
+        cat_border = "#10B981" if cat_all_met else "#8B5CF6"
+        self.voice_categories_pill = QLabel(f"Categories: {done_cats}/{total_cats} done ⓘ")
+        self.voice_categories_pill.setToolTip("\n".join(cat_tip_lines))
+        self.voice_categories_pill.setStyleSheet(
+            f"background-color: {cat_bg}; color: {cat_fg}; border: 1px solid {cat_border}; "
+            "border-radius: 9px; padding: 3px 9px; font-size: 11px; font-weight: 700;"
+        )
+        self.voice_progress_pills_row.addWidget(self.voice_categories_pill)
 
         # Compact Phonetic Coverage summary pill right next to category progress pills
         cov = compute_phonetic_coverage(d.line.text for d in self._voice_drafts if d.recorded)

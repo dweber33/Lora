@@ -202,6 +202,40 @@ def test_gui_voice_teleprompter_mic_picker_capture_rate_badge_and_mic_help_dialo
     assert "Limited by 16.0 kHz" in gd_bt.orpheus_compat_lbl.text()
     gd_bt.close()
 
+    # Verify clicking ↻ Mics button never blanks out the dropdown and preserves the selected mic
+    monkeypatch.setattr(
+        "lora_studio.ui.dataset_builder_dialog.VoiceAudioController.list_input_devices",
+        staticmethod(lambda: [(wired_48k.description(), wired_48k), (bt_16k.description(), bt_16k)]),
+    )
+    dlg.v_mic_combo.setCurrentIndex(1)
+    dlg.v_refresh_mics_btn.click()
+    assert dlg.v_mic_combo.count() == 2
+    assert dlg.v_mic_combo.currentIndex() == 1
+    assert dlg.v_mic_combo.currentText() == "Headset (Jabra Evolve2 55 Dweb) — 16.0 kHz"
+    assert dlg.v_mic_quality_note.isHidden() is False
+
+    # Switch back to 48 kHz Studio HD -> inline warning note hides to keep toolbar clean
+    dlg.v_mic_combo.setCurrentIndex(0)
+    assert dlg.v_mic_quality_note.isHidden() is True
+
+    # Decluttered Stage 3: Studio & Script Setup drawer is collapsed by default and toggles cleanly
+    assert dlg.v_setup_drawer.isHidden() is True
+    assert "Studio & Script Setup" in dlg.v_setup_toggle_btn.text()
+    dlg.v_setup_toggle_btn.click()
+    assert dlg.v_setup_drawer.isHidden() is False
+    assert "Hide Studio Setup" in dlg.v_setup_toggle_btn.text()
+    assert "Leave blank for normal voice cloning" in dlg.v_terms_edit.placeholderText()
+
+    # Compact progress pills: never dumps 12+ truncated category pills in one row; full counts live in tooltip
+    pill_widgets = [
+        dlg.voice_progress_pills_row.itemAt(i).widget()
+        for i in range(dlg.voice_progress_pills_row.count())
+        if dlg.voice_progress_pills_row.itemAt(i).widget() is not None
+    ]
+    assert len(pill_widgets) <= 5
+    assert "Categories:" in dlg.voice_categories_pill.text()
+    assert "Script Category Progress" in dlg.voice_categories_pill.toolTip()
+
     # Also verify Learn & Setup page has the Mic & Recording Guide button wired
     gp = GuidePage()
     gp.mic_guide_btn.click()

@@ -2,6 +2,19 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.18.1] — 2026-12-12
+
+### Fixed & Improved
+- **Fixed Blank Microphone Dropdown on Clicking `↻` Refresh (`lora_studio/ui/dataset_builder_dialog.py`):**
+  - `QPushButton.clicked` emits a `bool` (`checked=False`), which previously passed `False` into `_refresh_mic_devices(devices_override)` after clearing the combobox and raised `TypeError: 'bool' object is not iterable`. Made `devices_override` keyword-only, wired the refresh click safely, preserved the currently selected microphone across refreshes, and added live status confirmation.
+- **Decluttered Stage 3 Built-In Voice Recording Coach (Same Full Functionality, Much More Breathing Room):**
+  - Replaced the dense 4-row top config grid with a single clean **Studio Toolbar** (`Mic`, live quality badge, `↻`, `? Mic Help`, `⚙ Studio & Script Setup ▾`, `Resume…`, `Open Folder`).
+  - Tucked workspace folder, clip prefix, script length, capture rate, audio processing checkboxes, `Build / Update Script`, `⬆ Upgrade Tier…`, `📄 Import / Paste Script (.txt)…`, and optional practice words into a collapsible **Studio & Script Setup** drawer (collapsed by default).
+  - Hides the inline mic note automatically when the mic is clean `Studio HD` (showing it immediately if Bluetooth 16 kHz cap or manual upsampling is active).
+  - Renamed `"Custom Words"` to **`Extra Words / Names (Optional)`** with a plain-English explanation right below it clarifying that you leave it blank for normal voice cloning unless you want extra practice sentences for specific names, brands, or jargon.
+  - Replaced the 12+ cramped/truncated category pills in the progress banner with 4 crisp non-truncating pills (`Tier`, `Clips • Minutes`, `Categories: X/Y done ⓘ` with full per-category breakdown on hover, and `🔤 Sounds: X/8`).
+  - Expanded regression tests in `tests/test_mic_quality_and_guide.py` (**103 total tests passing**).
+
 ## [0.18.0] — 2026-12-12
 
 ### Added
