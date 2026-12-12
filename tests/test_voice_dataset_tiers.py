@@ -273,32 +273,32 @@ def test_switching_base_to_pro_and_clicking_build_preserves_recorded_transcripts
     from lora_studio.ui.dataset_builder_dialog import DatasetBuilderDialog
 
     app = QApplication.instance() or QApplication([])
-    ws = tmp_path / "DanielVoice_Repro"
-    dlg = DatasetBuilderDialog(Modality.VOICE, current_model=ModelFamily.ORPHEUS_3B, project_name="DanielVoice")
+    ws = tmp_path / "VoiceTierRepro_ws"
+    dlg = DatasetBuilderDialog(Modality.VOICE, current_model=ModelFamily.ORPHEUS_3B, project_name="VoiceTierRepro")
 
     # 1. Build Base (60 clips) and record clips 1..5
-    dlg.select_voice_tier(VoiceDatasetTier.BASE)
     dlg.v_out_edit.setText(str(ws))
+    dlg.select_voice_tier(VoiceDatasetTier.BASE)
     dlg.v_count_spin.setValue(60)
     dlg._run_voice_workspace_build()
     base_texts = [d.line.text for d in dlg._voice_drafts]
     assert len(base_texts) == 60
 
     for i in range(1, 6):
-        _write_test_wav(ws / f"danielvoice_{i:03d}.wav")
+        _write_test_wav(ws / f"voicetierrepro_{i:03d}.wav")
 
     # 2. Switch tier card to Pro on Stage 2 -> preview MUST keep Base lines 0..59 locked and append Pro at 60..549
     dlg.select_voice_tier(VoiceDatasetTier.PRO)
     assert len(dlg._voice_drafts) == 550
     assert [d.line.text for d in dlg._voice_drafts[:60]] == base_texts
-    assert dlg._voice_drafts[60].line.clip_filename == "danielvoice_061.wav"
+    assert dlg._voice_drafts[60].line.clip_filename == "voicetierrepro_061.wav"
 
     # 3. Click 'Build / Update Script' -> routes through upgrade_voice_workspace_tier, preserving 1..60 and writing 61..550!
     dlg._run_voice_workspace_build()
     for i in range(1, 61):
-        assert (ws / f"danielvoice_{i:03d}.txt").read_text(encoding="utf-8").strip() == base_texts[i - 1]
-    assert (ws / "danielvoice_061.txt").is_file()
-    assert (ws / "danielvoice_550.txt").is_file()
+        assert (ws / f"voicetierrepro_{i:03d}.txt").read_text(encoding="utf-8").strip() == base_texts[i - 1]
+    assert (ws / "voicetierrepro_061.txt").is_file()
+    assert (ws / "voicetierrepro_550.txt").is_file()
 
     sess = load_voice_session(ws)
     assert sess is not None
@@ -309,3 +309,42 @@ def test_switching_base_to_pro_and_clicking_build_preserves_recorded_transcripts
 
     dlg.close()
     app.processEvents()
+
+
+def test_load_voice_session_uses_disk_txt_as_source_of_truth_for_recorded_clips(tmp_path: Path):
+    """When both .wav and .txt exist on disk, load_voice_session() MUST use the .txt transcript over stale JSON text."""
+    ws = tmp_path / "truth_ws"
+    ws.mkdir()
+
+    # Build a stale voice_session.json whose entries disagree with the actual .txt files on disk
+    stale_lines = generate_tiered_voice_script(VoiceDatasetTier.PRO, num_lines=3, filename_prefix="spk")
+    drafts = build_voice_clip_drafts(ws, stale_lines)
+    save_voice_session(
+        ws,
+        blueprint_id="voice_tts",
+        speaker_name="spk",
+        custom_terms=[],
+        drafts=drafts,
+        current_index=2,
+        dataset_tier=VoiceDatasetTier.PRO,
+    )
+
+    # Clip 1: BOTH .wav and .txt exist -> .txt on disk MUST win over stale JSON text
+    real_recorded_txt = "The quick brown fox jumps calmly over the sleeping garden hound."
+    _write_test_wav(ws / "spk_001.wav")
+    (ws / "spk_001.txt").write_text(real_recorded_txt, encoding="utf-8")
+
+    # Clip 2: .wav exists, NO .txt -> falls back to session JSON text
+    _write_test_wav(ws / "spk_002.wav")
+
+    # Clip 3: unrecorded (no .wav), .txt exists -> keeps session JSON text
+    (ws / "spk_003.txt").write_text("Different unrecorded draft text", encoding="utf-8")
+
+    loaded = load_voice_session(ws)
+    assert loaded is not None
+    assert loaded.drafts[0].recorded is True
+    assert loaded.drafts[0].line.text == real_recorded_txt
+    assert loaded.drafts[1].recorded is True
+    assert loaded.drafts[1].line.text == stale_lines[1].text
+    assert loaded.drafts[2].recorded is False
+    assert loaded.drafts[2].line.text == stale_lines[2].text

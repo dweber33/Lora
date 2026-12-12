@@ -2181,7 +2181,11 @@ def save_voice_session(
 
 
 def load_voice_session(path_or_dir: Path, max_duration_sec: float = 15.0) -> Optional[VoiceSessionData]:
-    """Load `<folder>/voice_session.json` and reconcile per-clip recorded state with WAV files on disk."""
+    """Load `<folder>/voice_session.json` and reconcile per-clip recorded state and transcripts with disk.
+
+    Whenever both a clip's `.wav` and `.txt` exist on disk, the `.txt` file on disk is treated as the
+    source of truth for that recorded clip's transcript so `voice_session.json` and `.txt` can never drift.
+    """
     target = Path(path_or_dir)
     session_file = target / VOICE_SESSION_FILENAME if target.is_dir() else target
     if not session_file.is_file():
@@ -2203,15 +2207,24 @@ def load_voice_session(path_or_dir: Path, max_duration_sec: float = 15.0) -> Opt
         raw_cue = str(entry.get("delivery_cue") or "").strip()
         if not raw_cue:
             raw_cue = BASE_CATEGORY_DELIVERY_CUES.get(cat_key, "Podcast Anchor — warm & natural")
+        wav_path = dataset_dir / clip_fname
+        txt_path = wav_path.with_suffix(".txt")
+        text_val = str(entry.get("text") or "")
+        if wav_path.is_file() and txt_path.is_file():
+            try:
+                disk_txt = txt_path.read_text(encoding="utf-8").strip()
+                if disk_txt:
+                    text_val = disk_txt
+            except Exception:
+                pass
         line = VoiceScriptLine(
             index=int(entry.get("index", pos)),
             clip_filename=clip_fname,
             category_key=cat_key,
             category_label=str(entry.get("category_label") or "Phonetically Balanced Core"),
-            text=str(entry.get("text") or ""),
+            text=text_val,
             delivery_cue=raw_cue,
         )
-        wav_path = dataset_dir / clip_fname
         draft = VoiceClipDraft(
             line=line,
             wav_path=wav_path,

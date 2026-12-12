@@ -2,6 +2,13 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.14.2] — 2026-12-12
+
+### Fixed
+- **On-Disk `.txt` Transcripts Are Now Source of Truth in `load_voice_session()` (`lora_studio/core/dataset_builder.py`):**
+  - Whenever both a clip's `.wav` and `.txt` exist on disk, `load_voice_session()` reads the `.txt` file as the authoritative transcript for that recorded clip — preventing `voice_session.json` and `.txt` files from ever drifting out of sync even if an older session file or external edit modified one of them.
+  - Added regression test `test_load_voice_session_uses_disk_txt_as_source_of_truth_for_recorded_clips` in `tests/test_voice_dataset_tiers.py` (**86 total tests passing**).
+
 ## [0.14.1] — 2026-12-12
 
 ### Fixed
