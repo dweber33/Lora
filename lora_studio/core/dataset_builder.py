@@ -21,6 +21,15 @@ from lora_studio.core.dataset import SUPPORTED_IMAGE_EXTENSIONS, write_caption
 from lora_studio.core.presets import Modality, ModelFamily, QualityPreset
 from lora_studio.core.text_dataset import TextExample
 from lora_studio.core.voice_dataset import write_transcript
+from lora_studio.core.voice_script_packs import (
+    BASE_CATEGORY_DELIVERY_CUES,
+    TIER_SPECS,
+    VoiceDatasetTier,
+    VoiceTierSpec,
+    generate_tier_raw_entries,
+    get_voice_tier_spec,
+    list_voice_tier_specs,
+)
 
 
 def default_datasets_dir() -> Path:
@@ -170,6 +179,7 @@ class VoiceScriptLine:
     category_key: str
     category_label: str
     text: str
+    delivery_cue: str = ""
 
 
 @dataclass
@@ -1378,9 +1388,95 @@ def generate_categorized_voice_script(
                 category_key=cat_key,
                 category_label=cat_label,
                 text=text,
+                delivery_cue=BASE_CATEGORY_DELIVERY_CUES.get(cat_key, "Podcast Anchor — clear & natural"),
             )
         )
     return result
+
+
+def generate_tiered_voice_script(
+    tier: VoiceDatasetTier | str = VoiceDatasetTier.BASE,
+    *,
+    num_lines: Optional[int] = None,
+    custom_terms: Optional[List[str]] = None,
+    filename_prefix: str = "clip",
+    start_index: int = 1,
+    exclude_texts: Optional[Sequence[str]] = None,
+) -> List[VoiceScriptLine]:
+    """Generate a unique, delivery-cued recording script for Base, Medium (Expressive), or Pro (Ultimate) tiers."""
+    t_enum = VoiceDatasetTier(tier) if isinstance(tier, str) else tier
+    spec = get_voice_tier_spec(t_enum)
+    target = int(num_lines) if num_lines is not None else spec.default_clips
+    slug = _slugify_voice_prefix(filename_prefix)
+
+    if t_enum == VoiceDatasetTier.BASE and start_index == 1 and not exclude_texts:
+        return generate_categorized_voice_script(
+            num_lines=target,
+            custom_terms=custom_terms,
+            filename_prefix=filename_prefix,
+        )
+
+    if t_enum == VoiceDatasetTier.BASE:
+        base_all = generate_categorized_voice_script(
+            num_lines=len(VOICE_SCRIPT_BANK),
+            custom_terms=custom_terms,
+            filename_prefix=filename_prefix,
+        )
+        excl = {str(x).strip().lower() for x in (exclude_texts or ()) if str(x).strip()}
+        filtered = [ln for ln in base_all if ln.text.strip().lower() not in excl][:target]
+        return [
+            VoiceScriptLine(
+                index=start_index + i,
+                clip_filename=f"{slug}_{start_index + i:03d}.wav",
+                category_key=ln.category_key,
+                category_label=ln.category_label,
+                text=ln.text,
+                delivery_cue=ln.delivery_cue,
+            )
+            for i, ln in enumerate(filtered)
+        ]
+
+    # Medium (Expressive) and Pro (Ultimate Clone) tiers
+    cleaned_terms = [t.strip() for t in (custom_terms or []) if t.strip()]
+    excl_list = list(exclude_texts or ())
+    selected: List[Tuple[str, str, str, str]] = []
+    if cleaned_terms:
+        templates = (
+            ("Today we are testing clear pronunciation and natural delivery for {term}.", "Clear & Confident — pronounce custom term naturally"),
+            ("Wait—did you hear how cleanly {term} came through on that last playback?", "Curious Question — emphasize custom term naturally"),
+            ("In our latest studio project, {term} turned out to be the real game changer!", "Upbeat & Smiling — highlight custom term"),
+            ("Honestly, once we dialed in {term}, the whole workflow felt effortless.", "Podcast Anchor — warm & conversational"),
+        )
+        for idx_t, term in enumerate(cleaned_terms[: min(target, len(cleaned_terms))]):
+            tpl, cue = templates[idx_t % len(templates)]
+            line_txt = tpl.format(term=term)
+            if line_txt.strip().lower() not in {e.strip().lower() for e in excl_list}:
+                selected.append(("custom_terms", "Custom Vocabulary", line_txt, cue))
+                excl_list.append(line_txt)
+
+    remaining = max(0, target - len(selected))
+    if remaining > 0:
+        raw_entries = generate_tier_raw_entries(
+            t_enum,
+            num_lines=remaining,
+            exclude_texts=excl_list,
+        )
+        selected.extend(raw_entries)
+
+    out: List[VoiceScriptLine] = []
+    for offset, (cat_key, cat_label, txt, cue) in enumerate(selected[:target]):
+        seq_num = start_index + offset
+        out.append(
+            VoiceScriptLine(
+                index=seq_num,
+                clip_filename=f"{slug}_{seq_num:03d}.wav",
+                category_key=cat_key,
+                category_label=cat_label,
+                text=txt,
+                delivery_cue=cue,
+            )
+        )
+    return out
 
 
 def generate_voice_recording_script(
@@ -1935,7 +2031,8 @@ def create_voice_workspace(
             script_doc.append(f"--- {item.category_label} ---")
             last_cat = item.category_label
         write_transcript(output_dir / item.clip_filename, item.text)
-        script_doc.append(f"[{item.index:02d}] {item.clip_filename}")
+        cue_part = f"  [{item.delivery_cue}]" if item.delivery_cue else ""
+        script_doc.append(f"[{item.index:03d}] {item.clip_filename}{cue_part}")
         script_doc.append(f"     {item.text}")
         script_doc.append("")
         safe = item.text.replace('"', '""')
@@ -1966,6 +2063,7 @@ class VoiceSessionData:
     current_index: int
     updated_at: str
     drafts: List[VoiceClipDraft]
+    dataset_tier: str = VoiceDatasetTier.BASE.value
 
 
 @dataclass
@@ -2013,11 +2111,15 @@ def save_voice_session(
     custom_terms: Sequence[str],
     drafts: Sequence[VoiceClipDraft],
     current_index: int = 0,
+    dataset_tier: VoiceDatasetTier | str = VoiceDatasetTier.BASE,
 ) -> Path:
     """Save voice recording progress to `<output_dir>/voice_session.json` so sessions can be resumed anytime."""
     output_dir.mkdir(parents=True, exist_ok=True)
     now_iso = datetime.now().isoformat(timespec="seconds")
     progress = compute_voice_progress(drafts)
+    tier_val = dataset_tier.value if isinstance(dataset_tier, VoiceDatasetTier) else str(dataset_tier or "base")
+    if tier_val not in {t.value for t in VoiceDatasetTier}:
+        tier_val = VoiceDatasetTier.BASE.value
 
     serialized_lines: List[Dict[str, Any]] = []
     for d in drafts:
@@ -2028,6 +2130,7 @@ def save_voice_session(
                 "category_key": d.line.category_key,
                 "category_label": d.line.category_label,
                 "text": d.line.text,
+                "delivery_cue": d.line.delivery_cue,
                 "recorded": bool(d.recorded),
                 "duration_sec": round(float(d.duration_sec), 2),
                 "sample_rate": int(d.sample_rate or 16000),
@@ -2048,6 +2151,7 @@ def save_voice_session(
         "schema_version": 1,
         "modality": Modality.VOICE.value,
         "blueprint_id": blueprint_id,
+        "dataset_tier": tier_val,
         "speaker_name": speaker_name,
         "custom_terms": [t.strip() for t in custom_terms if t.strip()],
         "current_index": max(0, min(len(drafts) - 1, int(current_index))) if drafts else 0,
@@ -2081,12 +2185,17 @@ def load_voice_session(path_or_dir: Path, max_duration_sec: float = 15.0) -> Opt
         if not isinstance(entry, dict):
             continue
         clip_fname = str(entry.get("clip_filename") or f"clip_{pos:03d}.wav")
+        cat_key = str(entry.get("category_key") or "phonetic_core")
+        raw_cue = str(entry.get("delivery_cue") or "").strip()
+        if not raw_cue:
+            raw_cue = BASE_CATEGORY_DELIVERY_CUES.get(cat_key, "Podcast Anchor — warm & natural")
         line = VoiceScriptLine(
             index=int(entry.get("index", pos)),
             clip_filename=clip_fname,
-            category_key=str(entry.get("category_key") or "phonetic_core"),
+            category_key=cat_key,
             category_label=str(entry.get("category_label") or "Phonetically Balanced Core"),
             text=str(entry.get("text") or ""),
+            delivery_cue=raw_cue,
         )
         wav_path = dataset_dir / clip_fname
         draft = VoiceClipDraft(
@@ -2129,6 +2238,9 @@ def load_voice_session(path_or_dir: Path, max_duration_sec: float = 15.0) -> Opt
     if bp_id not in GOAL_BLUEPRINTS:
         bp_id = "voice_tts"
     cur_idx = max(0, min(len(drafts) - 1, int(raw.get("current_index", 0) or 0)))
+    raw_tier = str(raw.get("dataset_tier") or VoiceDatasetTier.BASE.value).strip().lower()
+    if raw_tier not in {t.value for t in VoiceDatasetTier}:
+        raw_tier = VoiceDatasetTier.BASE.value
     return VoiceSessionData(
         session_path=session_file,
         dataset_dir=dataset_dir,
@@ -2138,7 +2250,179 @@ def load_voice_session(path_or_dir: Path, max_duration_sec: float = 15.0) -> Opt
         current_index=cur_idx,
         updated_at=str(raw.get("updated_at") or ""),
         drafts=drafts,
+        dataset_tier=raw_tier,
     )
+
+
+def upgrade_voice_workspace_tier(
+    output_dir: Path,
+    target_tier: VoiceDatasetTier | str,
+    *,
+    target_total_lines: Optional[int] = None,
+    existing_drafts: Optional[Sequence[VoiceClipDraft]] = None,
+    speaker_name: str = "clip",
+    custom_terms: Optional[Sequence[str]] = None,
+    blueprint_id: str = "voice_tts",
+) -> Tuple[List[VoiceClipDraft], int]:
+    """Append Medium or Pro script lines onto an existing voice folder without ever overwriting existing .wav/.txt clips.
+
+    Returns (combined_drafts, added_line_count).
+    """
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    t_enum = VoiceDatasetTier(target_tier) if isinstance(target_tier, str) else target_tier
+    spec = get_voice_tier_spec(t_enum)
+    desired_total = int(target_total_lines) if target_total_lines is not None else spec.default_clips
+    desired_total = max(spec.min_clips, min(spec.max_clips, desired_total))
+
+    base_drafts: List[VoiceClipDraft] = []
+    detected_prefix = _slugify_voice_prefix(speaker_name)
+    if existing_drafts is not None and len(existing_drafts) > 0:
+        base_drafts = list(existing_drafts)
+    else:
+        loaded = load_voice_session(output_dir)
+        if loaded is not None:
+            base_drafts = list(loaded.drafts)
+            if not speaker_name or speaker_name == "clip":
+                speaker_name = loaded.speaker_name
+            detected_prefix = _slugify_voice_prefix(speaker_name)
+        else:
+            meta_csv = output_dir / "metadata.csv"
+            discovered_entries: List[Tuple[str, str]] = []
+            if meta_csv.is_file():
+                import csv
+
+                try:
+                    with meta_csv.open("r", encoding="utf-8", newline="") as fh:
+                        reader = csv.reader(fh)
+                        for row_idx, row in enumerate(reader):
+                            if not row:
+                                continue
+                            fname = row[0].strip()
+                            if row_idx == 0 and fname.lower() in ("file_name", "filename", "audio"):
+                                continue
+                            tx = row[1].strip() if len(row) > 1 else ""
+                            # Prefer existing .txt on disk if user edited it
+                            txt_p = (output_dir / fname).with_suffix(".txt")
+                            if txt_p.is_file():
+                                tx = txt_p.read_text(encoding="utf-8").strip() or tx
+                            discovered_entries.append((fname, tx))
+                except Exception:
+                    discovered_entries = []
+
+            if not discovered_entries:
+                for wf in sorted(output_dir.glob("*.wav")):
+                    txt_p = wf.with_suffix(".txt")
+                    tx = txt_p.read_text(encoding="utf-8").strip() if txt_p.is_file() else ""
+                    discovered_entries.append((wf.name, tx))
+
+            for idx, (fname, tx) in enumerate(discovered_entries, start=1):
+                wf = output_dir / fname
+                m_idx = re.search(r"(\d+)$", wf.stem)
+                clip_idx = int(m_idx.group(1)) if m_idx else idx
+                line = VoiceScriptLine(
+                    index=clip_idx,
+                    clip_filename=fname,
+                    category_key="existing",
+                    category_label="Existing Clips",
+                    text=tx,
+                    delivery_cue="Existing recorded clip",
+                )
+                d = VoiceClipDraft(line=line, wav_path=wf)
+                if wf.is_file():
+                    metrics = inspect_voice_clip_wav(wf)
+                    if metrics is not None and metrics.duration_sec > 0:
+                        apply_metrics_to_voice_draft(d, metrics)
+                base_drafts.append(d)
+
+    if base_drafts:
+        m_pre = re.match(r"^(.+?)_\d+\.wav$", base_drafts[0].line.clip_filename, re.IGNORECASE)
+        if m_pre:
+            detected_prefix = m_pre.group(1)
+
+    existing_indices: List[int] = [d.line.index for d in base_drafts]
+    for d in base_drafts:
+        m_num = re.search(r"(\d+)\.wav$", d.line.clip_filename, re.IGNORECASE)
+        if m_num:
+            existing_indices.append(int(m_num.group(1)))
+    start_index = (max(existing_indices) + 1) if existing_indices else 1
+
+    existing_texts = [d.line.text for d in base_drafts if d.line.text.strip()]
+    existing_fnames = {d.line.clip_filename.lower() for d in base_drafts}
+    needed = max(0, desired_total - len(base_drafts))
+
+    new_lines: List[VoiceScriptLine] = []
+    if needed > 0:
+        cand_lines = generate_tiered_voice_script(
+            t_enum,
+            num_lines=needed,
+            custom_terms=list(custom_terms) if custom_terms else None,
+            filename_prefix=detected_prefix,
+            start_index=start_index,
+            exclude_texts=existing_texts,
+        )
+        next_idx = start_index
+        for ln in cand_lines:
+            fname = ln.clip_filename
+            while fname.lower() in existing_fnames or (output_dir / fname).exists():
+                next_idx += 1
+                fname = f"{detected_prefix}_{next_idx:03d}.wav"
+            existing_fnames.add(fname.lower())
+            new_lines.append(
+                VoiceScriptLine(
+                    index=next_idx,
+                    clip_filename=fname,
+                    category_key=ln.category_key,
+                    category_label=ln.category_label,
+                    text=ln.text,
+                    delivery_cue=ln.delivery_cue,
+                )
+            )
+            next_idx += 1
+
+    new_drafts: List[VoiceClipDraft] = []
+    for ln in new_lines:
+        txt_path = (output_dir / ln.clip_filename).with_suffix(".txt")
+        if not txt_path.exists():
+            write_transcript(output_dir / ln.clip_filename, ln.text)
+        new_drafts.append(VoiceClipDraft(line=ln, wav_path=output_dir / ln.clip_filename))
+
+    combined = base_drafts + new_drafts
+
+    all_lines = [d.line for d in combined]
+    script_doc = [
+        f"LoRA Studio Guided Recording Script — Speaker: {speaker_name} ({spec.title})",
+        "=" * 72,
+        f"Total lines: {len(all_lines)} | Tier: {spec.title} | Multi-session auto-save enabled",
+        "",
+    ]
+    rows = ["file_name,transcription"]
+    last_cat = ""
+    for item in all_lines:
+        if item.category_label != last_cat:
+            script_doc.append(f"--- {item.category_label} ---")
+            last_cat = item.category_label
+        cue_part = f"  [{item.delivery_cue}]" if item.delivery_cue else ""
+        script_doc.append(f"[{item.index:03d}] {item.clip_filename}{cue_part}")
+        script_doc.append(f"     {item.text}")
+        script_doc.append("")
+        safe = item.text.replace('"', '""')
+        rows.append(f'{item.clip_filename},"{safe}"')
+
+    (output_dir / "RECORDING_SCRIPT.txt").write_text("\n".join(script_doc), encoding="utf-8")
+    (output_dir / "metadata.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    first_new_idx = len(base_drafts) if new_drafts else (find_next_unrecorded_index(combined) or 0)
+    save_voice_session(
+        output_dir,
+        blueprint_id=blueprint_id,
+        speaker_name=speaker_name,
+        custom_terms=custom_terms or [],
+        drafts=combined,
+        current_index=first_new_idx,
+        dataset_tier=t_enum,
+    )
+    return combined, len(new_drafts)
 
 
 def save_image_builder_session(

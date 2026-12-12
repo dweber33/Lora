@@ -579,6 +579,18 @@ class DatasetPage(QWidget):
             self.config.system_prompt = res.system_prompt
         if res.speaker_name:
             self.config.speaker_name = res.speaker_name
+        # Auto-adjust Voice epochs for larger Medium / Pro datasets so total steps stay in the sweet spot!
+        if self.config.get_modality() == Modality.VOICE and getattr(res, "voice_clip_count", 0) >= 120:
+            from lora_studio.core.presets import recommend_voice_training_epochs
+
+            rec = recommend_voice_training_epochs(
+                self.config.get_model_family(),
+                int(res.voice_clip_count),
+                current_epochs=self.config.epochs,
+                preset=self.config.get_preset(),
+            )
+            self.config.epochs = rec.recommended_epochs
+            self.config.save_every_n_epochs = rec.recommended_save_every
         self.refresh_from_config()
         self.preset_recommended.emit()
         self.dataset_changed.emit()

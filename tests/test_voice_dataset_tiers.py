@@ -1,0 +1,245 @@
+"""Tests for Voice Dataset Tiers (Base, Medium Expressive, Pro Ultimate), Delivery Cues, Workspace Upgrade & Smart Epochs."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import struct
+import wave
+from pathlib import Path
+
+from lora_studio.core.dataset_builder import (
+    VOICE_SCRIPT_BANK,
+    VOICE_SESSION_FILENAME,
+    VoiceDatasetTier,
+    build_voice_clip_drafts,
+    create_voice_workspace,
+    generate_categorized_voice_script,
+    generate_tiered_voice_script,
+    get_voice_tier_spec,
+    list_voice_tier_specs,
+    load_voice_session,
+    save_voice_session,
+    upgrade_voice_workspace_tier,
+)
+from lora_studio.core.presets import (
+    Modality,
+    ModelFamily,
+    QualityPreset,
+    recommend_voice_training_epochs,
+)
+
+
+def _write_test_wav(path: Path, seconds: float = 1.5, sr: int = 16000) -> bytes:
+    n = int(seconds * sr)
+    samples = [int(6000 * math.sin(2.0 * math.pi * 240.0 * i / sr)) for i in range(n)]
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(struct.pack(f"<{n}h", *samples))
+    return path.read_bytes()
+
+
+def test_all_three_voice_tiers_hit_targets_have_zero_duplicates_and_preserve_base_compat():
+    specs = list_voice_tier_specs()
+    assert [s.id for s in specs] == [VoiceDatasetTier.BASE, VoiceDatasetTier.MEDIUM, VoiceDatasetTier.PRO]
+
+    # Backwards compatibility: existing VOICE_SCRIPT_BANK (80 lines) & generate_categorized_voice_script untouched
+    assert len(VOICE_SCRIPT_BANK) == 80
+    legacy_60 = generate_categorized_voice_script(num_lines=60, filename_prefix="clip")
+    base_60 = generate_tiered_voice_script(VoiceDatasetTier.BASE, num_lines=60, filename_prefix="clip")
+    assert [ln.text for ln in legacy_60] == [ln.text for ln in base_60]
+    assert all(ln.delivery_cue for ln in base_60)
+
+    # Medium — Expressive & Animated (~200 clips: ~60% Podcast Anchor + ~40% Expressive + Orpheus tags)
+    med = generate_tiered_voice_script(VoiceDatasetTier.MEDIUM, filename_prefix="daniel")
+    assert 180 <= len(med) <= 220
+    assert len({ln.text.lower() for ln in med}) == len(med), "Duplicate lines found in Medium tier!"
+    anchor_ratio = sum(1 for ln in med if ln.category_key == "podcast_anchor") / float(len(med))
+    assert 0.55 <= anchor_ratio <= 0.65
+    # Verify Orpheus expressive tags are naturally present
+    all_med_text = "\n".join(ln.text for ln in med)
+    for tag in ("<chuckle>", "<laugh>", "<sigh>", "<gasp>"):
+        assert tag in all_med_text, f"Missing Orpheus expressive tag {tag} in Medium tier"
+    assert all(ln.delivery_cue for ln in med)
+    # Check spoken length is natural (roughly 8-40 words -> 5-14 seconds spoken)
+    for ln in med:
+        wc = len(ln.text.split())
+        assert 8 <= wc <= 42, f"Unusual clip word length ({wc}): {ln.text}"
+
+    # Pro — Ultimate Voice Clone (550 default, scalable up to 1,200 unique lines!)
+    pro_default = generate_tiered_voice_script(VoiceDatasetTier.PRO, filename_prefix="pro")
+    assert 500 <= len(pro_default) <= 600
+    assert len({ln.text.lower() for ln in pro_default}) == len(pro_default), "Duplicate lines in Pro default!"
+
+    pro_1200 = generate_tiered_voice_script(VoiceDatasetTier.PRO, num_lines=1200, filename_prefix="pro")
+    assert len(pro_1200) == 1200
+    assert len({ln.text.lower() for ln in pro_1200}) == 1200, "Duplicate lines in Pro 1,200-clip scale!"
+    assert all(ln.delivery_cue for ln in pro_1200)
+
+
+def test_voice_session_roundtrips_dataset_tier_and_loads_legacy_sessions_safely(tmp_path: Path):
+    # 1. Save & reload Medium tier session with delivery cues
+    med_dir = tmp_path / "medium_sess"
+    lines = generate_tiered_voice_script(VoiceDatasetTier.MEDIUM, num_lines=20, filename_prefix="dan")
+    drafts = build_voice_clip_drafts(med_dir, lines)
+    med_dir.mkdir(parents=True, exist_ok=True)
+    _write_test_wav(drafts[0].wav_path)
+
+    save_voice_session(
+        med_dir,
+        blueprint_id="voice_tts",
+        speaker_name="dan",
+        custom_terms=["Orpheus"],
+        drafts=drafts,
+        current_index=5,
+        dataset_tier=VoiceDatasetTier.MEDIUM,
+    )
+    loaded = load_voice_session(med_dir)
+    assert loaded is not None
+    assert loaded.dataset_tier == "medium"
+    assert loaded.current_index == 5
+    assert loaded.drafts[0].recorded is True
+    assert loaded.drafts[0].line.delivery_cue == lines[0].delivery_cue
+
+    # 2. Legacy voice_session.json missing dataset_tier and delivery_cue falls back cleanly to "base"
+    legacy_dir = tmp_path / "legacy_sess"
+    legacy_dir.mkdir()
+    _write_test_wav(legacy_dir / "clip_001.wav")
+    legacy_payload = {
+        "schema_version": 1,
+        "modality": "voice",
+        "blueprint_id": "voice_tts",
+        "speaker_name": "clip",
+        "custom_terms": [],
+        "current_index": 0,
+        "updated_at": "2026-12-10T10:00:00",
+        "script_lines": [
+            {
+                "index": 1,
+                "clip_filename": "clip_001.wav",
+                "category_key": "phonetic_core",
+                "category_label": "Phonetically Balanced Core",
+                "text": "Legacy line without tier or delivery cue.",
+                "recorded": True,
+                "duration_sec": 1.5,
+            }
+        ],
+    }
+    (legacy_dir / VOICE_SESSION_FILENAME).write_text(json.dumps(legacy_payload), encoding="utf-8")
+    loaded_legacy = load_voice_session(legacy_dir)
+    assert loaded_legacy is not None
+    assert loaded_legacy.dataset_tier == "base"
+    assert loaded_legacy.drafts[0].line.delivery_cue != ""
+
+
+def test_upgrade_base_workspace_to_medium_and_pro_preserves_existing_clips(tmp_path: Path):
+    ws = tmp_path / "daniel_voice"
+    base_lines = generate_tiered_voice_script(VoiceDatasetTier.BASE, num_lines=60, filename_prefix="clip")
+    create_voice_workspace(ws, [ln.text for ln in base_lines], speaker_name="clip", categorized_lines=base_lines)
+
+    # Simulate user having recorded clip_001.wav..clip_060.wav with custom marker bytes/txt
+    wav1_bytes = _write_test_wav(ws / "clip_001.wav", seconds=1.2)
+    wav60_bytes = _write_test_wav(ws / "clip_060.wav", seconds=1.4)
+    (ws / "clip_001.txt").write_text("My custom edited transcript for clip one.", encoding="utf-8")
+
+    # Upgrade Base (60) -> Medium (200)
+    combined_med, added_med = upgrade_voice_workspace_tier(
+        ws,
+        VoiceDatasetTier.MEDIUM,
+        target_total_lines=200,
+        speaker_name="clip",
+    )
+    assert added_med == 140
+    assert len(combined_med) == 200
+    # Existing clip_001.wav..clip_060.wav and clip_001.txt MUST be 100% untouched!
+    assert (ws / "clip_001.wav").read_bytes() == wav1_bytes
+    assert (ws / "clip_060.wav").read_bytes() == wav60_bytes
+    assert (ws / "clip_001.txt").read_text(encoding="utf-8") == "My custom edited transcript for clip one."
+    # Newly appended clip starts cleanly at clip_061.wav with matching .txt
+    assert combined_med[60].line.clip_filename == "clip_061.wav"
+    assert (ws / "clip_061.txt").is_file()
+    assert len({d.line.text.lower() for d in combined_med}) == 200
+
+    sess = load_voice_session(ws)
+    assert sess is not None
+    assert sess.dataset_tier == "medium"
+    assert len(sess.drafts) == 200
+    assert sess.current_index == 60  # Jumps straight to first newly appended clip!
+
+    # Upgrade Medium (200) -> Pro (550)
+    combined_pro, added_pro = upgrade_voice_workspace_tier(
+        ws,
+        VoiceDatasetTier.PRO,
+        target_total_lines=550,
+        speaker_name="clip",
+    )
+    assert added_pro == 350
+    assert len(combined_pro) == 550
+    assert (ws / "clip_001.wav").read_bytes() == wav1_bytes
+    assert combined_pro[200].line.clip_filename == "clip_201.wav"
+    assert len({d.line.text.lower() for d in combined_pro}) == 550
+
+
+def test_smart_voice_epoch_recommendations_scale_down_for_larger_datasets():
+    # Base (~60 clips) -> 6-8 epochs
+    r_base = recommend_voice_training_epochs(ModelFamily.ORPHEUS_3B, 60, current_epochs=7, preset=QualityPreset.BALANCED)
+    assert 6 <= r_base.recommended_epochs <= 8
+    assert r_base.should_adjust is False
+
+    # Medium (~200 clips) -> 4-5 epochs
+    r_med = recommend_voice_training_epochs(ModelFamily.ORPHEUS_3B, 200, current_epochs=8, preset=QualityPreset.BALANCED)
+    assert 4 <= r_med.recommended_epochs <= 5
+    assert r_med.recommended_save_every == 1
+    assert r_med.should_adjust is True
+
+    # Pro (~550 / 1000 clips) -> 2-3 epochs with per-epoch checkpoints
+    r_pro550 = recommend_voice_training_epochs(ModelFamily.ORPHEUS_3B, 550, current_epochs=7, preset=QualityPreset.BALANCED)
+    assert 2 <= r_pro550.recommended_epochs <= 3
+    assert r_pro550.recommended_save_every == 1
+    assert r_pro550.should_adjust is True
+
+    r_pro1000 = recommend_voice_training_epochs(ModelFamily.ORPHEUS_3B, 1000, current_epochs=7, preset=QualityPreset.HIGH_QUALITY)
+    assert r_pro1000.recommended_epochs == 2
+    assert r_pro1000.should_adjust is True
+
+
+def test_voice_builder_dialog_tier_selector_delivery_cue_and_upgrade_ui(tmp_path: Path):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    from lora_studio.ui.dataset_builder_dialog import DatasetBuilderDialog
+
+    app = QApplication.instance() or QApplication([])
+    dlg = DatasetBuilderDialog(Modality.VOICE, current_model=ModelFamily.ORPHEUS_3B, project_name="DanielStudio")
+
+    # 3 selectable tier cards exist on Stage 2
+    assert set(dlg._voice_tier_cards.keys()) == {VoiceDatasetTier.BASE, VoiceDatasetTier.MEDIUM, VoiceDatasetTier.PRO}
+
+    # Switch to Medium -> updates spinbox to 200, shows multi-session badge, populates delivery cue badge
+    dlg.select_voice_tier(VoiceDatasetTier.MEDIUM)
+    assert dlg.v_count_spin.value() == 200
+    assert not dlg.voice_multisession_badge.isHidden()
+    assert len(dlg._voice_drafts) == 200
+    assert "Delivery Cue" in dlg.tp_cue_badge.text()
+
+    # Build Base workspace (60 clips) and upgrade in-place via dialog helper -> appends 140 Medium clips
+    ws = tmp_path / "gui_upgrade_ws"
+    dlg.select_voice_tier(VoiceDatasetTier.BASE)
+    dlg.v_out_edit.setText(str(ws))
+    dlg.v_count_spin.setValue(60)
+    dlg._run_voice_workspace_build()
+    _write_test_wav(ws / "danielstudio_001.wav")
+    assert len(dlg._voice_drafts) == 60
+
+    added = dlg.upgrade_current_voice_tier(VoiceDatasetTier.MEDIUM, target_total_lines=200)
+    assert added == 140
+    assert len(dlg._voice_drafts) == 200
+    assert dlg._voice_tier == VoiceDatasetTier.MEDIUM
+    assert dlg._voice_line_idx == 60
+    assert (ws / "danielstudio_001.wav").is_file()
+
+    dlg.close()
+    app.processEvents()

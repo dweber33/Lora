@@ -412,7 +412,12 @@ class SetupPage(QWidget):
             self.next_btn.setText("Next: Prepare Your Text Dataset →")
         else:
             q_note = ", 4-Bit QLoRA ON" if self.config.use_4bit_qlora else ""
-            detail_part = f"Sample Rate {self.config.sample_rate} Hz, Max Clip {self.config.max_audio_seconds}s{q_note}"
+            tier_hint = (
+                " • Smart Epochs: ~60 clips→6–8 ep, ~200→4–5 ep, 400+→2–3 ep"
+                if current_model == ModelFamily.ORPHEUS_3B
+                else ""
+            )
+            detail_part = f"Sample Rate {self.config.sample_rate} Hz, Max Clip {self.config.max_audio_seconds}s{q_note}{tier_hint}"
             self.next_btn.setText("Next: Prepare Your Voice Clips →")
 
         self.preset_breakdown.setText(

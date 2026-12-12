@@ -400,7 +400,7 @@ PRESET_SPECS: Dict[QualityPreset, PresetSpec] = {
             ModelFamily.LLAMA32_3B: _hp(rank=8, alpha=16, lr=2e-4, epochs=3, batch=1, accum=4, sched="cosine", warmup=15, prec="bf16", grad_ckpt=True, seq=512, qlora=False, save_every=1, vram=9.5, time_hint="~3-8 min (200 rows)"),
             ModelFamily.QWEN25_7B: _hp(rank=8, alpha=16, lr=1.5e-4, epochs=2, batch=1, accum=4, sched="cosine", warmup=15, prec="bf16", grad_ckpt=True, seq=512, qlora=True, save_every=1, vram=10.5, time_hint="~6-12 min (4-bit QLoRA)"),
             # Voice / Audio
-            ModelFamily.ORPHEUS_3B: _hp(rank=16, alpha=32, lr=2e-4, epochs=3, batch=1, accum=4, sched="cosine", warmup=10, prec="bf16", grad_ckpt=True, seq=2048, sr=24000, qlora=True, save_every=1, vram=7.5, time_hint="~5-10 min (60 clips)"),
+            ModelFamily.ORPHEUS_3B: _hp(rank=16, alpha=32, lr=2e-4, epochs=6, batch=1, accum=4, sched="cosine", warmup=10, prec="bf16", grad_ckpt=True, seq=2048, sr=24000, qlora=True, save_every=1, vram=7.5, time_hint="~8-14 min (60 clips)"),
             ModelFamily.SPEECHT5_TTS: _hp(rank=16, alpha=32, lr=2e-4, epochs=20, batch=1, accum=2, sched="cosine", warmup=25, prec="fp32", grad_ckpt=False, sr=16000, save_every=5, vram=5.5, time_hint="~4-8 min (60 clips)"),
             ModelFamily.WHISPER_SMALL: _hp(rank=8, alpha=16, lr=5e-4, epochs=4, batch=2, accum=2, sched="cosine", warmup=15, prec="bf16", grad_ckpt=False, sr=16000, save_every=2, vram=4.5, time_hint="~3-6 min (50 clips)"),
             ModelFamily.WHISPER_MEDIUM: _hp(rank=8, alpha=16, lr=3e-4, epochs=4, batch=1, accum=4, sched="cosine", warmup=15, prec="bf16", grad_ckpt=True, sr=16000, save_every=2, vram=8.5, time_hint="~6-12 min (50 clips)"),
@@ -427,7 +427,7 @@ PRESET_SPECS: Dict[QualityPreset, PresetSpec] = {
             ModelFamily.LLAMA32_3B: _hp(rank=16, alpha=32, lr=1.5e-4, epochs=4, batch=1, accum=8, sched="cosine", warmup=30, prec="bf16", grad_ckpt=True, seq=1024, qlora=False, save_every=1, vram=11.0, time_hint="~8-18 min (500 rows)"),
             ModelFamily.QWEN25_7B: _hp(rank=16, alpha=32, lr=1e-4, epochs=3, batch=1, accum=8, sched="cosine", warmup=30, prec="bf16", grad_ckpt=True, seq=1024, qlora=True, save_every=1, vram=12.5, time_hint="~15-30 min (4-bit QLoRA)"),
             # Voice / Audio
-            ModelFamily.ORPHEUS_3B: _hp(rank=32, alpha=64, lr=1.5e-4, epochs=5, batch=1, accum=4, sched="cosine", warmup=15, prec="bf16", grad_ckpt=True, seq=2048, sr=24000, qlora=True, save_every=1, vram=8.5, time_hint="~10-18 min (60 clips)"),
+            ModelFamily.ORPHEUS_3B: _hp(rank=32, alpha=64, lr=1.5e-4, epochs=7, batch=1, accum=4, sched="cosine", warmup=15, prec="bf16", grad_ckpt=True, seq=2048, sr=24000, qlora=True, save_every=1, vram=8.5, time_hint="~12-20 min (60 clips)"),
             ModelFamily.SPEECHT5_TTS: _hp(rank=24, alpha=48, lr=1.5e-4, epochs=40, batch=1, accum=2, sched="cosine", warmup=30, prec="fp32", grad_ckpt=False, sr=16000, save_every=10, vram=6.0, time_hint="~8-15 min (60 clips)"),
             ModelFamily.WHISPER_SMALL: _hp(rank=16, alpha=32, lr=3e-4, epochs=6, batch=2, accum=4, sched="cosine", warmup=30, prec="bf16", grad_ckpt=False, sr=16000, save_every=2, vram=5.5, time_hint="~6-12 min (100 clips)"),
             ModelFamily.WHISPER_MEDIUM: _hp(rank=16, alpha=32, lr=2e-4, epochs=6, batch=1, accum=8, sched="cosine", warmup=30, prec="bf16", grad_ckpt=True, sr=16000, save_every=2, vram=10.5, time_hint="~12-22 min (100 clips)"),
@@ -454,7 +454,7 @@ PRESET_SPECS: Dict[QualityPreset, PresetSpec] = {
             ModelFamily.LLAMA32_3B: _hp(rank=32, alpha=64, lr=8e-5, epochs=5, batch=1, accum=8, sched="cosine", warmup=50, prec="bf16", grad_ckpt=True, seq=2048, qlora=False, save_every=1, vram=13.5, time_hint="~20-40 min (1k rows)"),
             ModelFamily.QWEN25_7B: _hp(rank=32, alpha=64, lr=6e-5, epochs=4, batch=1, accum=8, sched="cosine", warmup=50, prec="bf16", grad_ckpt=True, seq=2048, qlora=True, save_every=1, vram=14.5, time_hint="~35-65 min (4-bit QLoRA)"),
             # Voice / Audio
-            ModelFamily.ORPHEUS_3B: _hp(rank=64, alpha=64, lr=1e-4, epochs=8, batch=1, accum=4, sched="cosine", warmup=20, prec="bf16", grad_ckpt=True, seq=2048, sr=24000, qlora=True, save_every=2, vram=9.5, time_hint="~18-30 min (60 clips)"),
+            ModelFamily.ORPHEUS_3B: _hp(rank=64, alpha=64, lr=1e-4, epochs=8, batch=1, accum=4, sched="cosine", warmup=20, prec="bf16", grad_ckpt=True, seq=2048, sr=24000, qlora=True, save_every=1, vram=9.5, time_hint="~18-30 min (60 clips)"),
             ModelFamily.SPEECHT5_TTS: _hp(rank=32, alpha=64, lr=1e-4, epochs=60, batch=1, accum=2, sched="cosine", warmup=40, prec="fp32", grad_ckpt=False, sr=16000, save_every=15, vram=6.5, time_hint="~12-22 min (60 clips)"),
             ModelFamily.WHISPER_SMALL: _hp(rank=32, alpha=64, lr=1.5e-4, epochs=10, batch=2, accum=4, sched="cosine", warmup=50, prec="bf16", grad_ckpt=False, sr=16000, save_every=2, vram=6.5, time_hint="~15-25 min (200 clips)"),
             ModelFamily.WHISPER_MEDIUM: _hp(rank=32, alpha=64, lr=1e-4, epochs=10, batch=1, accum=8, sched="cosine", warmup=50, prec="bf16", grad_ckpt=True, sr=16000, save_every=2, vram=12.5, time_hint="~25-45 min (200 clips)"),
@@ -539,4 +539,90 @@ def evaluate_vram_fit(
         "too_low",
         f"Exceeds GPU VRAM ({estimated_vram_gb:.1f} GB needed vs {gpu_vram_gb:.1f} GB available)",
         "This recipe will likely run Out of Memory on this GPU. Pick SDXL / SD 1.5, enable 4-bit QLoRA (for LLMs), or use a smaller model.",
+    )
+
+
+@dataclass(frozen=True)
+class VoiceEpochRecommendation:
+    recommended_epochs: int
+    recommended_save_every: int
+    tier_label: str
+    reason: str
+    should_adjust: bool
+
+
+def recommend_voice_training_epochs(
+    model_family: ModelFamily,
+    clip_count: int,
+    *,
+    current_epochs: int = 0,
+    preset: QualityPreset = QualityPreset.BALANCED,
+) -> VoiceEpochRecommendation:
+    """Scale Voice LoRA epochs inversely with clip count so larger Medium/Pro datasets stay in the optimizer sweet spot."""
+    hp = get_preset_params(model_family, preset)
+    n = max(0, int(clip_count))
+
+    if model_family == ModelFamily.ORPHEUS_3B:
+        if n >= 350:
+            rec_ep = 2 if (n >= 700 or preset == QualityPreset.BEGINNER) else 3
+            rec_save = 1
+            tier_lbl = "Pro (400–1,200 clips)"
+            reason = (
+                f"With {n} clips, {rec_ep} epochs delivers ~{max(1, (n * rec_ep) // 4)} optimizer steps — "
+                "keeping vocal identity crisp without overfitting, while per-epoch checkpoints let you pick the best validation loss."
+            )
+        elif n >= 120:
+            rec_ep = 5 if preset == QualityPreset.HIGH_QUALITY else 4
+            rec_save = 1
+            tier_lbl = "Medium (180–250 clips)"
+            reason = (
+                f"With {n} clips, {rec_ep} epochs keeps total optimizer steps in Orpheus 3B's sweet spot "
+                "so expressive cadence shines without memorizing individual takes."
+            )
+        else:
+            rec_ep = hp.epochs  # 6-8 epochs for Base (~60 clips)
+            rec_save = 1
+            tier_lbl = "Base (~60 clips)"
+            reason = f"Compact datasets (~{n or 60} clips) benefit from {rec_ep} epochs to build strong vocal identity."
+    elif model_family == ModelFamily.SPEECHT5_TTS:
+        if n >= 350:
+            rec_ep = 10
+            rec_save = 2
+            tier_lbl = "Pro (400+ clips)"
+            reason = f"With {n} clips, {rec_ep} epochs gives SpeechT5 plenty of steps without overtraining."
+        elif n >= 120:
+            rec_ep = 20
+            rec_save = 5
+            tier_lbl = "Medium (180–250 clips)"
+            reason = f"With {n} clips, {rec_ep} epochs balances SpeechT5 adaptation speed and clarity."
+        else:
+            rec_ep = hp.epochs
+            rec_save = hp.save_every_n_epochs
+            tier_lbl = "Base (~60 clips)"
+            reason = f"Compact SpeechT5 datasets (~{n or 60} clips) need {rec_ep} epochs for enough vocal timbre steps."
+    else:
+        # Whisper ASR
+        if n >= 350:
+            rec_ep = 2
+            rec_save = 1
+            tier_lbl = "Pro (400+ clips)"
+            reason = f"With {n} clips, {rec_ep} epochs adapts Whisper cleanly without hurting general transcription."
+        elif n >= 120:
+            rec_ep = 4
+            rec_save = 1
+            tier_lbl = "Medium (180–250 clips)"
+            reason = f"With {n} clips, {rec_ep} epochs keeps Whisper accurate and prevents memorization."
+        else:
+            rec_ep = hp.epochs
+            rec_save = hp.save_every_n_epochs
+            tier_lbl = "Base (~60 clips)"
+            reason = f"Compact Whisper sets work well at {rec_ep} epochs."
+
+    should_adjust = bool(n >= 120 and current_epochs > 0 and current_epochs > rec_ep + 1)
+    return VoiceEpochRecommendation(
+        recommended_epochs=rec_ep,
+        recommended_save_every=rec_save,
+        tier_label=tier_lbl,
+        reason=reason,
+        should_adjust=should_adjust,
     )

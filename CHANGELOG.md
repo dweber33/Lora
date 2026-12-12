@@ -2,6 +2,21 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.14.0] — 2026-12-11
+
+### Added
+- **Selectable Voice Dataset Tiers — Base, Medium (Expressive), & Pro (Ultimate Voice Clone) (`lora_studio/core/voice_script_packs.py`, `dataset_builder.py`, `dataset_builder_dialog.py`):**
+  - **Base (~60 clips, ~6–8 min):** Preserves the exact existing 5-category balanced starter pack and defaults for 100% backwards compatibility.
+  - **Medium — Expressive & Animated (~200 clips, ~20–25 min):** Built to eliminate monotone/flat delivery with ~60% warm **"Podcast Anchor"** storytelling + ~40% natural expressive range (upbeat reactions, genuine questions `?`/`?!`, playful wit & pauses `—`/`...`, and naturally placed Orpheus expressive tags `<chuckle>`, `<laugh>`, `<sigh>`, `<gasp>`).
+  - **Pro — Ultimate Voice Clone (550 clips default, scalable up to 1,200 clips, ~1–2.5 hrs across sessions):** Studio-grade corpus covering conversational storytelling, energetic narration, emotional arcs, tricky consonant clusters, numbers/dates/acronyms, pacing shifts, and full Orpheus emotion-tag coverage — 100% unique 5–14s spoken lines.
+- **Per-Line Delivery Cues & 1-Click Workspace Tier Upgrade (`dataset_builder_dialog.py`, `dataset_builder.py`):**
+  - Added optional `delivery_cue` to `VoiceScriptLine` and a color-coded **Delivery Cue Banner** right above the Stage 3 teleprompter prompt so speakers know *how* to perform each line.
+  - Added 3 clickable **Voice Dataset Tier** cards on Stage 2, live per-category progress & multi-session auto-save indicators, and **`⬆ Upgrade Tier…`** in Stage 3 to append Medium or Pro lines onto an existing Base folder without ever overwriting `clip_001.wav`..`clip_060.wav`.
+  - Persisted `dataset_tier` inside `voice_session.json` with safe fallback to `"base"` when loading older sessions.
+- **Smart Voice Epoch Guidance (`presets.py`, `dataset_page.py`, `setup_page.py`, `train_page.py`):**
+  - Added `recommend_voice_training_epochs()` scaling Orpheus 3B epochs cleanly to dataset size (`~60 clips → 6–8 ep`, `~180–250 clips → 4–5 ep`, `400–1,200 clips → 2–3 ep` with per-epoch checkpoints), auto-adjusting when loading Medium/Pro datasets from the Builder and offering a 1-click **`Apply Recommended`** action on Step 4.
+- **Tests:** Added `tests/test_voice_dataset_tiers.py` (**83 total tests passing**).
+
 ## [0.13.0] — 2026-12-12
 
 ### Added

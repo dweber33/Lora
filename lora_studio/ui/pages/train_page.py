@@ -31,7 +31,15 @@ from PySide6.QtWidgets import (
 from lora_studio.core.concept_library import estimate_run_disk_mb
 from lora_studio.core.config import FIELD_EXPLANATIONS, TrainingConfig
 from lora_studio.core.dataset import scan_dataset
-from lora_studio.core.presets import Modality, ModelFamily, get_modality_spec, get_model_spec, get_preset_params, get_preset_spec
+from lora_studio.core.presets import (
+    Modality,
+    ModelFamily,
+    get_modality_spec,
+    get_model_spec,
+    get_preset_params,
+    get_preset_spec,
+    recommend_voice_training_epochs,
+)
 from lora_studio.core.system_info import EnvironmentStatus, GpuInfo, detect_hf_token, inspect_environment, query_gpu_info
 from lora_studio.core.text_dataset import scan_text_dataset
 from lora_studio.core.trainer import parse_event_line
@@ -107,6 +115,7 @@ class TrainPage(QWidget):
         self.fix_btn.setVisible(False)
         self.fix_btn.clicked.connect(self._on_fix_clicked)
         self._fix_target_page = 1
+        self._pending_voice_epoch_rec = None
         pf_layout.addWidget(self.fix_btn)
         layout.addWidget(self.preflight_banner)
 
@@ -333,6 +342,13 @@ class TrainPage(QWidget):
         self.refresh_preflight()
 
     def _on_fix_clicked(self) -> None:
+        if self._pending_voice_epoch_rec is not None:
+            rec = self._pending_voice_epoch_rec
+            self._pending_voice_epoch_rec = None
+            self.config.epochs = rec.recommended_epochs
+            self.config.save_every_n_epochs = rec.recommended_save_every
+            self.refresh_preflight()
+            return
         self.jump_to_page.emit(self._fix_target_page)
 
     def _active_item_count_and_label(self) -> tuple[int, str]:
@@ -388,6 +404,18 @@ class TrainPage(QWidget):
             f"Output: <code>{self.config.project_output_path()}</code>"
         )
 
+        self._pending_voice_epoch_rec = None
+        voice_epoch_rec = (
+            recommend_voice_training_epochs(
+                self.config.get_model_family(),
+                item_count,
+                current_epochs=self.config.epochs,
+                preset=self.config.get_preset(),
+            )
+            if modality == Modality.VOICE and item_count >= 120
+            else None
+        )
+
         if errors:
             first = errors[0]
             self._set_banner_style("ErrorBanner")
@@ -415,7 +443,7 @@ class TrainPage(QWidget):
                 "or enable <b>Practice / Dry-Run Mode</b> to test right now.</span>"
             )
             self.fix_btn.setVisible(True)
-            self.fix_btn.setText("Open Learn & Setup")
+            self.fix_btn.setText("Open Learn && Setup")
             self._fix_target_page = 6
             self.start_btn.setEnabled(not self.is_running())
         elif mspec.requires_hf_token and (not self.config.dry_run) and not (self._hf_token or detect_hf_token()):
@@ -428,6 +456,17 @@ class TrainPage(QWidget):
             self.fix_btn.setVisible(True)
             self.fix_btn.setText("Enter HF Token")
             self._fix_target_page = 3
+            self.start_btn.setEnabled(not self.is_running())
+        elif voice_epoch_rec is not None and voice_epoch_rec.should_adjust:
+            self._pending_voice_epoch_rec = voice_epoch_rec
+            self._set_banner_style("WarningBanner")
+            self.preflight_text.setText(
+                f"{summary_line}<br/>"
+                f"<span style='color:#FDE68A;'><b>Large Voice Dataset ({voice_epoch_rec.tier_label}):</b> "
+                f"{voice_epoch_rec.reason} (Currently {self.config.epochs} epochs → recommended {voice_epoch_rec.recommended_epochs} epochs).</span>"
+            )
+            self.fix_btn.setVisible(True)
+            self.fix_btn.setText(f"Apply Recommended ({voice_epoch_rec.recommended_epochs} ep)")
             self.start_btn.setEnabled(not self.is_running())
         elif warnings:
             self._set_banner_style("WarningBanner")
