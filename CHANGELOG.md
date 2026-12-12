@@ -2,6 +2,15 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.17.0] — 2026-12-12
+
+### Added
+- **Preset Default Hints, Modified Highlights & One-Click Reset in Advanced Settings (`lora_studio/ui/pages/settings_page.py`):**
+  - Every Advanced hyperparameter (Rank, Alpha, Learning Rate, Epochs, Resolution / Seq Length / Sample Rate, Batch Size, Grad Accumulation, Precision, Scheduler, Seed, Max Audio Clip Length, Whisper Language, and VRAM/Flip/4-bit toggles) now displays its active **Model + Preset default** right in its header (`Default: 32`) so you can always compare against the original value.
+  - Modifying any Advanced setting highlights its badge in amber (`Modified • Default: 32`), reveals a 1-click per-field **`↺`** revert button, and updates a live modified counter on the Advanced header & toggle button (`(N modified)`).
+  - Added **`↺ Reset Advanced to Defaults`** to restore all Advanced hyperparameters back to your active Model + Preset defaults in one click (keeping Base Model, Output Folder, HF Token, Trigger/Speaker, and Prompts untouched).
+  - Added GUI test `test_advanced_settings_default_hints_single_field_reset_and_reset_all` in `tests/test_gui_smoke.py` (**100 total tests passing**).
+
 ## [0.16.3] — 2026-12-12
 
 ### Fixed

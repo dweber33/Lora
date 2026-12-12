@@ -414,3 +414,62 @@ def test_scroll_wheel_over_settings_controls_scrolls_page_without_changing_value
 
     win.close()
     app.processEvents()
+
+
+def test_advanced_settings_default_hints_single_field_reset_and_reset_all():
+    """Step 3 Advanced Settings must display live preset defaults, highlight modifications, and support single/full reset."""
+    app = _get_app()
+    win = MainWindow()
+    win.show()
+    win.select_page(3)
+    sp = win.settings_page
+    sp.toggle_adv_btn.setChecked(True)
+    app.processEvents()
+
+    defaults = sp.get_preset_defaults()
+
+    # Initially at preset defaults: 0 modified, Reset All disabled, per-field default hints visible
+    assert sp.modified_advanced_fields() == []
+    assert sp.reset_adv_btn.isEnabled() is False
+    rank_badge, rank_rst = sp._default_hints["lora_rank"]
+    assert f"Default: {defaults.lora_rank}" in rank_badge.text()
+    assert "Modified" not in rank_badge.text()
+    assert rank_rst.isVisible() is False
+
+    # Customize a basic field (must NOT be wiped by Reset Advanced!) + modify 3 advanced settings
+    custom_out = "C:/custom_keep_me"
+    sp.output_dir_edit.setText(custom_out)
+    new_rank = defaults.lora_rank + 8
+    new_epochs = defaults.epochs + 4
+    sp.rank_spin.setValue(new_rank)
+    sp.epochs_spin.setValue(new_epochs)
+    sp.grad_ckpt_check.setChecked(not defaults.gradient_checkpointing)
+    app.processEvents()
+
+    assert set(sp.modified_advanced_fields()) == {"lora_rank", "epochs", "gradient_checkpointing"}
+    assert "Modified" in rank_badge.text()
+    assert f"Default: {defaults.lora_rank}" in rank_badge.text()
+    assert rank_rst.isVisible() is True
+    assert "(3 modified)" in sp.toggle_adv_btn.text()
+    assert sp.reset_adv_btn.isEnabled() is True
+
+    # Single-field reset reverts ONLY lora_rank
+    rank_rst.click()
+    app.processEvents()
+    assert sp.rank_spin.value() == defaults.lora_rank
+    assert sp.epochs_spin.value() == new_epochs
+    assert set(sp.modified_advanced_fields()) == {"epochs", "gradient_checkpointing"}
+    assert rank_rst.isVisible() is False
+
+    # Reset All restores remaining advanced settings while keeping basic project fields intact
+    sp.reset_adv_btn.click()
+    app.processEvents()
+    assert sp.modified_advanced_fields() == []
+    assert sp.epochs_spin.value() == defaults.epochs
+    assert sp.grad_ckpt_check.isChecked() == defaults.gradient_checkpointing
+    assert sp.reset_adv_btn.isEnabled() is False
+    assert "modified" not in sp.toggle_adv_btn.text().lower()
+    assert sp.output_dir_edit.text() == custom_out
+
+    win.close()
+    app.processEvents()

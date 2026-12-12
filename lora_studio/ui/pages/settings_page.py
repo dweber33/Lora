@@ -34,8 +34,14 @@ from lora_studio.ui.theme import PALETTE
 from lora_studio.ui.widgets import install_scroll_wheel_guard
 
 
-def _explained_block(field_key: str, widget: QWidget, registry: list | None = None) -> QWidget:
-    """Wrap any form input with its 3-depth concept-backed label, subtitle, and hover tip."""
+def _explained_block(
+    field_key: str,
+    widget: QWidget,
+    registry: list | None = None,
+    default_registry: dict | None = None,
+    on_reset=None,
+) -> QWidget:
+    """Wrap any form input with its 3-depth concept-backed label, subtitle, hover tip, and optional default hint."""
     exp = FIELD_EXPLANATIONS[field_key]
     box = QWidget()
     box.setStyleSheet("background: transparent;")
@@ -60,6 +66,28 @@ def _explained_block(field_key: str, widget: QWidget, registry: list | None = No
     info_badge.setToolTip(tip_text)
     title_row.addWidget(info_badge)
     title_row.addStretch()
+
+    if default_registry is not None:
+        def_badge = QLabel("")
+        def_badge.setStyleSheet("font-size: 11px; color: #94A3B8; background: transparent;")
+        title_row.addWidget(def_badge)
+
+        rst_btn = QPushButton("↺")
+        rst_btn.setFixedSize(22, 20)
+        rst_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        rst_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        rst_btn.setToolTip("Reset this setting back to its preset default")
+        rst_btn.setStyleSheet(
+            "QPushButton { background-color: rgba(245, 158, 11, 35); color: #FDE68A; "
+            "border: 1px solid #F59E0B; border-radius: 5px; font-size: 11px; font-weight: 700; padding: 0px; }"
+            "QPushButton:hover { background-color: rgba(245, 158, 11, 70); color: #FFFFFF; }"
+        )
+        rst_btn.setVisible(False)
+        if on_reset is not None:
+            rst_btn.clicked.connect(lambda _c=False, k=field_key: on_reset(k))
+        title_row.addWidget(rst_btn)
+        default_registry[field_key] = (def_badge, rst_btn)
+
     col.addLayout(title_row)
 
     concept = get_concept(field_key)
@@ -89,6 +117,7 @@ class SettingsPage(QWidget):
         self._syncing = False
         self._learning_depth = "simple"
         self._explained_refs: list = []
+        self._default_hints: dict = {}
         self._hf_verify_worker: _TokenVerifyWorker | None = None
 
         outer = QVBoxLayout(self)
@@ -293,90 +322,166 @@ class SettingsPage(QWidget):
         adv_grid.setHorizontalSpacing(18)
         adv_grid.setVerticalSpacing(10)
 
+        # Row 0: Preset Defaults Status & One-Click Reset Bar
+        defaults_bar = QFrame()
+        defaults_bar.setObjectName("SubCard")
+        db_row = QHBoxLayout(defaults_bar)
+        db_row.setContentsMargins(12, 8, 12, 8)
+        db_row.setSpacing(10)
+        self.adv_defaults_status_lbl = QLabel("All Advanced Settings match preset defaults.")
+        self.adv_defaults_status_lbl.setWordWrap(True)
+        self.adv_defaults_status_lbl.setStyleSheet("font-size: 12px; color: #6EE7B7; background: transparent;")
+        db_row.addWidget(self.adv_defaults_status_lbl, 1)
+
+        self.reset_adv_btn = QPushButton("↺ Reset Advanced to Defaults")
+        self.reset_adv_btn.setObjectName("SecondaryButton")
+        self.reset_adv_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.reset_adv_btn.setToolTip(
+            "Restore all Advanced hyperparameters back to your active Model + Preset defaults "
+            "(keeps Base Model, Output Folder, HF Token, Trigger/Speaker, and Prompts untouched)."
+        )
+        self.reset_adv_btn.clicked.connect(self.reset_advanced_to_defaults)
+        db_row.addWidget(self.reset_adv_btn)
+        adv_grid.addWidget(defaults_bar, 0, 0, 1, 2)
+
         self.rank_spin = QSpinBox()
         self.rank_spin.setRange(1, 128)
         self.rank_spin.valueChanged.connect(self._write_back)
-        adv_grid.addWidget(_explained_block("lora_rank", self.rank_spin, self._explained_refs), 0, 0)
+        adv_grid.addWidget(
+            _explained_block("lora_rank", self.rank_spin, self._explained_refs, self._default_hints, self.reset_advanced_field),
+            1,
+            0,
+        )
 
         self.alpha_spin = QSpinBox()
         self.alpha_spin.setRange(1, 256)
         self.alpha_spin.valueChanged.connect(self._write_back)
-        adv_grid.addWidget(_explained_block("lora_alpha", self.alpha_spin, self._explained_refs), 0, 1)
+        adv_grid.addWidget(
+            _explained_block("lora_alpha", self.alpha_spin, self._explained_refs, self._default_hints, self.reset_advanced_field),
+            1,
+            1,
+        )
 
         self.lr_spin = QDoubleSpinBox()
         self.lr_spin.setDecimals(6)
         self.lr_spin.setRange(0.000001, 0.01)
         self.lr_spin.setSingleStep(0.00002)
         self.lr_spin.valueChanged.connect(self._write_back)
-        adv_grid.addWidget(_explained_block("learning_rate", self.lr_spin, self._explained_refs), 1, 0)
+        adv_grid.addWidget(
+            _explained_block("learning_rate", self.lr_spin, self._explained_refs, self._default_hints, self.reset_advanced_field),
+            2,
+            0,
+        )
 
         self.epochs_spin = QSpinBox()
         self.epochs_spin.setRange(1, 100)
         self.epochs_spin.valueChanged.connect(self._write_back)
-        adv_grid.addWidget(_explained_block("epochs", self.epochs_spin, self._explained_refs), 1, 1)
+        adv_grid.addWidget(
+            _explained_block("epochs", self.epochs_spin, self._explained_refs, self._default_hints, self.reset_advanced_field),
+            2,
+            1,
+        )
 
-        # Modality-specific primary sizing row (row 2, col 0)
+        # Modality-specific primary sizing row (row 3, col 0)
         self.resolution_combo = QComboBox()
         for res in (512, 768, 1024):
             self.resolution_combo.addItem(f"{res} × {res} px", res)
         self.resolution_combo.currentIndexChanged.connect(self._write_back)
-        self.resolution_block = _explained_block("resolution", self.resolution_combo)
-        adv_grid.addWidget(self.resolution_block, 2, 0)
+        self.resolution_block = _explained_block(
+            "resolution", self.resolution_combo, self._explained_refs, self._default_hints, self.reset_advanced_field
+        )
+        adv_grid.addWidget(self.resolution_block, 3, 0)
 
         self.seq_len_combo = QComboBox()
         for seq in (512, 1024, 2048, 4096):
             self.seq_len_combo.addItem(f"{seq} tokens", seq)
         self.seq_len_combo.currentIndexChanged.connect(self._write_back)
-        self.seq_len_block = _explained_block("max_seq_length", self.seq_len_combo)
-        adv_grid.addWidget(self.seq_len_block, 2, 0)
+        self.seq_len_block = _explained_block(
+            "max_seq_length", self.seq_len_combo, self._explained_refs, self._default_hints, self.reset_advanced_field
+        )
+        adv_grid.addWidget(self.seq_len_block, 3, 0)
 
         self.sample_rate_combo = QComboBox()
         for sr in (16000, 22050, 24000):
             self.sample_rate_combo.addItem(f"{sr} Hz", sr)
         self.sample_rate_combo.currentIndexChanged.connect(self._write_back)
-        self.sample_rate_block = _explained_block("sample_rate", self.sample_rate_combo)
-        adv_grid.addWidget(self.sample_rate_block, 2, 0)
+        self.sample_rate_block = _explained_block(
+            "sample_rate", self.sample_rate_combo, self._explained_refs, self._default_hints, self.reset_advanced_field
+        )
+        adv_grid.addWidget(self.sample_rate_block, 3, 0)
 
-        # Row 2, col 1: Save Every N Epochs (or Max Audio Sec on Voice + Save Every below)
+        # Row 3, col 1: Save Every N Epochs
         self.save_every_spin = QSpinBox()
         self.save_every_spin.setRange(0, 50)
         self.save_every_spin.setSpecialValueText("Final only")
         self.save_every_spin.valueChanged.connect(self._write_back)
-        adv_grid.addWidget(_explained_block("save_every_n_epochs", self.save_every_spin), 2, 1)
+        adv_grid.addWidget(
+            _explained_block("save_every_n_epochs", self.save_every_spin, self._explained_refs, self._default_hints, self.reset_advanced_field),
+            3,
+            1,
+        )
 
         self.batch_spin = QSpinBox()
         self.batch_spin.setRange(1, 16)
         self.batch_spin.valueChanged.connect(self._write_back)
-        adv_grid.addWidget(_explained_block("batch_size", self.batch_spin), 3, 0)
+        adv_grid.addWidget(
+            _explained_block("batch_size", self.batch_spin, self._explained_refs, self._default_hints, self.reset_advanced_field),
+            4,
+            0,
+        )
 
         self.grad_accum_spin = QSpinBox()
         self.grad_accum_spin.setRange(1, 32)
         self.grad_accum_spin.valueChanged.connect(self._write_back)
-        adv_grid.addWidget(_explained_block("gradient_accumulation_steps", self.grad_accum_spin), 3, 1)
+        adv_grid.addWidget(
+            _explained_block(
+                "gradient_accumulation_steps",
+                self.grad_accum_spin,
+                self._explained_refs,
+                self._default_hints,
+                self.reset_advanced_field,
+            ),
+            4,
+            1,
+        )
 
         self.precision_combo = QComboBox()
         for prec in ("bf16", "fp16", "fp32"):
             self.precision_combo.addItem(prec.upper(), prec)
         self.precision_combo.currentIndexChanged.connect(self._write_back)
-        adv_grid.addWidget(_explained_block("mixed_precision", self.precision_combo), 4, 0)
+        adv_grid.addWidget(
+            _explained_block("mixed_precision", self.precision_combo, self._explained_refs, self._default_hints, self.reset_advanced_field),
+            5,
+            0,
+        )
 
         self.scheduler_combo = QComboBox()
         for sched in ("cosine", "constant_with_warmup", "linear"):
             self.scheduler_combo.addItem(sched, sched)
         self.scheduler_combo.currentIndexChanged.connect(self._write_back)
-        adv_grid.addWidget(_explained_block("lr_scheduler", self.scheduler_combo), 4, 1)
+        adv_grid.addWidget(
+            _explained_block("lr_scheduler", self.scheduler_combo, self._explained_refs, self._default_hints, self.reset_advanced_field),
+            5,
+            1,
+        )
 
         self.seed_spin = QSpinBox()
         self.seed_spin.setRange(0, 9999999)
         self.seed_spin.valueChanged.connect(self._write_back)
-        adv_grid.addWidget(_explained_block("seed", self.seed_spin), 5, 0)
+        adv_grid.addWidget(
+            _explained_block("seed", self.seed_spin, self._explained_refs, self._default_hints, self.reset_advanced_field),
+            6,
+            0,
+        )
 
         self.max_audio_spin = QSpinBox()
         self.max_audio_spin.setRange(5, 60)
         self.max_audio_spin.setSuffix(" sec")
         self.max_audio_spin.valueChanged.connect(self._write_back)
-        self.max_audio_block = _explained_block("max_audio_seconds", self.max_audio_spin)
-        adv_grid.addWidget(self.max_audio_block, 6, 0)
+        self.max_audio_block = _explained_block(
+            "max_audio_seconds", self.max_audio_spin, self._explained_refs, self._default_hints, self.reset_advanced_field
+        )
+        adv_grid.addWidget(self.max_audio_block, 7, 0)
 
         self.whisper_lang_combo = QComboBox()
         for code, label in (
@@ -398,8 +503,10 @@ class SettingsPage(QWidget):
         ):
             self.whisper_lang_combo.addItem(label, code)
         self.whisper_lang_combo.currentIndexChanged.connect(self._write_back)
-        self.whisper_lang_block = _explained_block("whisper_language", self.whisper_lang_combo)
-        adv_grid.addWidget(self.whisper_lang_block, 7, 0)
+        self.whisper_lang_block = _explained_block(
+            "whisper_language", self.whisper_lang_combo, self._explained_refs, self._default_hints, self.reset_advanced_field
+        )
+        adv_grid.addWidget(self.whisper_lang_block, 8, 0)
 
         toggles_box = QWidget()
         toggles_box.setStyleSheet("background: transparent;")
@@ -407,22 +514,51 @@ class SettingsPage(QWidget):
         toggles_col.setContentsMargins(0, 14, 0, 0)
         toggles_col.setSpacing(10)
 
+        def _toggle_row(field_key: str, chk: QCheckBox) -> QWidget:
+            wrap = QWidget()
+            wrap.setStyleSheet("background: transparent;")
+            r = QHBoxLayout(wrap)
+            r.setContentsMargins(0, 0, 0, 0)
+            r.setSpacing(6)
+            r.addWidget(chk, 1)
+            badge = QLabel("")
+            badge.setStyleSheet("font-size: 11px; color: #94A3B8; background: transparent;")
+            r.addWidget(badge)
+            rst = QPushButton("↺")
+            rst.setFixedSize(22, 20)
+            rst.setCursor(Qt.CursorShape.PointingHandCursor)
+            rst.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            rst.setToolTip("Reset this toggle back to its preset default")
+            rst.setStyleSheet(
+                "QPushButton { background-color: rgba(245, 158, 11, 35); color: #FDE68A; "
+                "border: 1px solid #F59E0B; border-radius: 5px; font-size: 11px; font-weight: 700; padding: 0px; }"
+                "QPushButton:hover { background-color: rgba(245, 158, 11, 70); color: #FFFFFF; }"
+            )
+            rst.setVisible(False)
+            rst.clicked.connect(lambda _c=False, k=field_key: self.reset_advanced_field(k))
+            r.addWidget(rst)
+            self._default_hints[field_key] = (badge, rst)
+            return wrap
+
         self.grad_ckpt_check = QCheckBox("Enable Gradient Checkpointing (Recommended VRAM Saver)")
         self.grad_ckpt_check.setToolTip(FIELD_EXPLANATIONS["gradient_checkpointing"].plain_english)
         self.grad_ckpt_check.toggled.connect(self._write_back)
-        toggles_col.addWidget(self.grad_ckpt_check)
+        self.grad_ckpt_row = _toggle_row("gradient_checkpointing", self.grad_ckpt_check)
+        toggles_col.addWidget(self.grad_ckpt_row)
 
         self.flip_check = QCheckBox("Random Horizontal Flip (mirror training images)")
         self.flip_check.setToolTip("Avoid turning this on if your subject has text, logos, or asymmetrical features.")
         self.flip_check.toggled.connect(self._write_back)
-        toggles_col.addWidget(self.flip_check)
+        self.flip_row = _toggle_row("random_flip", self.flip_check)
+        toggles_col.addWidget(self.flip_row)
 
         self.qlora_check = QCheckBox("Use 4-Bit NF4 Quantization / QLoRA (fits Flux.1, 7B LLMs && Orpheus 3B in 8–16 GB VRAM)")
         self.qlora_check.setToolTip(FIELD_EXPLANATIONS["use_4bit_qlora"].plain_english)
         self.qlora_check.toggled.connect(self._write_back)
-        toggles_col.addWidget(self.qlora_check)
+        self.qlora_row = _toggle_row("use_4bit_qlora", self.qlora_check)
+        toggles_col.addWidget(self.qlora_row)
 
-        adv_grid.addWidget(toggles_box, 5, 1, 2, 1)
+        adv_grid.addWidget(toggles_box, 6, 1, 3, 1)
 
         layout.addWidget(self.adv_card)
 
@@ -452,7 +588,155 @@ class SettingsPage(QWidget):
 
     def _toggle_advanced(self, checked: bool) -> None:
         self.adv_card.setVisible(checked)
-        self.toggle_adv_btn.setText("Hide Advanced Settings ▴" if checked else "Show Advanced Settings ▾")
+        self._update_toggle_adv_button_text()
+
+    def _update_toggle_adv_button_text(self) -> None:
+        checked = self.toggle_adv_btn.isChecked()
+        mod_cnt = len(self.modified_advanced_fields())
+        suffix = f" ({mod_cnt} modified)" if mod_cnt > 0 else ""
+        self.toggle_adv_btn.setText(
+            f"Hide Advanced Settings{suffix} ▴" if checked else f"Show Advanced Settings{suffix} ▾"
+        )
+
+    def get_preset_defaults(self) -> TrainingConfig:
+        """Return a fresh TrainingConfig populated with the active Model + Preset defaults."""
+        return TrainingConfig.from_preset(self.config.get_model_family(), self.config.get_preset())
+
+    def _applicable_advanced_fields(self) -> list[str]:
+        modality = self.config.get_modality()
+        family = self.config.get_model_family()
+        is_img = modality == Modality.IMAGE
+        is_txt = modality == Modality.TEXT
+        is_voice = modality == Modality.VOICE
+        is_whisper = family in (ModelFamily.WHISPER_SMALL, ModelFamily.WHISPER_MEDIUM)
+        show_qlora = is_txt or get_model_spec(family).supports_qlora
+
+        fields = [
+            "lora_rank",
+            "lora_alpha",
+            "learning_rate",
+            "epochs",
+            "save_every_n_epochs",
+            "batch_size",
+            "gradient_accumulation_steps",
+            "mixed_precision",
+            "lr_scheduler",
+            "seed",
+            "gradient_checkpointing",
+        ]
+        if is_img:
+            fields.extend(["resolution", "random_flip"])
+        if is_txt:
+            fields.append("max_seq_length")
+        if is_voice:
+            fields.extend(["sample_rate", "max_audio_seconds"])
+        if is_whisper:
+            fields.append("whisper_language")
+        if show_qlora:
+            fields.append("use_4bit_qlora")
+        return fields
+
+    @staticmethod
+    def _values_differ(field_key: str, current_val, default_val) -> bool:
+        if field_key == "learning_rate":
+            return abs(float(current_val) - float(default_val)) > 1e-9
+        return current_val != default_val
+
+    @staticmethod
+    def _format_default_value(field_key: str, val) -> str:
+        if field_key == "learning_rate":
+            return f"{float(val):.1e}"
+        if field_key == "resolution":
+            return f"{val}px"
+        if field_key == "max_seq_length":
+            return f"{val} tok"
+        if field_key == "sample_rate":
+            return f"{val} Hz"
+        if field_key == "max_audio_seconds":
+            return f"{val}s"
+        if field_key == "save_every_n_epochs":
+            return "Final only" if int(val) == 0 else str(val)
+        if field_key == "mixed_precision":
+            return str(val).upper()
+        if field_key == "whisper_language":
+            return str(val) if val else "Auto"
+        if isinstance(val, bool):
+            return "ON" if val else "OFF"
+        return str(val)
+
+    def modified_advanced_fields(self) -> list[str]:
+        """Return the list of visible Advanced setting keys that currently differ from the active preset default."""
+        defaults = self.get_preset_defaults()
+        modified: list[str] = []
+        for key in self._applicable_advanced_fields():
+            if self._values_differ(key, getattr(self.config, key), getattr(defaults, key)):
+                modified.append(key)
+        return modified
+
+    def _refresh_default_hints(self) -> None:
+        defaults = self.get_preset_defaults()
+        mspec = get_model_spec(self.config.get_model_family())
+        pspec = get_preset_spec(self.config.get_preset())
+        applicable = set(self._applicable_advanced_fields())
+        modified_keys: list[str] = []
+
+        for key, (badge, rst_btn) in self._default_hints.items():
+            cur_val = getattr(self.config, key)
+            def_val = getattr(defaults, key)
+            def_str = self._format_default_value(key, def_val)
+            is_mod = self._values_differ(key, cur_val, def_val)
+            if is_mod and key in applicable:
+                modified_keys.append(key)
+
+            if is_mod:
+                badge.setText(f"Modified • Default: {def_str}")
+                badge.setStyleSheet(
+                    "font-size: 11px; font-weight: 700; color: #FDE68A; "
+                    "background-color: rgba(245, 158, 11, 28); border: 1px solid rgba(245, 158, 11, 110); "
+                    "border-radius: 6px; padding: 1px 6px;"
+                )
+                rst_btn.setVisible(True)
+                rst_btn.setToolTip(f"Reset to preset default ({def_str})")
+            else:
+                badge.setText(f"Default: {def_str}")
+                badge.setStyleSheet("font-size: 11px; color: #94A3B8; background: transparent;")
+                rst_btn.setVisible(False)
+
+        n_mod = len(modified_keys)
+        if n_mod == 0:
+            self.adv_defaults_status_lbl.setStyleSheet("font-size: 12px; color: #6EE7B7; background: transparent;")
+            self.adv_defaults_status_lbl.setText(
+                f"✓ All Advanced Settings match {mspec.short_name} — {pspec.name} defaults."
+            )
+            self.reset_adv_btn.setEnabled(False)
+        else:
+            self.adv_defaults_status_lbl.setStyleSheet(
+                "font-size: 12px; font-weight: 600; color: #FDE68A; background: transparent;"
+            )
+            self.adv_defaults_status_lbl.setText(
+                f"● {n_mod} setting(s) modified from {mspec.short_name} — {pspec.name} defaults "
+                "(amber badges show each original default; click ↺ to revert one or Reset All)."
+            )
+            self.reset_adv_btn.setEnabled(True)
+        self._update_toggle_adv_button_text()
+
+    def reset_advanced_field(self, field_key: str) -> None:
+        """Restore a single Advanced setting back to the active Model + Preset default."""
+        defaults = self.get_preset_defaults()
+        if not hasattr(defaults, field_key):
+            return
+        setattr(self.config, field_key, getattr(defaults, field_key))
+        self.refresh_from_config()
+        self.config_changed.emit()
+
+    def reset_advanced_to_defaults(self) -> None:
+        """Restore ALL Advanced hyperparameters back to the active Model + Preset defaults."""
+        defaults = self.get_preset_defaults()
+        for key in self._default_hints:
+            if hasattr(defaults, key):
+                setattr(self.config, key, getattr(defaults, key))
+        self.refresh_from_config()
+        self.config_changed.emit()
 
     def refresh_from_config(self) -> None:
         self._syncing = True
@@ -476,8 +760,8 @@ class SettingsPage(QWidget):
             self.sample_rate_block.setVisible(is_voice)
             self.max_audio_block.setVisible(is_voice)
             self.whisper_lang_block.setVisible(is_whisper)
-            self.flip_check.setVisible(is_img)
-            self.qlora_check.setVisible(is_txt or get_model_spec(self.config.get_model_family()).supports_qlora)
+            self.flip_row.setVisible(is_img)
+            self.qlora_row.setVisible(is_txt or get_model_spec(self.config.get_model_family()).supports_qlora)
 
             self.trigger_word_edit.setText(self.config.trigger_word)
             self.system_prompt_edit.setText(self.config.system_prompt)
@@ -514,6 +798,7 @@ class SettingsPage(QWidget):
                     combo.setCurrentIndex(idx)
 
             self._update_preset_summary()
+            self._refresh_default_hints()
             self._refresh_hf_status_hint()
         finally:
             self._syncing = False
@@ -589,6 +874,7 @@ class SettingsPage(QWidget):
             self.config.lr_scheduler = str(self.scheduler_combo.currentData())
 
         self._update_preset_summary()
+        self._refresh_default_hints()
         self.config_changed.emit()
 
     def _on_hf_token_text_changed(self, txt: str) -> None:
