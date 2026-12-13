@@ -162,6 +162,7 @@ class TestLoRAPage(QWidget):
         self._grid_total_jobs: int = 0
         self._grid_cells: Dict[Tuple[str, float], QLabel] = {}
         self._discovered_checkpoints: List[CheckpointEntry] = []
+        self._last_auto_best_run_key: str = ""
 
         self._audio_player = VoiceAudioController(self)
         self._audio_player.playback_finished.connect(self._on_audio_playback_finished)
@@ -504,10 +505,27 @@ class TestLoRAPage(QWidget):
         base_v_card.setObjectName("Card")
         bvl = QVBoxLayout(base_v_card)
         bvl.setContentsMargins(16, 14, 16, 14)
-        bvl.setSpacing(10)
+        bvl.setSpacing(8)
+        base_hdr_row = QHBoxLayout()
+        base_hdr_row.setSpacing(6)
         self.base_voice_hdr = QLabel("Base Voice (Default)")
         self.base_voice_hdr.setObjectName("SectionTitle")
-        bvl.addWidget(self.base_voice_hdr)
+        self.base_voice_hdr.setWordWrap(True)
+        base_hdr_row.addWidget(self.base_voice_hdr, 1)
+        self.base_voice_help_badge = self._make_help_badge(
+            "Stock model with your LoRA OFF so you can hear an apples-to-apples 'before training' baseline."
+        )
+        base_hdr_row.addWidget(self.base_voice_help_badge, 0, Qt.AlignmentFlag.AlignTop)
+        bvl.addLayout(base_hdr_row)
+
+        self.base_voice_desc = QLabel(
+            "Stock model with your LoRA OFF. Use this as your 'before training' baseline to hear how much your LoRA changed the voice."
+        )
+        self.base_voice_desc.setStyleSheet(
+            f"font-size: 11.5px; color: {PALETTE['text_secondary']}; background: transparent;"
+        )
+        self.base_voice_desc.setWordWrap(True)
+        bvl.addWidget(self.base_voice_desc)
 
         self.base_voice_meta = QLabel("Click 'Speak & Compare' above to synthesize the base reference voice.")
         self.base_voice_meta.setObjectName("MutedText")
@@ -541,12 +559,31 @@ class TestLoRAPage(QWidget):
         self.standalone_v_card.setVisible(False)
         svl = QVBoxLayout(self.standalone_v_card)
         svl.setContentsMargins(16, 14, 16, 14)
-        svl.setSpacing(10)
-        self.standalone_voice_hdr = QLabel("Trained LoRA Alone (No Ref)")
+        svl.setSpacing(8)
+        st_hdr_row = QHBoxLayout()
+        st_hdr_row.setSpacing(6)
+        self.standalone_voice_hdr = QLabel("Trained LoRA Alone — No Ref")
         self.standalone_voice_hdr.setObjectName("SectionTitle")
-        svl.addWidget(self.standalone_voice_hdr)
+        self.standalone_voice_hdr.setWordWrap(True)
+        st_hdr_row.addWidget(self.standalone_voice_hdr, 1)
+        self.standalone_voice_help_badge = self._make_help_badge(
+            "How to judge: No reference clip is passed here — 100% of the voice comes from your LoRA weights. "
+            "If this sounds clearly like you with relaxed pacing, your training succeeded! Prefer this card when your LoRA is strong."
+        )
+        st_hdr_row.addWidget(self.standalone_voice_help_badge, 0, Qt.AlignmentFlag.AlignTop)
+        svl.addLayout(st_hdr_row)
 
-        self.standalone_voice_meta = QLabel("Tests what your trained LoRA learned without any reference clip.")
+        self.standalone_voice_desc = QLabel(
+            "Your trained LoRA speaking purely from memory (no reference clip). "
+            "Best test of how deeply your voice was learned — often the most natural once your LoRA is strong."
+        )
+        self.standalone_voice_desc.setStyleSheet(
+            f"font-size: 11.5px; color: {PALETTE['text_secondary']}; background: transparent;"
+        )
+        self.standalone_voice_desc.setWordWrap(True)
+        svl.addWidget(self.standalone_voice_desc)
+
+        self.standalone_voice_meta = QLabel("Click 'Speak & Compare' above to hear your trained LoRA speaking on its own.")
         self.standalone_voice_meta.setObjectName("MutedText")
         self.standalone_voice_meta.setWordWrap(True)
         svl.addWidget(self.standalone_voice_meta)
@@ -561,6 +598,13 @@ class TestLoRAPage(QWidget):
         self.play_standalone_btn.setEnabled(False)
         self.play_standalone_btn.clicked.connect(lambda: self._toggle_voice_playback("standalone"))
         sv_btns.addWidget(self.play_standalone_btn)
+
+        self.save_standalone_wav_btn = QPushButton("Save Clip As…")
+        self.save_standalone_wav_btn.setObjectName("SecondaryButton")
+        self.save_standalone_wav_btn.setEnabled(False)
+        self.save_standalone_wav_btn.setToolTip("Save your standalone Trained LoRA voice clip (.wav) to disk.")
+        self.save_standalone_wav_btn.clicked.connect(self._save_standalone_audio_as)
+        sv_btns.addWidget(self.save_standalone_wav_btn)
 
         self.open_standalone_wav_btn = QPushButton("Open .wav")
         self.open_standalone_wav_btn.setObjectName("SecondaryButton")
@@ -577,10 +621,27 @@ class TestLoRAPage(QWidget):
         lora_v_card.setObjectName("Card")
         lvl = QVBoxLayout(lora_v_card)
         lvl.setContentsMargins(16, 14, 16, 14)
-        lvl.setSpacing(10)
+        lvl.setSpacing(8)
+        lora_hdr_row = QHBoxLayout()
+        lora_hdr_row.setSpacing(6)
         self.lora_voice_hdr = QLabel("Your Trained Voice LoRA")
         self.lora_voice_hdr.setObjectName("SectionTitle")
-        lvl.addWidget(self.lora_voice_hdr)
+        self.lora_voice_hdr.setWordWrap(True)
+        lora_hdr_row.addWidget(self.lora_voice_hdr, 1)
+        self.lora_voice_help_badge = self._make_help_badge(
+            "Your fine-tuned voice adapter speaking the test sentence above. Compare timbre, cadence, and clarity against Base."
+        )
+        lora_hdr_row.addWidget(self.lora_voice_help_badge, 0, Qt.AlignmentFlag.AlignTop)
+        lvl.addLayout(lora_hdr_row)
+
+        self.lora_voice_desc = QLabel(
+            "Your fine-tuned voice adapter speaking the test sentence above. Compare timbre, natural cadence, and pronunciation against the Base Voice."
+        )
+        self.lora_voice_desc.setStyleSheet(
+            f"font-size: 11.5px; color: {PALETTE['text_secondary']}; background: transparent;"
+        )
+        self.lora_voice_desc.setWordWrap(True)
+        lvl.addWidget(self.lora_voice_desc)
 
         self.tts_result_lbl = QLabel("Click 'Speak & Compare' above to hear your trained voice right inside LoRA Studio.")
         self.tts_result_lbl.setObjectName("MutedText")
@@ -642,6 +703,74 @@ class TestLoRAPage(QWidget):
         layout.addWidget(self.out_stack, 1)
         self.refresh_from_config()
 
+    def _make_help_badge(self, tooltip_text: str) -> QLabel:
+        badge = QLabel("?")
+        badge.setFixedSize(20, 20)
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        badge.setToolTip(tooltip_text)
+        badge.setCursor(Qt.CursorShape.WhatsThisCursor)
+        badge.setStyleSheet(
+            f"background-color: {PALETTE['bg_canvas']}; color: {PALETTE['accent_soft']}; "
+            f"border: 1px solid {PALETTE['border']}; border-radius: 10px; font-size: 11px; font-weight: 700;"
+        )
+        return badge
+
+    def _update_voice_card_explanations(self, fam: ModelFamily, ref_active: bool, proj_lbl: str = "Your Voice") -> None:
+        """Keep the plain-English descriptions and '?' tooltips on the 2-way/3-way Voice audio cards crystal clear."""
+        if fam == ModelFamily.VOXCPM2 and ref_active:
+            self.base_voice_hdr.setText("Base + Ref — Zero-Shot, No Training")
+            self.base_voice_desc.setText(
+                "Stock model with your LoRA OFF, doing a quick impression from one 6-second clip. "
+                "Use this as your 'before training' baseline."
+            )
+            self.base_voice_help_badge.setToolTip(
+                "How to judge: Listen to the stock VoxCPM2 model's accent, pacing, and energy when given only one 6-second clip. "
+                "Your trained LoRA should sound noticeably more natural and consistently like you."
+            )
+
+            self.standalone_voice_hdr.setText("Trained LoRA Alone — No Ref")
+            self.standalone_voice_desc.setText(
+                "Your trained LoRA speaking purely from memory (no reference clip). "
+                "Best test of how deeply your voice was learned — often the most natural once your LoRA is strong."
+            )
+            self.standalone_voice_help_badge.setToolTip(
+                "How to judge: No reference clip is passed here — 100% of the voice comes from your trained LoRA weights. "
+                "If this sounds genuinely like you with relaxed pacing, your training succeeded! Prefer this take when your LoRA is strong."
+            )
+
+            self.lora_voice_hdr.setText("Trained LoRA + Ref — Combined")
+            self.lora_voice_desc.setText(
+                "Your trained LoRA steered by the 6-second reference clip. "
+                "Helpful for early/light LoRAs; if a strong LoRA sounds slightly tight or robotic here, prefer Standalone LoRA."
+            )
+            self.lora_voice_help_badge.setToolTip(
+                "How to judge: Combines your LoRA weights with the 6-second reference clip. "
+                "Great for early checkpoints or small datasets; on strong LoRAs, double-conditioning can feel slightly tighter than Standalone LoRA."
+            )
+        else:
+            if fam == ModelFamily.VOXCPM2:
+                base_lbl = "VoxCPM2 (48 kHz)"
+            elif fam == ModelFamily.ORPHEUS_3B:
+                base_lbl = "Orpheus 3B ('tara')"
+            else:
+                base_lbl = "SpeechT5"
+            self.base_voice_hdr.setText(f"Base Voice (Default {base_lbl})")
+            self.base_voice_desc.setText(
+                "Stock model with your LoRA OFF. Use this as your 'before training' baseline to hear how much your LoRA changed the voice."
+            )
+            self.base_voice_help_badge.setToolTip(
+                "How to judge: This is the unmodified base model speaking the exact same sentence with the same random seed."
+            )
+            self.lora_voice_hdr.setText(f"Your Trained Voice LoRA ({proj_lbl})")
+            self.lora_voice_desc.setText(
+                "Your fine-tuned voice adapter speaking the test sentence above. "
+                "Compare timbre, natural cadence, and pronunciation against the Base Voice."
+            )
+            self.lora_voice_help_badge.setToolTip(
+                "How to judge: Listen for your natural timbre, phrasing, and crisp pronunciation. "
+                "If it sounds over-trained or robotic, switch to an earlier epoch in the Checkpoint dropdown."
+            )
+
     def _make_image_box(self, heading: str) -> tuple[QFrame, QLabel]:
         card = QFrame()
         card.setObjectName("Card")
@@ -700,7 +829,12 @@ class TestLoRAPage(QWidget):
                 target = r.output_file if (r.output_file and r.output_file.exists()) else r.run_dir
                 if target.is_file() and (target.parent / "adapter_config.json").is_file():
                     target = target.parent
-                loss_part = f" • Loss {r.final_loss:.3f}" if r.final_loss is not None else ""
+                if r.best_epoch is not None and r.best_val_loss is not None:
+                    loss_part = f" • ★ Best Ep {r.best_epoch} (val {r.best_val_loss:.4f})"
+                elif r.final_loss is not None:
+                    loss_part = f" • Loss {r.final_loss:.3f}"
+                else:
+                    loss_part = ""
                 label = f"{r.project_name} — {r.model_short_name} ({r.run_name}{loss_part})"
                 self.lora_picker_combo.addItem(label, str(target))
                 if current_txt and (
@@ -719,19 +853,54 @@ class TestLoRAPage(QWidget):
         self.checkpoint_combo.setVisible(has_multiple)
         if not has_multiple:
             return
+
+        # Identify the enclosing run folder so we auto-select the ★ Best checkpoint once per newly loaded run
+        final_entry = next((c for c in self._discovered_checkpoints if c.is_final), self._discovered_checkpoints[-1])
+        run_root = final_entry.path if final_entry.path.is_dir() else final_entry.path.parent
+        try:
+            run_key = str(run_root.resolve()).lower()
+        except OSError:
+            run_key = str(run_root).lower()
+
+        norm_cur = str(resolve_peft_adapter_dir(lora_txt)).lower()
+        raw_cur = lora_txt.lower()
+        best_idx: Optional[int] = None
+        for idx, ck in enumerate(self._discovered_checkpoints):
+            if ck.is_best:
+                best_idx = idx
+                break
+
+        # Auto-select ★ Best checkpoint when landing on a new run's root (never fights manual epoch switching!)
+        at_run_root = raw_cur == run_key or norm_cur == run_key or raw_cur == str(final_entry.path).lower()
+        auto_switched_path: Optional[str] = None
+
         self._syncing_pickers = True
         try:
             self.checkpoint_combo.clear()
-            norm_cur = str(resolve_peft_adapter_dir(lora_txt)).lower()
-            raw_cur = lora_txt.lower()
             sel_idx = len(self._discovered_checkpoints) - 1
             for idx, ck in enumerate(self._discovered_checkpoints):
                 self.checkpoint_combo.addItem(ck.label, str(ck.path))
                 if str(ck.path).lower() in (raw_cur, norm_cur):
                     sel_idx = idx
+
+            if best_idx is not None and run_key != self._last_auto_best_run_key and at_run_root:
+                self._last_auto_best_run_key = run_key
+                sel_idx = best_idx
+                best_target = str(self._discovered_checkpoints[best_idx].path)
+                if best_target.lower() not in (raw_cur, norm_cur):
+                    auto_switched_path = best_target
+            elif run_key != self._last_auto_best_run_key:
+                self._last_auto_best_run_key = run_key
+
             self.checkpoint_combo.setCurrentIndex(sel_idx)
         finally:
             self._syncing_pickers = False
+
+        if auto_switched_path:
+            self.lora_path_edit.blockSignals(True)
+            self.lora_path_edit.setText(auto_switched_path)
+            self.lora_path_edit.blockSignals(False)
+            self._detected_run_meta = resolve_lora_run_metadata(auto_switched_path)
 
     def _on_lora_picker_selected(self, idx: int) -> None:
         if self._syncing_pickers or idx <= 0:
@@ -816,9 +985,9 @@ class TestLoRAPage(QWidget):
             self.page_subtitle.setText(
                 f"Type any sentence (or click a sample below) and listen to your Trained Voice vs Base {base_lbl} right inside LoRA Studio."
             )
-            self.base_voice_hdr.setText(f"Base Voice (Default {base_lbl})")
             proj_lbl = eff.get("project_name") or self.config.project_name or "Your Voice"
-            self.lora_voice_hdr.setText(f"Your Trained Voice LoRA ({proj_lbl})")
+            vox_ref_active = fam == ModelFamily.VOXCPM2 and str(self.vox_ref_mode_combo.currentData() or "auto") != "none"
+            self._update_voice_card_explanations(fam, ref_active=vox_ref_active, proj_lbl=proj_lbl)
         elif is_whisper:
             self.page_subtitle.setText(
                 "Pick a short .wav recording below to compare Base Whisper vs your fine-tuned Whisper transcription side-by-side."
@@ -946,7 +1115,13 @@ class TestLoRAPage(QWidget):
             self.audio_in_edit.setText(path)
 
     def _on_vox_ref_mode_changed(self, _idx: int = 0) -> None:
-        self._sync_vox_ref_display(self._effective_target())
+        eff = self._effective_target()
+        self._sync_vox_ref_display(eff)
+        fam = ModelFamily(eff["model_family"])
+        if fam == ModelFamily.VOXCPM2:
+            proj_lbl = eff.get("project_name") or self.config.project_name or "Your Voice"
+            ref_active = str(self.vox_ref_mode_combo.currentData() or "auto") != "none"
+            self._update_voice_card_explanations(fam, ref_active=ref_active, proj_lbl=proj_lbl)
 
     def _browse_vox_ref_wav(self) -> None:
         eff = self._effective_target()
@@ -1044,6 +1219,20 @@ class TestLoRAPage(QWidget):
         self.play_base_btn.setText("▶  Play Base Voice")
         self.play_standalone_btn.setText("▶  Play Standalone")
         self.play_lora_btn.setText("▶  Play Trained Voice")
+
+    def _save_standalone_audio_as(self) -> None:
+        if self._last_lora_standalone_audio is None or not self._last_lora_standalone_audio.is_file():
+            return
+        slug = self.config.safe_project_slug() or "trained_voice"
+        dest, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Standalone LoRA Voice Clip",
+            str(Path.home() / f"{slug}_standalone_sample.wav"),
+            "WAV Audio (*.wav)",
+        )
+        if dest:
+            shutil.copy2(self._last_lora_standalone_audio, dest)
+            self.status_lbl.setText(f"Saved standalone voice sample to: {dest}")
 
     def _save_lora_audio_as(self) -> None:
         if self._last_lora_audio is None or not self._last_lora_audio.is_file():
@@ -1317,15 +1506,21 @@ class TestLoRAPage(QWidget):
                 self.open_base_wav_btn.setEnabled(base_ok)
                 self.standalone_v_card.setVisible(standalone_ok)
                 self.play_standalone_btn.setEnabled(standalone_ok)
+                self.save_standalone_wav_btn.setEnabled(standalone_ok)
                 self.open_standalone_wav_btn.setEnabled(standalone_ok)
 
                 engine = evt.get("engine", "")
-                if engine == "voxcpm2" and ref_used:
-                    self.base_voice_hdr.setText("Base + Ref (Zero-Shot, No Training)")
-                    self.lora_voice_hdr.setText("Trained LoRA + Ref (Combined)")
-                else:
-                    self.base_voice_hdr.setText("Base Voice (Default)")
-                    self.lora_voice_hdr.setText("Your Trained Voice LoRA")
+                eff_now = self._effective_target()
+                proj_lbl_now = eff_now.get("project_name") or self.config.project_name or "Your Voice"
+                try:
+                    fam_now = ModelFamily(eff_now["model_family"])
+                except Exception:
+                    fam_now = ModelFamily.VOXCPM2 if engine == "voxcpm2" else ModelFamily.SPEECHT5_TTS
+                self._update_voice_card_explanations(
+                    fam_now,
+                    ref_active=bool(engine == "voxcpm2" and ref_used),
+                    proj_lbl=proj_lbl_now,
+                )
 
                 if lora_ok:
                     dur_l, sr_l = self.lora_waveform.load_wav(self._last_lora_audio)

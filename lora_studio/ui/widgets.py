@@ -281,7 +281,7 @@ class LossChartWidget(QFrame):
             latest_step, latest_loss = self._points[-1]
             smoothed = compute_ema_series([p[1] for p in self._points], alpha=0.15)
             sm_latest = smoothed[-1]
-            clip_txt = f"  •  Clips: {len(self._clipped_steps)}" if self._clipped_steps else ""
+            clip_txt = f"  •  Grad clips: {len(self._clipped_steps)}" if self._clipped_steps else ""
             painter.setPen(QColor("#60A5FA"))
             painter.drawText(
                 QRectF(rect.left(), rect.top(), rect.width(), header_h),
@@ -383,12 +383,14 @@ class LossChartWidget(QFrame):
             painter.setPen(QPen(QColor("#3B82F6"), 2.6))
             painter.drawPath(sm_path)
 
-        # Held-out validation loss diamond markers (amber)
+        # Held-out validation loss diamond markers (amber; best epoch highlighted in emerald ★)
         if self._val_points:
-            painter.setBrush(QColor("#F59E0B"))
-            painter.setPen(QPen(QColor("#0F172A"), 1.2))
-            for vs, _vep, vloss in self._val_points:
+            best_v_ep = min(self._val_points, key=lambda t: t[2])[1]
+            for vs, vep, vloss in self._val_points:
                 vp = _map_pt(vs, vloss)
+                is_best = vep == best_v_ep and len(self._val_points) >= 1
+                painter.setBrush(QColor("#10B981" if is_best else "#F59E0B"))
+                painter.setPen(QPen(QColor("#0F172A"), 1.2))
                 diamond = QPainterPath()
                 diamond.moveTo(vp.x(), vp.y() - 5.5)
                 diamond.lineTo(vp.x() + 5.5, vp.y())
@@ -396,6 +398,13 @@ class LossChartWidget(QFrame):
                 diamond.lineTo(vp.x() - 5.5, vp.y())
                 diamond.closeSubpath()
                 painter.drawPath(diamond)
+                if is_best:
+                    painter.setPen(QColor("#34D399"))
+                    painter.drawText(
+                        QRectF(vp.x() - 36, max(plot.top(), vp.y() - 22), 72, 14),
+                        Qt.AlignmentFlag.AlignCenter,
+                        f"★ Ep {vep}",
+                    )
 
         # Highlight latest smoothed point
         last = sm_coords[-1]
@@ -406,19 +415,428 @@ class LossChartWidget(QFrame):
         # Legend & X axis labels
         painter.setPen(QColor("#94A3B8"))
         painter.drawText(
-            QRectF(plot.left(), plot.bottom() + 4, 90, 16),
+            QRectF(plot.left(), plot.bottom() + 4, 72, 16),
             Qt.AlignmentFlag.AlignLeft,
             f"Step {min_step}",
         )
         painter.drawText(
-            QRectF(plot.left() + 90, plot.bottom() + 4, max(60, plot.width() - 180), 16),
+            QRectF(plot.left() + 72, plot.bottom() + 4, max(60, plot.width() - 144), 16),
             Qt.AlignmentFlag.AlignCenter,
-            "— Raw (faint)  •  — Smoothed (blue)  •  ◆ Validation (amber)",
+            "— Raw (faint)  •  — Smoothed (blue)  •  ◆ Validation (amber / ★ best)  •  | Grad clip (red)",
         )
         painter.drawText(
-            QRectF(plot.right() - 90, plot.bottom() + 4, 90, 16),
+            QRectF(plot.right() - 72, plot.bottom() + 4, 72, 16),
             Qt.AlignmentFlag.AlignRight,
             f"Step {max_step}",
+        )
+
+
+class GradNormChartWidget(QFrame):
+    """Live per-step gradient norm ||g||2 chart with dashed red max_grad_norm ceiling and clip callout."""
+
+    def __init__(self, max_grad_norm: float = 1.0, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("Card")
+        self.setMinimumHeight(180)
+        self._max_grad_norm = max(0.05, float(max_grad_norm))
+        self._points: List[Tuple[int, float, bool]] = []  # (step, grad_norm, clipped)
+
+    def set_max_grad_norm(self, max_grad_norm: float) -> None:
+        self._max_grad_norm = max(0.05, float(max_grad_norm))
+        self.update()
+
+    def clear(self) -> None:
+        self._points.clear()
+        self.update()
+
+    def add_point(self, step: int, grad_norm: float, clipped: bool = False) -> None:
+        self._points.append((int(step), float(grad_norm), bool(clipped)))
+        self.update()
+
+    @property
+    def clip_count(self) -> int:
+        return sum(1 for _, _, c in self._points if c)
+
+    def takeaway_text(self) -> str:
+        if not self._points:
+            return "Gradient norm (||g||₂) shows how hard each step pushes your LoRA weights — spikes above the red ceiling are safely clipped."
+        vals = [p[1] for p in self._points]
+        mean_v = sum(vals) / len(vals)
+        max_v = max(vals)
+        clips = self.clip_count
+        if clips == 0:
+            return f"Steady gradients — mean ||g||₂ = {mean_v:.3f}, max = {max_v:.3f} (0 grad clips above {self._max_grad_norm:.2f})."
+        pct = (clips / float(len(vals))) * 100.0
+        if pct <= 25.0:
+            return f"Healthy gradient stability — mean ||g||₂ = {mean_v:.3f}; {clips} step(s) ({pct:.0f}%) gently clipped at {self._max_grad_norm:.2f}."
+        return f"Frequent gradient clipping ({clips}/{len(vals)} steps, {pct:.0f}% > {self._max_grad_norm:.2f}) — a slightly lower LR may train smoother."
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        rect = self.rect().adjusted(16, 12, -16, -12)
+        header_h = 22
+        plot = QRectF(
+            rect.left() + 48,
+            rect.top() + header_h + 10,
+            max(40, rect.width() - 62),
+            max(40, rect.height() - header_h - 36),
+        )
+
+        painter.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
+        painter.setPen(QColor("#F8FAFC"))
+        painter.drawText(
+            QRectF(rect.left(), rect.top(), rect.width() * 0.72, header_h),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            self.takeaway_text(),
+        )
+        if self._points:
+            last_s, last_gn, _ = self._points[-1]
+            painter.setPen(QColor("#C4B5FD"))
+            painter.drawText(
+                QRectF(rect.left(), rect.top(), rect.width(), header_h),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                f"Step {last_s}  •  ||g||₂ {last_gn:.3f}  •  Grad clips: {self.clip_count}",
+            )
+
+        painter.setFont(QFont("Segoe UI", 8))
+        if not self._points:
+            painter.setPen(QColor("#26344C"))
+            painter.drawRoundedRect(plot, 6, 6)
+            painter.setPen(QColor(PALETTE["text_muted"]))
+            painter.setFont(QFont("Segoe UI", 10))
+            painter.drawText(plot, Qt.AlignmentFlag.AlignCenter, "Per-step gradient norms and the clipping ceiling will appear here.")
+            return
+
+        steps = [p[0] for p in self._points]
+        vals = [p[1] for p in self._points]
+        hi = max(max(vals), self._max_grad_norm * 1.15, 0.25) * 1.12
+        min_s, max_s = min(steps), max(steps)
+        span = max(1, max_s - min_s)
+
+        def _map(s: int, v: float) -> QPointF:
+            x = plot.left() + ((s - min_s) / span) * plot.width() if len(self._points) > 1 else plot.center().x()
+            y = plot.bottom() - (max(0.0, v) / max(1e-9, hi)) * plot.height()
+            return QPointF(x, y)
+
+        grid_pen = QPen(QColor("#24324A"), 1, Qt.PenStyle.DashLine)
+        for i in range(4):
+            frac = i / 3.0
+            y = plot.top() + frac * plot.height()
+            painter.setPen(grid_pen)
+            painter.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
+            painter.setPen(QColor("#94A3B8"))
+            painter.drawText(
+                QRectF(rect.left(), y - 8, 44, 16),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                f"{hi * (1.0 - frac):.2f}",
+            )
+
+        # Dashed red max_grad_norm ceiling line
+        ceil_y = _map(min_s, self._max_grad_norm).y()
+        painter.setPen(QPen(QColor("#F87171"), 1.5, Qt.PenStyle.DashLine))
+        painter.drawLine(QPointF(plot.left(), ceil_y), QPointF(plot.right(), ceil_y))
+        painter.setPen(QColor("#FCA5A5"))
+        painter.drawText(
+            QRectF(plot.right() - 160, max(plot.top(), ceil_y - 16), 156, 14),
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            f"max_grad_norm ({self._max_grad_norm:.2f})",
+        )
+
+        coords = [_map(s, v) for s, v, _ in self._points]
+        if len(coords) >= 2:
+            path = QPainterPath()
+            path.moveTo(coords[0])
+            for pt in coords[1:]:
+                path.lineTo(pt)
+            painter.setPen(QPen(QColor("#A78BFA"), 2.1))
+            painter.drawPath(path)
+
+        # Highlight clipped steps in red
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#F87171"))
+        for (s, v, clipped), pt in zip(self._points, coords):
+            if clipped:
+                painter.drawEllipse(pt, 3.5, 3.5)
+
+        painter.setPen(QColor("#94A3B8"))
+        painter.drawText(QRectF(plot.left(), plot.bottom() + 4, 72, 16), Qt.AlignmentFlag.AlignLeft, f"Step {min_s}")
+        painter.drawText(
+            QRectF(plot.left() + 72, plot.bottom() + 4, max(60, plot.width() - 144), 16),
+            Qt.AlignmentFlag.AlignCenter,
+            "— Gradient Norm ||g||₂ (purple)  •  -- Clip Ceiling (red)  •  ● Clipped Step",
+        )
+        painter.drawText(QRectF(plot.right() - 72, plot.bottom() + 4, 72, 16), Qt.AlignmentFlag.AlignRight, f"Step {max_s}")
+
+
+class LRScheduleChartWidget(QFrame):
+    """Live per-step Learning Rate schedule curve showing actual warmup and decay."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("Card")
+        self.setMinimumHeight(180)
+        self._points: List[Tuple[int, float]] = []
+
+    def clear(self) -> None:
+        self._points.clear()
+        self.update()
+
+    def add_point(self, step: int, lr: float) -> None:
+        self._points.append((int(step), float(lr)))
+        self.update()
+
+    def takeaway_text(self) -> str:
+        if not self._points:
+            return "Actual logged learning rate per optimizer step (warmup ramp followed by smooth schedule decay)."
+        lrs = [p[1] for p in self._points]
+        return f"Current LR: {lrs[-1]:.2e} across {len(self._points)} step(s) (peak {max(lrs):.2e})."
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        rect = self.rect().adjusted(16, 12, -16, -12)
+        header_h = 22
+        plot = QRectF(
+            rect.left() + 58,
+            rect.top() + header_h + 10,
+            max(40, rect.width() - 72),
+            max(40, rect.height() - header_h - 36),
+        )
+
+        painter.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
+        painter.setPen(QColor("#F8FAFC"))
+        painter.drawText(
+            QRectF(rect.left(), rect.top(), rect.width() * 0.72, header_h),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            self.takeaway_text(),
+        )
+        if self._points:
+            last_s, last_lr = self._points[-1]
+            painter.setPen(QColor("#34D399"))
+            painter.drawText(
+                QRectF(rect.left(), rect.top(), rect.width(), header_h),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                f"Step {last_s}  •  LR {last_lr:.2e}",
+            )
+
+        painter.setFont(QFont("Segoe UI", 8))
+        if not self._points:
+            painter.setPen(QColor("#26344C"))
+            painter.drawRoundedRect(plot, 6, 6)
+            painter.setPen(QColor(PALETTE["text_muted"]))
+            painter.setFont(QFont("Segoe UI", 10))
+            painter.drawText(plot, Qt.AlignmentFlag.AlignCenter, "Actual logged learning rate per step will plot here.")
+            return
+
+        steps = [p[0] for p in self._points]
+        lrs = [p[1] for p in self._points]
+        max_lr = max(max(lrs), 1e-8) * 1.1
+        min_s, max_s = min(steps), max(steps)
+        span = max(1, max_s - min_s)
+
+        def _map(s: int, v: float) -> QPointF:
+            x = plot.left() + ((s - min_s) / span) * plot.width() if len(self._points) > 1 else plot.center().x()
+            y = plot.bottom() - (max(0.0, v) / max_lr) * plot.height()
+            return QPointF(x, y)
+
+        grid_pen = QPen(QColor("#24324A"), 1, Qt.PenStyle.DashLine)
+        for i in range(4):
+            frac = i / 3.0
+            y = plot.top() + frac * plot.height()
+            painter.setPen(grid_pen)
+            painter.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
+            painter.setPen(QColor("#94A3B8"))
+            painter.drawText(
+                QRectF(rect.left(), y - 8, 54, 16),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                f"{max_lr * (1.0 - frac):.1e}",
+            )
+
+        coords = [_map(s, v) for s, v in self._points]
+        if len(coords) >= 2:
+            area = QPainterPath()
+            area.moveTo(coords[0].x(), plot.bottom())
+            for pt in coords:
+                area.lineTo(pt)
+            area.lineTo(coords[-1].x(), plot.bottom())
+            area.closeSubpath()
+            grad = QLinearGradient(0, plot.top(), 0, plot.bottom())
+            grad.setColorAt(0.0, QColor(16, 185, 129, 75))
+            grad.setColorAt(1.0, QColor(16, 185, 129, 8))
+            painter.fillPath(area, grad)
+
+            path = QPainterPath()
+            path.moveTo(coords[0])
+            for pt in coords[1:]:
+                path.lineTo(pt)
+            painter.setPen(QPen(QColor("#10B981"), 2.4))
+            painter.drawPath(path)
+
+        painter.setBrush(QColor("#34D399"))
+        painter.setPen(QPen(QColor("#FFFFFF"), 1.5))
+        painter.drawEllipse(coords[-1], 4.0, 4.0)
+
+        painter.setPen(QColor("#94A3B8"))
+        painter.drawText(QRectF(plot.left(), plot.bottom() + 4, 72, 16), Qt.AlignmentFlag.AlignLeft, f"Step {min_s}")
+        painter.drawText(
+            QRectF(plot.left() + 72, plot.bottom() + 4, max(60, plot.width() - 144), 16),
+            Qt.AlignmentFlag.AlignCenter,
+            "— Actual Logged Learning Rate (emerald)",
+        )
+        painter.drawText(QRectF(plot.right() - 72, plot.bottom() + 4, 72, 16), Qt.AlignmentFlag.AlignRight, f"Step {max_s}")
+
+
+class EpochSummaryChartWidget(QFrame):
+    """Epoch-by-epoch paired comparison of Average Train Loss vs. Held-Out Validation Loss with Best Epoch star."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("Card")
+        self.setMinimumHeight(180)
+        self._train_by_epoch: dict[int, List[float]] = {}
+        self._val_by_epoch: dict[int, float] = {}
+
+    def clear(self) -> None:
+        self._train_by_epoch.clear()
+        self._val_by_epoch.clear()
+        self.update()
+
+    def add_train_step(self, epoch: int, loss: float) -> None:
+        ep = max(1, int(epoch))
+        self._train_by_epoch.setdefault(ep, []).append(float(loss))
+        self.update()
+
+    def add_val_epoch(self, epoch: int, val_loss: float) -> None:
+        self._val_by_epoch[max(1, int(epoch))] = float(val_loss)
+        self.update()
+
+    def best_epoch(self) -> int | None:
+        if self._val_by_epoch:
+            return min(self._val_by_epoch.keys(), key=lambda e: (self._val_by_epoch[e], e))
+        if self._train_by_epoch:
+            return min(self._train_by_epoch.keys(), key=lambda e: sum(self._train_by_epoch[e]) / len(self._train_by_epoch[e]))
+        return None
+
+    def takeaway_text(self) -> str:
+        epochs = sorted(set(self._train_by_epoch.keys()) | set(self._val_by_epoch.keys()))
+        if not epochs:
+            return "Compares average training loss vs. held-out validation loss per epoch so you can spot the sweet spot."
+        if self._val_by_epoch:
+            b_ep = self.best_epoch()
+            b_val = self._val_by_epoch[b_ep] if b_ep is not None else 0.0
+            last_ep = epochs[-1]
+            gap_txt = ""
+            if last_ep in self._train_by_epoch and last_ep in self._val_by_epoch:
+                tr_avg = sum(self._train_by_epoch[last_ep]) / len(self._train_by_epoch[last_ep])
+                gap = self._val_by_epoch[last_ep] - tr_avg
+                gap_txt = f"  •  Latest val−train gap: {gap:+.4f}"
+            return f"★ Best Epoch so far: Ep {b_ep} (val_loss {b_val:.4f}){gap_txt}"
+        last_ep = epochs[-1]
+        tr_avg = sum(self._train_by_epoch[last_ep]) / len(self._train_by_epoch[last_ep])
+        return f"Epoch {last_ep} avg training loss: {tr_avg:.4f} (validation checkpoints appear at each saved epoch)."
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        rect = self.rect().adjusted(16, 12, -16, -12)
+        header_h = 22
+        plot = QRectF(
+            rect.left() + 48,
+            rect.top() + header_h + 14,
+            max(40, rect.width() - 62),
+            max(40, rect.height() - header_h - 42),
+        )
+
+        painter.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
+        painter.setPen(QColor("#F8FAFC"))
+        painter.drawText(
+            QRectF(rect.left(), rect.top(), rect.width(), header_h),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            self.takeaway_text(),
+        )
+
+        epochs = sorted(set(self._train_by_epoch.keys()) | set(self._val_by_epoch.keys()))
+        painter.setFont(QFont("Segoe UI", 8))
+        if not epochs:
+            painter.setPen(QColor("#26344C"))
+            painter.drawRoundedRect(plot, 6, 6)
+            painter.setPen(QColor(PALETTE["text_muted"]))
+            painter.setFont(QFont("Segoe UI", 10))
+            painter.drawText(plot, Qt.AlignmentFlag.AlignCenter, "Epoch-by-epoch Train vs. Validation bars will appear here.")
+            return
+
+        avg_train = {e: sum(vs) / len(vs) for e, vs in self._train_by_epoch.items() if vs}
+        all_v = list(avg_train.values()) + list(self._val_by_epoch.values())
+        hi = max(max(all_v), 0.05) * 1.18
+
+        grid_pen = QPen(QColor("#24324A"), 1, Qt.PenStyle.DashLine)
+        for i in range(4):
+            frac = i / 3.0
+            y = plot.top() + frac * plot.height()
+            painter.setPen(grid_pen)
+            painter.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
+            painter.setPen(QColor("#94A3B8"))
+            painter.drawText(
+                QRectF(rect.left(), y - 8, 44, 16),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                f"{hi * (1.0 - frac):.3f}",
+            )
+
+        best_ep = self.best_epoch()
+        n = len(epochs)
+        group_w = plot.width() / float(max(1, n))
+        bar_w = max(8.0, min(28.0, group_w * 0.34))
+
+        for idx, ep in enumerate(epochs):
+            cx = plot.left() + (idx + 0.5) * group_w
+            tr = avg_train.get(ep)
+            vl = self._val_by_epoch.get(ep)
+            is_best = best_ep is not None and ep == best_ep
+
+            painter.setPen(Qt.PenStyle.NoPen)
+            top_y = plot.bottom()
+            if tr is not None:
+                th = max(2.0, (tr / hi) * plot.height())
+                ty = plot.bottom() - th
+                top_y = min(top_y, ty)
+                bx = cx - bar_w - 2.0 if vl is not None else cx - bar_w / 2.0
+                painter.setBrush(QColor("#3B82F6"))
+                painter.drawRoundedRect(QRectF(bx, ty, bar_w, th), 3.0, 3.0)
+            if vl is not None:
+                vh = max(2.0, (vl / hi) * plot.height())
+                vy = plot.bottom() - vh
+                top_y = min(top_y, vy)
+                bx = cx + 2.0 if tr is not None else cx - bar_w / 2.0
+                painter.setBrush(QColor("#10B981" if is_best else "#F59E0B"))
+                painter.drawRoundedRect(QRectF(bx, vy, bar_w, vh), 3.0, 3.0)
+
+            if is_best:
+                painter.setPen(QColor("#34D399"))
+                painter.drawText(
+                    QRectF(cx - 28, max(plot.top() - 14, top_y - 16), 56, 14),
+                    Qt.AlignmentFlag.AlignCenter,
+                    "★ Best",
+                )
+
+            painter.setPen(QColor("#34D399" if is_best else "#CBD5E1"))
+            painter.drawText(
+                QRectF(cx - 24, plot.bottom() + 2, 48, 14),
+                Qt.AlignmentFlag.AlignCenter,
+                f"Ep {ep}",
+            )
+
+        painter.setPen(QColor("#94A3B8"))
+        painter.drawText(
+            QRectF(plot.left(), plot.bottom() + 16, plot.width(), 14),
+            Qt.AlignmentFlag.AlignCenter,
+            "■ Avg Train Loss (blue)  •  ■ Held-Out Val Loss (amber)  •  ★ Best Epoch (green)",
         )
 
 

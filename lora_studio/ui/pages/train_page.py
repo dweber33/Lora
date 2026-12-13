@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSplitter,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -47,7 +48,13 @@ from lora_studio.core.trainer import parse_event_line
 from lora_studio.core.voice_dataset import scan_voice_dataset
 from lora_studio.ui.edu_widgets import VRAMBreakdownWidget
 from lora_studio.ui.theme import PALETTE
-from lora_studio.ui.widgets import LossChartWidget, MetricCard
+from lora_studio.ui.widgets import (
+    EpochSummaryChartWidget,
+    GradNormChartWidget,
+    LossChartWidget,
+    LRScheduleChartWidget,
+    MetricCard,
+)
 
 
 def _format_eta(seconds: float) -> str:
@@ -215,9 +222,24 @@ class TrainPage(QWidget):
         top_monitor_lay.setContentsMargins(0, 0, 0, 0)
         top_monitor_lay.setSpacing(8)
 
+        self.telemetry_tabs = QTabWidget()
+        self.telemetry_tabs.setDocumentMode(True)
+        self.telemetry_tabs.setMinimumHeight(140)
+
         self.loss_chart = LossChartWidget()
-        self.loss_chart.setMinimumHeight(105)
-        top_monitor_lay.addWidget(self.loss_chart, 1)
+        self.loss_chart.setMinimumHeight(110)
+        self.grad_norm_chart = GradNormChartWidget(max_grad_norm=self.config.max_grad_norm)
+        self.grad_norm_chart.setMinimumHeight(110)
+        self.lr_chart = LRScheduleChartWidget()
+        self.lr_chart.setMinimumHeight(110)
+        self.epoch_summary_chart = EpochSummaryChartWidget()
+        self.epoch_summary_chart.setMinimumHeight(110)
+
+        self.telemetry_tabs.addTab(self.loss_chart, "Loss && Validation")
+        self.telemetry_tabs.addTab(self.grad_norm_chart, "Gradient Norm (||g||₂)")
+        self.telemetry_tabs.addTab(self.lr_chart, "Learning Rate")
+        self.telemetry_tabs.addTab(self.epoch_summary_chart, "Epoch Summary")
+        top_monitor_lay.addWidget(self.telemetry_tabs, 1)
 
         # Live Checkpoint Preview Gallery (appears automatically as preview samples arrive)
         self.preview_gallery_card = QFrame()
@@ -564,6 +586,10 @@ class TrainPage(QWidget):
         self.config.save_json(self._temp_config_path)
 
         self.loss_chart.clear()
+        self.grad_norm_chart.clear()
+        self.grad_norm_chart.set_max_grad_norm(self.config.max_grad_norm)
+        self.lr_chart.clear()
+        self.epoch_summary_chart.clear()
         self._clear_preview_gallery()
         self.oom_teach_card.setVisible(False)
         self.open_notebook_btn.setEnabled(False)
@@ -703,17 +729,21 @@ class TrainPage(QWidget):
             self.progress_card.set_metric(f"{step} / {total}", f"Epoch {epoch}/{total_epochs} • ETA {_format_eta(eta)}")
             self.loss_card.set_metric(f"{smoothed:.4f}", f"Raw {loss:.3f} • LR {lr:.2e}")
             self.loss_chart.add_point(step, loss)
+            self.lr_chart.add_point(step, lr)
+            self.epoch_summary_chart.add_train_step(epoch, loss)
             self._append_log(f"Step {step}/{total} (Epoch {epoch}/{total_epochs}) | loss={loss:.4f} (trend {smoothed:.4f}) | lr={lr:.2e}")
         elif etype == "metrics":
             step = int(evt.get("step", 0))
             gn = float(evt.get("grad_norm", 0.0))
             clipped = bool(evt.get("clipped", False))
             self.loss_chart.add_metric(step, gn, clipped)
+            self.grad_norm_chart.add_point(step, gn, clipped)
         elif etype == "val_metrics":
             step = int(evt.get("step", 0))
             ep = int(evt.get("epoch", 1))
             vloss = float(evt.get("val_loss", 0.0))
             self.loss_chart.add_val_point(step, ep, vloss)
+            self.epoch_summary_chart.add_val_epoch(ep, vloss)
             self._append_log(f"[Validation] Epoch {ep} (Step {step}) | held-out val_loss={vloss:.4f}")
         elif etype == "checkpoint":
             self._append_log(f"[Checkpoint Saved] Epoch {evt.get('epoch', '?')} → {evt.get('path', '')}")

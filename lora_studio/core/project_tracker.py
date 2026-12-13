@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -184,6 +185,10 @@ class TrainingRunRecord:
     trigger_word: str = ""
     speaker_name: str = ""
     sample_images: List[Path] = field(default_factory=list)
+    best_epoch: Optional[int] = None
+    best_val_loss: Optional[float] = None
+    best_checkpoint_path: Optional[Path] = None
+    best_checkpoint_export: Optional[Path] = None
 
 
 @dataclass
@@ -212,7 +217,11 @@ class SavedProjectRecord:
     updated_at: str = ""
     run_count: int = 0
     best_loss: Optional[float] = None
+    best_val_loss: Optional[float] = None
+    best_epoch: Optional[int] = None
     best_adapter_path: Optional[Path] = None
+    best_checkpoint_export: Optional[Path] = None
+    best_checkpoints_by_model: Dict[str, Any] = field(default_factory=dict)
     trigger_word: str = ""
     speaker_name: str = ""
 
@@ -310,7 +319,11 @@ def _discover_run_dirs(root: Path, max_depth: int = 3) -> List[Path]:
                 for entry in it:
                     if entry.is_dir(follow_symlinks=False):
                         name = entry.name
-                        if name in skip_names or name.startswith("checkpoint_"):
+                        if (
+                            name in skip_names
+                            or name.startswith(("checkpoint_", "checkpoint-", "BEST_"))
+                            or re.match(r"^.+_ep\d+$", name, re.IGNORECASE)
+                        ):
                             continue
                         stack.append((Path(entry.path), depth + 1))
         except OSError:
@@ -377,7 +390,22 @@ def _parse_run_dir(run_dir: Path) -> Optional[TrainingRunRecord]:
     if isinstance(ckpts_list, list):
         ckpt_count = len(ckpts_list)
     else:
-        ckpt_count = sum(1 for p in run_dir.iterdir() if p.is_dir() and p.name.startswith(("checkpoint_", "checkpoint-")))
+        ckpt_count = sum(
+            1
+            for p in run_dir.iterdir()
+            if p.is_dir()
+            and not p.name.startswith("BEST_")
+            and (p.name.startswith(("checkpoint_", "checkpoint-")) or bool(re.match(r"^.+_ep\d+$", p.name, re.IGNORECASE)))
+        )
+
+    best_epoch_raw = summary.get("best_epoch")
+    best_epoch = int(best_epoch_raw) if isinstance(best_epoch_raw, int) and best_epoch_raw > 0 else None
+    best_val_raw = summary.get("best_val_loss")
+    best_val_loss = float(best_val_raw) if isinstance(best_val_raw, (int, float)) else None
+    best_ckpt_raw = summary.get("best_checkpoint_path")
+    best_checkpoint_path = Path(str(best_ckpt_raw)) if (isinstance(best_ckpt_raw, str) and best_ckpt_raw.strip()) else None
+    best_exp_raw = summary.get("best_checkpoint_export")
+    best_checkpoint_export = Path(str(best_exp_raw)) if (isinstance(best_exp_raw, str) and best_exp_raw.strip()) else None
 
     # Locate real LoRA artifact (.safetensors or adapter_model.safetensors)
     output_file: Optional[Path] = None
@@ -451,6 +479,10 @@ def _parse_run_dir(run_dir: Path) -> Optional[TrainingRunRecord]:
         trigger_word=str(summary.get("trigger_word") or cfg.get("trigger_word") or ""),
         speaker_name=str(cfg.get("speaker_name") or ""),
         sample_images=sample_images,
+        best_epoch=best_epoch,
+        best_val_loss=best_val_loss,
+        best_checkpoint_path=best_checkpoint_path,
+        best_checkpoint_export=best_checkpoint_export,
     )
 
 
@@ -632,6 +664,7 @@ def _parse_project_file(project_file: Path) -> Optional[SavedProjectRecord]:
         except OSError:
             updated = ""
     extra_dirs = [str(d) for d in (cfg.get("extra_voice_dataset_dirs") or []) if str(d or "").strip()]
+    best_by_model = raw.get("best_checkpoints_by_model") if isinstance(raw.get("best_checkpoints_by_model"), dict) else {}
     return SavedProjectRecord(
         project_file=project_file,
         project_dir=project_file.parent,
@@ -643,6 +676,7 @@ def _parse_project_file(project_file: Path) -> Optional[SavedProjectRecord]:
         dataset_dir=str(cfg.get("dataset_dir") or "").strip(),
         extra_voice_dataset_dirs=extra_dirs,
         updated_at=updated,
+        best_checkpoints_by_model=dict(best_by_model),
         trigger_word=str(cfg.get("trigger_word") or "").strip(),
         speaker_name=str(cfg.get("speaker_name") or "").strip(),
     )
@@ -715,8 +749,17 @@ def scan_saved_projects(
             rec.best_loss = min(losses)
         ready = [r for r in matched_runs if r.is_adapter_ready]
         if ready:
-            best_r = min(ready, key=lambda r: (r.final_loss if r.final_loss is not None else 9999.0))
+            best_r = min(
+                ready,
+                key=lambda r: (
+                    0 if r.best_val_loss is not None else 1,
+                    r.best_val_loss if r.best_val_loss is not None else (r.final_loss if r.final_loss is not None else 9999.0),
+                ),
+            )
             rec.best_adapter_path = best_r.output_file or best_r.run_dir
+            rec.best_val_loss = best_r.best_val_loss
+            rec.best_epoch = best_r.best_epoch
+            rec.best_checkpoint_export = best_r.best_checkpoint_export
 
     records.sort(key=lambda r: r.updated_at, reverse=True)
     return records

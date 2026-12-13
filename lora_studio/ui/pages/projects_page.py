@@ -537,7 +537,10 @@ class ProjectsPage(QWidget):
                 pool = real_runs or pruns
                 hero = min(
                     pool,
-                    key=lambda r: (r.final_loss if r.final_loss is not None else 9999.0),
+                    key=lambda r: (
+                        0 if r.best_val_loss is not None else 1,
+                        r.best_val_loss if r.best_val_loss is not None else (r.final_loss if r.final_loss is not None else 9999.0),
+                    ),
                 )
             mod_val = proj.modality if proj is not None else (hero.modality if hero is not None else Modality.IMAGE.value)
             model_badge = proj.model_short_name if proj is not None else (hero.model_short_name if hero is not None else "LoRA")
@@ -598,7 +601,14 @@ class ProjectsPage(QWidget):
                     sub_line = f"Voice: <b>{hero.speaker_name}</b> • {len(pruns)} run(s)"
                 else:
                     sub_line = f"{hero.status} • {len(pruns)} run(s)"
-                loss_bit = f" • Best {hero.final_loss:.4f}" if hero.final_loss is not None else ""
+                if hero.best_epoch is not None and hero.best_val_loss is not None:
+                    loss_bit = f" • ★ Best Ep {hero.best_epoch} (val {hero.best_val_loss:.4f})"
+                elif hero.best_epoch is not None and hero.final_loss is not None:
+                    loss_bit = f" • ★ Best Ep {hero.best_epoch} ({hero.final_loss:.4f})"
+                elif hero.final_loss is not None:
+                    loss_bit = f" • Best {hero.final_loss:.4f}"
+                else:
+                    loss_bit = ""
                 meta_txt = f"{sub_line}{loss_bit}"
             else:
                 ds_dirs = proj.all_dataset_dirs() if proj is not None else []

@@ -218,7 +218,8 @@ def test_voxcpm2_dry_run_training_inference_and_gui_pages(tmp_path: Path):
 
     test_pg = TestLoRAPage(cfg)
     test_pg.refresh_from_config()
-    assert "VoxCPM2 (48 kHz)" in test_pg.base_voice_hdr.text()
+    assert "VoxCPM2 (48 kHz)" in test_pg.page_subtitle.text()
+    assert "Zero-Shot" in test_pg.base_voice_hdr.text()
     assert not test_pg.strength_slider.isHidden()
 
     setup_pg.close()

@@ -7,13 +7,15 @@ import hashlib
 import json
 import math
 import random
+import re
+import shutil
 import struct
 import sys
 import time
 import wave
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from PIL import Image, ImageDraw, ImageOps
 
@@ -32,14 +34,84 @@ from lora_studio.core.orpheus_codec import (
     normalize_text_for_speecht5,
 )
 from lora_studio.core.presets import Modality, ModelFamily, get_model_spec
+from lora_studio.core.safe_io import atomic_write_json, atomic_write_text
 from lora_studio.core.text_dataset import TextExample, scan_text_dataset
 from lora_studio.core.voice_dataset import scan_voice_dataset
 
 EVENT_PREFIX = "__LORA_EVENT__:"
+_ACTIVE_RUN_LOG: Optional[List[str]] = None
+
+
+def start_run_log() -> List[str]:
+    """Start capturing formatted timestamped run log lines for the current training run."""
+    global _ACTIVE_RUN_LOG
+    _ACTIVE_RUN_LOG = []
+    return _ACTIVE_RUN_LOG
+
+
+def get_active_run_log() -> List[str]:
+    return list(_ACTIVE_RUN_LOG) if _ACTIVE_RUN_LOG is not None else []
+
+
+def stop_run_log() -> List[str]:
+    global _ACTIVE_RUN_LOG
+    lines = list(_ACTIVE_RUN_LOG) if _ACTIVE_RUN_LOG is not None else []
+    _ACTIVE_RUN_LOG = None
+    return lines
+
+
+def _record_event_to_run_log(event_type: str, payload: Dict[str, Any]) -> None:
+    """Record every structured training event into the in-memory run log for training_log.txt & Lab Notebook."""
+    if _ACTIVE_RUN_LOG is None:
+        return
+    ts = datetime.now().strftime("%H:%M:%S")
+    if event_type == "stage":
+        _ACTIVE_RUN_LOG.append(f"[{ts}] [Stage] {payload.get('stage', '')}")
+    elif event_type == "log":
+        _ACTIVE_RUN_LOG.append(f"[{ts}] [Info] {payload.get('message', '')}")
+    elif event_type == "progress":
+        step = payload.get("step", 0)
+        tot = payload.get("total_steps", 0)
+        ep = payload.get("epoch", 0)
+        tot_ep = payload.get("total_epochs", 0)
+        loss = float(payload.get("loss", 0.0))
+        sm = float(payload.get("smoothed_loss", loss))
+        lr = float(payload.get("lr", 0.0))
+        _ACTIVE_RUN_LOG.append(
+            f"[{ts}] Step {step}/{tot} (Epoch {ep}/{tot_ep}) | loss={loss:.4f} (trend {sm:.4f}) | lr={lr:.2e}"
+        )
+    elif event_type == "metrics":
+        step = payload.get("step", 0)
+        gn = float(payload.get("grad_norm", 0.0))
+        clipped = bool(payload.get("clipped", False))
+        vram = float(payload.get("vram_gb", 0.0))
+        suffix = f" | grad_norm={gn:.4f}" + (" [CLIPPED]" if clipped else "")
+        if vram > 0:
+            suffix += f" | vram={vram:.2f}GB"
+        if _ACTIVE_RUN_LOG and f"Step {step}/" in _ACTIVE_RUN_LOG[-1] and "grad_norm=" not in _ACTIVE_RUN_LOG[-1]:
+            _ACTIVE_RUN_LOG[-1] += suffix
+        else:
+            _ACTIVE_RUN_LOG.append(f"[{ts}] [Metrics] Step {step}{suffix}")
+    elif event_type == "val_metrics":
+        ep = payload.get("epoch", 0)
+        step = payload.get("step", 0)
+        vl = float(payload.get("val_loss", 0.0))
+        _ACTIVE_RUN_LOG.append(f"[{ts}] [Validation] Epoch {ep} (Step {step}) | held-out val_loss={vl:.4f}")
+    elif event_type == "checkpoint":
+        _ACTIVE_RUN_LOG.append(f"[{ts}] [Checkpoint Saved] Epoch {payload.get('epoch', '?')} -> {payload.get('path', '')}")
+    elif event_type == "sample":
+        _ACTIVE_RUN_LOG.append(f"[{ts}] [Sample Preview] Epoch {payload.get('epoch', '?')} -> {payload.get('path', '')}")
+    elif event_type == "completed":
+        _ACTIVE_RUN_LOG.append(f"[{ts}] [Completed] Saved to: {payload.get('output_file') or payload.get('output_dir', '')}")
+    elif event_type == "cancelled":
+        _ACTIVE_RUN_LOG.append(f"[{ts}] [Stopped] {payload.get('message', '')}")
+    elif event_type == "error":
+        _ACTIVE_RUN_LOG.append(f"[{ts}] [Error] {payload.get('message', '')}")
 
 
 def emit_event(event_type: str, **payload: Any) -> None:
     """Emit a single structured JSON event line to stdout for the GUI."""
+    _record_event_to_run_log(event_type, payload)
     record = {
         "event": event_type,
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -79,6 +151,199 @@ def split_train_val(items: List[Any], val_ratio: float = 0.10, seed: int = 42) -
     return train_items, val_items
 
 
+def extract_run_stamp(out_dir: Path) -> str:
+    """Extract YYYYMMDD_HHMMSS stamp from a run folder name (e.g. run_20261213_121924 -> 20261213_121924)."""
+    name = out_dir.name.strip()
+    if name.lower().startswith("run_") and len(name) > 4:
+        return name[4:]
+    return datetime.now().strftime("%Y%m%d_%H%M%S")
+
+
+def format_checkpoint_dir_name(config: TrainingConfig, out_dir: Path, epoch: int) -> str:
+    """Return a globally unmistakable epoch checkpoint folder name: <slug>_<model_family>_<run_stamp>_ep<NN>."""
+    slug = config.safe_project_slug()
+    fam = str(config.model_family or "lora").strip().lower()
+    stamp = extract_run_stamp(out_dir)
+    return f"{slug}_{fam}_{stamp}_ep{int(epoch):02d}"
+
+
+def parse_checkpoint_epoch_from_name(name: str) -> Optional[int]:
+    """Parse epoch number from either unique (<slug>_<model>_<stamp>_ep04) or legacy (checkpoint_epoch_04) folder names."""
+    if not name or name.startswith("BEST_"):
+        return None
+    m_legacy = re.match(r"^checkpoint[-_]epoch[-_](\d+)$", name, re.IGNORECASE)
+    if m_legacy:
+        return int(m_legacy.group(1))
+    m_unique = re.match(r"^.+_ep(\d+)$", name, re.IGNORECASE)
+    if m_unique:
+        return int(m_unique.group(1))
+    return None
+
+
+def compute_epoch_summary(
+    loss_history: Sequence[float],
+    step_epochs: Sequence[int],
+    val_loss_history: Sequence[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Aggregate per-epoch average training loss paired with held-out validation loss (for Epoch Summary chart)."""
+    by_ep: Dict[int, List[float]] = {}
+    for loss_val, ep in zip(loss_history, step_epochs):
+        try:
+            lv = float(loss_val)
+            ep_i = int(ep)
+        except Exception:
+            continue
+        if math.isfinite(lv) and ep_i >= 1:
+            by_ep.setdefault(ep_i, []).append(lv)
+
+    val_by_ep: Dict[int, float] = {}
+    for vp in val_loss_history:
+        if isinstance(vp, dict) and vp.get("loss") is not None and vp.get("epoch") is not None:
+            try:
+                val_by_ep[int(vp["epoch"])] = round(float(vp["loss"]), 5)
+            except Exception:
+                continue
+
+    all_epochs = sorted(set(by_ep.keys()) | set(val_by_ep.keys()))
+    rows: List[Dict[str, Any]] = []
+    for ep in all_epochs:
+        vals = by_ep.get(ep, [])
+        avg_train = round(sum(vals) / len(vals), 5) if vals else None
+        rows.append(
+            {
+                "epoch": ep,
+                "train_loss": avg_train,
+                "val_loss": val_by_ep.get(ep),
+                "steps": len(vals),
+            }
+        )
+    return rows
+
+
+_NON_ADAPTER_TOP_FILES = {
+    "config.json",
+    "training_summary.json",
+    "training_log.txt",
+    "lab_notebook.html",
+    "lab_notebook.md",
+}
+
+
+def select_and_export_best_checkpoint(
+    out_dir: Path,
+    config: TrainingConfig,
+    summary: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Identify the Best Overall Checkpoint (lowest val_loss, or lowest smoothed train loss) and copy it to BEST_.../."""
+    val_hist = [
+        v for v in (summary.get("val_loss_history") or [])
+        if isinstance(v, dict) and v.get("loss") is not None and math.isfinite(float(v["loss"]))
+    ]
+    smoothed = [float(x) for x in (summary.get("smoothed_loss_history") or []) if x is not None and math.isfinite(float(x))]
+    step_epochs = [int(e) for e in (summary.get("step_epochs") or []) if e is not None]
+    total_epochs = max(1, int(config.epochs or 1))
+
+    best_epoch: int = total_epochs
+    best_val_loss: Optional[float] = None
+    best_metric_value: Optional[float] = None
+    best_metric_source: str = "smoothed_loss"
+
+    if val_hist:
+        win = min(val_hist, key=lambda v: (float(v["loss"]), int(v.get("epoch", total_epochs))))
+        best_epoch = int(win.get("epoch", total_epochs))
+        best_val_loss = round(float(win["loss"]), 5)
+        best_metric_value = best_val_loss
+        best_metric_source = "val_loss"
+    elif smoothed and len(step_epochs) == len(smoothed):
+        # Pick epoch whose final smoothed loss was lowest
+        ep_last_sm: Dict[int, float] = {}
+        for ep_i, sm_v in zip(step_epochs, smoothed):
+            ep_last_sm[ep_i] = sm_v
+        if ep_last_sm:
+            best_epoch = min(ep_last_sm.keys(), key=lambda e: ep_last_sm[e])
+            best_metric_value = round(ep_last_sm[best_epoch], 5)
+    elif smoothed:
+        best_metric_value = round(min(smoothed), 5)
+    elif isinstance(summary.get("best_loss"), (int, float)):
+        best_metric_value = round(float(summary["best_loss"]), 5)
+
+    # Locate the saved checkpoint matching best_epoch (prefer intermediate folder if best_epoch < total_epochs)
+    source_path: Path = out_dir
+    ckpt_candidates: List[Path] = []
+    for raw_c in (summary.get("checkpoints") or []):
+        cp = Path(str(raw_c))
+        if cp.exists():
+            ckpt_candidates.append(cp)
+    if out_dir.is_dir():
+        for child in sorted(out_dir.iterdir()):
+            if child.is_dir() and parse_checkpoint_epoch_from_name(child.name) is not None and child not in ckpt_candidates:
+                ckpt_candidates.append(child)
+
+    matched_ckpt: Optional[Path] = None
+    if best_epoch < total_epochs:
+        for cand in ckpt_candidates:
+            ep_num = parse_checkpoint_epoch_from_name(cand.name)
+            if ep_num == best_epoch:
+                matched_ckpt = cand
+                break
+    if matched_ckpt is not None:
+        source_path = matched_ckpt
+    elif config.get_modality() == Modality.IMAGE and not summary.get("dry_run", False):
+        friendly = out_dir / f"{config.safe_project_slug()}.safetensors"
+        if friendly.is_file():
+            source_path = friendly
+
+    score_tag = (
+        f"val{best_val_loss:.4f}"
+        if best_val_loss is not None
+        else (f"loss{best_metric_value:.4f}" if best_metric_value is not None else "best")
+    )
+    slug = config.safe_project_slug()
+    fam = str(config.model_family or "lora").strip().lower()
+    stamp = extract_run_stamp(out_dir)
+    best_dir_name = f"BEST_{slug}_{fam}_{stamp}_ep{best_epoch:02d}_{score_tag}"
+    best_dir = out_dir / best_dir_name
+    best_dir.mkdir(parents=True, exist_ok=True)
+
+    # Copy ONLY the winning adapter's files (never recurse into sibling checkpoints / samples / BEST_ folders)
+    try:
+        if source_path.is_file():
+            shutil.copy2(source_path, best_dir / source_path.name)
+        elif source_path.is_dir():
+            for item in source_path.iterdir():
+                if not item.is_file():
+                    continue
+                if source_path == out_dir and item.name in _NON_ADAPTER_TOP_FILES:
+                    continue
+                shutil.copy2(item, best_dir / item.name)
+    except Exception as exc:
+        emit_event("log", message=f"Note: Best checkpoint copy partial ({exc}).")
+
+    atomic_write_json(
+        best_dir / "BEST_INFO.json",
+        {
+            "project_name": config.project_name,
+            "model_family": config.model_family,
+            "run_dir": str(out_dir),
+            "best_epoch": best_epoch,
+            "best_val_loss": best_val_loss,
+            "best_metric_value": best_metric_value,
+            "best_metric_source": best_metric_source,
+            "source_checkpoint": str(source_path),
+        },
+        indent=2,
+        keep_backup=False,
+    )
+
+    return {
+        "best_epoch": best_epoch,
+        "best_val_loss": best_val_loss,
+        "best_metric_source": best_metric_source,
+        "best_checkpoint_path": str(source_path),
+        "best_checkpoint_export": str(best_dir),
+    }
+
+
 def _save_run_metadata(
     out_dir: Path,
     config: TrainingConfig,
@@ -86,7 +351,7 @@ def _save_run_metadata(
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     config.save_json(out_dir / "config.json")
-    summary = {
+    summary: Dict[str, Any] = {
         "schema_version": 1,
         "project_name": config.project_name,
         "modality": config.modality,
@@ -95,18 +360,77 @@ def _save_run_metadata(
         "base_model": config.base_model,
         "trigger_word": config.trigger_word if config.get_modality() == Modality.IMAGE else "",
         "epochs": config.epochs,
+        "max_grad_norm": float(config.max_grad_norm),
         "completed_at": datetime.now(timezone.utc).isoformat(),
         **summary_extra,
     }
+
+    # Compute per-epoch Train vs. Val summary table when step_epochs is present
+    if "epoch_summary" not in summary:
+        summary["epoch_summary"] = compute_epoch_summary(
+            summary.get("loss_history") or [],
+            summary.get("step_epochs") or [],
+            summary.get("val_loss_history") or [],
+        )
+
+    # Identify and export the Best Overall Checkpoint into a clearly named BEST_... folder
+    try:
+        best_info = select_and_export_best_checkpoint(out_dir, config, summary)
+        summary.update(best_info)
+        b_ep = best_info.get("best_epoch")
+        b_val = best_info.get("best_val_loss")
+        b_exp = Path(str(best_info.get("best_checkpoint_export") or "")).name
+        score_desc = f"val_loss={b_val:.4f}" if isinstance(b_val, (int, float)) else "lowest smoothed loss"
+        emit_event(
+            "log",
+            message=f"Best Overall Checkpoint: Epoch {b_ep} ({score_desc}) -> {b_exp}",
+        )
+    except Exception as exc:
+        emit_event("log", message=f"Note: Best checkpoint export skipped ({exc}).")
+
+    # Persist full historical timestamped training log to training_log.txt
+    log_lines = get_active_run_log()
+    if not log_lines:
+        ts = datetime.now().strftime("%H:%M:%S")
+        log_lines = [
+            f"[{ts}] [Info] {config.project_name} ({config.model_family}) finished in {summary.get('elapsed_seconds', 0)}s."
+        ]
+    log_path = out_dir / "training_log.txt"
+    try:
+        atomic_write_text(log_path, "\n".join(log_lines) + "\n")
+        summary["training_log_file"] = str(log_path)
+        summary["training_log_lines"] = len(log_lines)
+    except Exception as exc:
+        emit_event("log", message=f"Note: training_log.txt write skipped ({exc}).")
+
     try:
         from lora_studio.core.lab_notebook import generate_lab_notebook
 
-        nb_html, nb_md = generate_lab_notebook(out_dir, config, summary)
+        nb_html, nb_md = generate_lab_notebook(out_dir, config, summary, log_lines=log_lines)
         summary["lab_notebook_html"] = str(nb_html)
         summary["lab_notebook_md"] = str(nb_md)
     except Exception as exc:
         emit_event("log", message=f"Note: Lab Notebook generation skipped ({exc}).")
-    (out_dir / "training_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
+    atomic_write_json(out_dir / "training_summary.json", summary, indent=2, keep_backup=False)
+
+    # Track best checkpoint per project+model in parent project.json (for real non-dry-run runs)
+    if not bool(summary.get("dry_run", False)):
+        try:
+            from lora_studio.core.project_state import record_best_checkpoint_in_project_file
+
+            record_best_checkpoint_in_project_file(
+                out_dir.parent,
+                model_family=config.model_family,
+                run_dir=out_dir,
+                best_epoch=summary.get("best_epoch"),
+                best_val_loss=summary.get("best_val_loss"),
+                best_loss=summary.get("best_loss"),
+                best_checkpoint_path=str(summary.get("best_checkpoint_path") or ""),
+                best_checkpoint_export=str(summary.get("best_checkpoint_export") or ""),
+            )
+        except Exception:
+            pass
 
 
 def _scan_voice_with_config_filters(config: TrainingConfig, *, max_audio_seconds: Optional[int] = None):
@@ -333,10 +657,21 @@ def _run_training_loop(
     ema_alpha = 0.15
     loss_history: List[float] = []
     smoothed_history: List[float] = []
+    lr_history: List[float] = []
+    step_epochs: List[int] = []
     grad_norm_history: List[float] = []
     val_loss_history: List[Dict[str, Any]] = []
     clip_count = 0
     peak_vram_gb = 0.0
+    gpu_total_gb: Optional[float] = None
+    gpu_name = ""
+    if torch.cuda.is_available():
+        try:
+            props = torch.cuda.get_device_properties(0)
+            gpu_total_gb = round(props.total_memory / (1024.0**3), 2)
+            gpu_name = str(props.name or "")
+        except Exception:
+            pass
     start_time = time.monotonic()
 
     def _flush_metrics() -> None:
@@ -347,12 +682,18 @@ def _run_training_loop(
             {
                 "loss_history": [round(x, 5) for x in loss_history],
                 "smoothed_loss_history": [round(x, 5) for x in smoothed_history],
+                "lr_history": [float(f"{x:.6e}") for x in lr_history],
+                "step_epochs": list(step_epochs),
                 "smoothed_final_loss": round(smoothed_history[-1], 5) if smoothed_history else None,
                 "smoothed_best_loss": round(min(smoothed_history), 5) if smoothed_history else None,
                 "val_loss_history": list(val_loss_history),
                 "grad_norm_history": [round(x, 4) for x in grad_norm_history],
                 "clip_count": clip_count,
                 "peak_vram_gb": round(peak_vram_gb, 2),
+                "gpu_total_gb": gpu_total_gb,
+                "gpu_name": gpu_name,
+                "effective_warmup_steps": eff_warmup,
+                "epoch_summary": compute_epoch_summary(loss_history, step_epochs, val_loss_history),
             }
         )
 
@@ -409,11 +750,14 @@ def _run_training_loop(
 
                 global_step += 1
                 final_loss = accum_loss / max(1, accum_count)
+                cur_lr = float(optimizer.param_groups[0]["lr"])
                 if math.isfinite(final_loss):
                     best_loss = final_loss if best_loss is None else min(best_loss, final_loss)
                     ema_loss = final_loss if ema_loss is None else (ema_alpha * final_loss + (1.0 - ema_alpha) * ema_loss)
                     loss_history.append(final_loss)
                     smoothed_history.append(ema_loss)
+                    lr_history.append(cur_lr)
+                    step_epochs.append(epoch)
                 clipped = bool(math.isfinite(gn) and gn > config.max_grad_norm)
                 if math.isfinite(gn):
                     grad_norm_history.append(gn)
@@ -455,7 +799,7 @@ def _run_training_loop(
 
         is_ckpt_ep = config.save_every_n_epochs > 0 and epoch % config.save_every_n_epochs == 0 and epoch < config.epochs
         if is_ckpt_ep:
-            ckpt_dir = out_dir / f"checkpoint_epoch_{epoch:02d}"
+            ckpt_dir = out_dir / format_checkpoint_dir_name(config, out_dir, epoch)
             ckpt_dir.mkdir(parents=True, exist_ok=True)
             save_fn(ckpt_dir)
             checkpoints.append(str(ckpt_dir))
@@ -513,8 +857,12 @@ def _run_dry_run(
 
     rng = random.Random(config.seed)
     start_time = time.monotonic()
+    eff_warmup = effective_warmup_steps(config.lr_warmup_steps, total_steps)
+    lr_fn = _build_lr_lambda(config.lr_scheduler, eff_warmup, total_steps)
     losses: List[float] = []
     smoothed_losses: List[float] = []
+    lr_history: List[float] = []
+    step_epochs: List[int] = []
     grad_norms: List[float] = []
     val_loss_history: List[Dict[str, Any]] = []
     clip_count = 0
@@ -540,13 +888,15 @@ def _run_dry_run(
         ema_val = loss if ema_val is None else (0.15 * loss + 0.85 * ema_val)
         losses.append(loss)
         smoothed_losses.append(ema_val)
+        step_epochs.append(epoch)
         gn = round(max(0.12, rng.gauss(0.55, 0.25)), 4)
         clipped = gn > config.max_grad_norm
         grad_norms.append(gn)
         if clipped:
             clip_count += 1
 
-        lr = config.learning_rate * (0.5 * (1.0 + math.cos(math.pi * progress_ratio)))
+        lr = config.learning_rate * lr_fn(step - 1)
+        lr_history.append(float(f"{lr:.6e}"))
         elapsed = max(1e-6, time.monotonic() - start_time)
         eta = max(0.0, (elapsed / step) * (total_steps - step))
 
@@ -578,13 +928,15 @@ def _run_dry_run(
                 v_loss = round(max(0.02, base_loss * 1.04 + rng.uniform(-jitter * 0.3, jitter * 0.3)), 5)
                 val_loss_history.append({"epoch": epoch, "step": step, "loss": v_loss})
                 emit_event("val_metrics", epoch=epoch, step=step, val_loss=v_loss)
-                ckpt_file = out_dir / f"{config.safe_project_slug()}_epoch{epoch:02d}_dryrun.txt"
+                ckpt_dir = out_dir / format_checkpoint_dir_name(config, out_dir, epoch)
+                ckpt_dir.mkdir(parents=True, exist_ok=True)
+                ckpt_file = ckpt_dir / f"{config.safe_project_slug()}_epoch{epoch:02d}_dryrun.txt"
                 ckpt_file.write_text(
                     f"Dry-run {modality.value} checkpoint at epoch {epoch}, step {step}, loss {loss:.5f}\n",
                     encoding="utf-8",
                 )
-                checkpoints.append(str(ckpt_file))
-                emit_event("checkpoint", path=str(ckpt_file), epoch=epoch, step=step)
+                checkpoints.append(str(ckpt_dir))
+                emit_event("checkpoint", path=str(ckpt_dir), epoch=epoch, step=step)
 
                 if modality == Modality.IMAGE and config.sample_prompts:
                     samples_dir = out_dir / "samples"
@@ -642,7 +994,11 @@ def _run_dry_run(
             "smoothed_best_loss": round(min(smoothed_losses), 5) if smoothed_losses else None,
             "loss_history": [round(x, 5) for x in losses],
             "smoothed_loss_history": [round(x, 5) for x in smoothed_losses],
+            "lr_history": lr_history,
+            "step_epochs": step_epochs,
+            "effective_warmup_steps": eff_warmup,
             "val_loss_history": val_loss_history,
+            "epoch_summary": compute_epoch_summary(losses, step_epochs, val_loss_history),
             "grad_norm_history": grad_norms,
             "clip_count": clip_count,
             "peak_vram_gb": 0.0,
@@ -2257,6 +2613,7 @@ def run_training(
     save_cancel_flag: Optional[Path] = None,
 ) -> int:
     """Entry point routing to Dry-Run or real Image / Text / Voice LoRA training."""
+    start_run_log()
     try:
         if config.dry_run:
             return _run_dry_run(config, cancel_flag=cancel_flag, save_cancel_flag=save_cancel_flag)
@@ -2285,3 +2642,5 @@ def run_training(
     except Exception as exc:
         emit_event("error", message=f"{type(exc).__name__}: {exc}")
         return 1
+    finally:
+        stop_run_log()

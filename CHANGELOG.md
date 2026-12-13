@@ -2,6 +2,22 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.25.0] — 2026-12-13
+
+### Added & Improved
+- **Uniquely Named Checkpoints & Automatic "Best Overall" Identification (`trainer.py`, `export_tools.py`, `project_tracker.py`, `project_state.py`, `test_page.py`):**
+  - Epoch checkpoints are now saved in globally unique, self-describing folders: `<project_slug>_<model_family>_<run_stamp>_ep<NN>` (while retaining 100% backward compatibility discovering/loading legacy `checkpoint_epoch_NN` folders).
+  - At the end of every run, LoRA Studio automatically selects the **Best Overall Checkpoint** (lowest held-out `val_loss`, or lowest smoothed train loss), saves `best_epoch`, `best_val_loss`, `best_checkpoint_path`, and `best_checkpoint_export` in `training_summary.json`, creates a clearly named `BEST_<slug>_<model>_<stamp>_ep<NN>_val<score>/` copy in the run folder, and records the best checkpoint per project+model in `project.json` and on Projects & Stats cards.
+  - Step 5 (**Evaluate & Export**) badges the winning checkpoint as `★ Best (Ep N • val X.XXXX)` and **auto-selects it by default** when loading a run (while still letting you switch freely to Final or any other epoch).
+- **Clear Plain-English Audio Evaluation Cards & Standalone Save (`test_page.py`):**
+  - Added clear plain-English descriptions and `?` hover tooltips to all 3 VoxCPM2 audio comparison cards (**Base + Ref — Zero-Shot**, **Trained LoRA Alone — No Ref**, and **Trained LoRA + Ref — Combined**) as well as the 2-way Orpheus/SpeechT5 cards.
+  - Added a **`Save Clip As…`** button directly on the **Trained LoRA Alone** card so you can save your winning standalone take in one click.
+- **Full Historical Run Logs (`trainer.py`, `lab_notebook.py`):**
+  - Every timestamped training event (stage, step loss/LR/grad-norm, validation scores, checkpoints, warnings, Best Checkpoint selection) is saved to `training_log.txt` inside the run folder, embedded in a collapsible `<details>` block in `lab_notebook.html`, and appended as a fenced code block in `lab_notebook.md`.
+- **4 ML Diagnostic Graphs in Step 4 & Lab Notebook + GPU VRAM Takeaway Fix (`widgets.py`, `train_page.py`, `lab_notebook.py`):**
+  - Upgraded Step 4 (`Train & Monitor`) into a 4-tab live ML telemetry panel: **Loss & Validation** (with `Grad clips: N` and `| Grad clip` in legend + `★` best epoch marker), **Gradient Norm (`||g||₂`)** (with dashed red `max_grad_norm` ceiling line), **Learning Rate** (actual logged per-step curve), and **Epoch Summary** (paired Avg Train vs. Held-Out Val loss bars highlighting the `★ Best` epoch).
+  - Upgraded `lab_notebook.html` with self-contained inline SVG charts for all 4 ML graphs + Best Checkpoint banner, and fixed the GPU Memory takeaway so runs with measured VRAM never say `"No NVIDIA GPU detected"`.
+
 ## [0.24.0] — 2026-12-13
 
 ### Added & Fixed (Milestone 1 — Data Safety, Project Identity & VoxCPM2 Accuracy)

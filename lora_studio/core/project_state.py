@@ -65,7 +65,15 @@ def save_project_file(config: TrainingConfig, project_file: Optional[Path] = Non
             config.project_folder = str(rel)
         except Exception:
             config.project_folder = str(target.parent)
-    payload = {
+    existing_best: Dict[str, Any] = {}
+    if target.is_file():
+        try:
+            prev = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(prev, dict) and isinstance(prev.get("best_checkpoints_by_model"), dict):
+                existing_best = dict(prev["best_checkpoints_by_model"])
+        except Exception:
+            existing_best = {}
+    payload: Dict[str, Any] = {
         "schema_version": PROJECT_SCHEMA_VERSION,
         "config_schema_version": CONFIG_SCHEMA_VERSION,
         "project_id": pid,
@@ -74,7 +82,65 @@ def save_project_file(config: TrainingConfig, project_file: Optional[Path] = Non
         "modality": config.modality,
         "config": config.to_dict(),
     }
+    if existing_best:
+        payload["best_checkpoints_by_model"] = existing_best
     return atomic_write_json(target, payload, indent=2, keep_backup=True)
+
+
+def record_best_checkpoint_in_project_file(
+    project_dir: Path,
+    *,
+    model_family: str,
+    run_dir: Path,
+    best_epoch: Optional[int],
+    best_val_loss: Optional[float],
+    best_loss: Optional[float],
+    best_checkpoint_path: str,
+    best_checkpoint_export: str,
+) -> Optional[Path]:
+    """Update best_checkpoints_by_model[model_family] inside project.json if this run beats the recorded score."""
+    pf = Path(project_dir) / PROJECT_FILENAME
+    if not pf.is_file():
+        return None
+    try:
+        raw = json.loads(pf.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return None
+    except Exception:
+        return None
+
+    best_map = raw.get("best_checkpoints_by_model")
+    if not isinstance(best_map, dict):
+        best_map = {}
+
+    new_score = best_val_loss if best_val_loss is not None else best_loss
+    new_has_val = best_val_loss is not None
+    prev = best_map.get(model_family)
+    should_update = True
+    if isinstance(prev, dict):
+        prev_has_val = prev.get("best_val_loss") is not None
+        prev_score = prev.get("best_val_loss") if prev_has_val else prev.get("best_loss")
+        if prev_has_val and not new_has_val:
+            should_update = False
+        elif prev_has_val == new_has_val and isinstance(prev_score, (int, float)) and isinstance(new_score, (int, float)):
+            should_update = float(new_score) <= float(prev_score)
+
+    if not should_update:
+        return pf
+
+    best_map[model_family] = {
+        "run_dir": str(run_dir),
+        "run_name": run_dir.name,
+        "best_epoch": best_epoch,
+        "best_val_loss": best_val_loss,
+        "best_loss": best_loss,
+        "best_checkpoint_path": str(best_checkpoint_path or ""),
+        "best_checkpoint_export": str(best_checkpoint_export or ""),
+        "recorded_at": datetime.now(timezone.utc).isoformat(),
+    }
+    raw["best_checkpoints_by_model"] = best_map
+    raw["updated_at"] = datetime.now(timezone.utc).isoformat()
+    return atomic_write_json(pf, raw, indent=2, keep_backup=True)
 
 
 def load_project_file(project_file: Path) -> Optional[TrainingConfig]:

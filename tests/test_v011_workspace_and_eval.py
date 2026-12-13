@@ -193,7 +193,9 @@ def test_discover_checkpoints_and_training_advice(tmp_path: Path):
     )
 
     ckpts = discover_run_checkpoints(final_st)
-    assert [c.label for c in ckpts] == ["Epoch 4", "Epoch 8", "Final (Ep 12)"]
+    assert [c.epoch for c in ckpts] == [4, 8, 12]
+    assert ckpts[1].is_best is True
+    assert ckpts[1].label == "★ Best (Ep 8 • val 0.1400)"
 
     adv_over = analyze_training_advice(run_dir)
     assert adv_over["status"] == "warn"

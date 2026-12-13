@@ -20,10 +20,33 @@ class CheckpointEntry:
     epoch: int
     path: Path
     is_final: bool = False
+    val_loss: Optional[float] = None
+    is_best: bool = False
+
+
+def _is_checkpoint_subdir_name(name: str) -> bool:
+    if not name:
+        return False
+    low = name.lower()
+    if low.startswith(("checkpoint-", "checkpoint_", "best_")):
+        return True
+    return bool(re.match(r"^.+_ep\d+$", name, re.IGNORECASE))
+
+
+def _parse_epoch_from_subdir_name(name: str) -> Optional[int]:
+    if not name or name.upper().startswith("BEST_"):
+        return None
+    m_leg = re.match(r"^checkpoint[-_]epoch[-_](\d+)$", name, re.IGNORECASE)
+    if m_leg:
+        return int(m_leg.group(1))
+    m_uniq = re.match(r"^.+_ep(\d+)$", name, re.IGNORECASE)
+    if m_uniq:
+        return int(m_uniq.group(1))
+    return None
 
 
 def discover_run_checkpoints(lora_or_run_path: str | Path) -> List[CheckpointEntry]:
-    """Discover all intermediate epoch checkpoints and the final adapter inside a run folder."""
+    """Discover all intermediate epoch checkpoints (unique or legacy) and the final adapter inside a run folder."""
     raw = str(lora_or_run_path or "").strip()
     if not raw:
         return []
@@ -32,27 +55,54 @@ def discover_run_checkpoints(lora_or_run_path: str | Path) -> List[CheckpointEnt
         return []
 
     run_dir = p if p.is_dir() else p.parent
-    # If user picked a checkpoint subfolder directly, walk up one level to find sibling checkpoints
-    if run_dir.name.lower().startswith(("checkpoint-", "checkpoint_")) and (run_dir.parent / "config.json").is_file():
+    # If user picked a checkpoint subfolder (legacy, unique *_epNN, or BEST_...) walk up one level to sibling checkpoints
+    if _is_checkpoint_subdir_name(run_dir.name) and (
+        (run_dir.parent / "config.json").is_file() or (run_dir.parent / "training_summary.json").is_file()
+    ):
         run_dir = run_dir.parent
 
-    entries: List[CheckpointEntry] = []
+    summary_data: Dict[str, Any] = {}
+    summary_p = run_dir / "training_summary.json"
+    if summary_p.is_file():
+        try:
+            loaded = json.loads(summary_p.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                summary_data = loaded
+        except Exception:
+            summary_data = {}
+
+    val_by_epoch: Dict[int, float] = {}
+    for item in (summary_data.get("val_loss_history") or []):
+        if isinstance(item, dict) and item.get("epoch") is not None and item.get("loss") is not None:
+            try:
+                val_by_epoch[int(item["epoch"])] = float(item["loss"])
+            except Exception:
+                continue
+
+    best_epoch: Optional[int] = None
+    if isinstance(summary_data.get("best_epoch"), int) and int(summary_data["best_epoch"]) > 0:
+        best_epoch = int(summary_data["best_epoch"])
+    elif val_by_epoch:
+        best_epoch = min(val_by_epoch.keys(), key=lambda e: (val_by_epoch[e], e))
+
+    raw_entries: List[tuple[int, Path]] = []
+    seen_epochs: set[int] = set()
     for child in sorted(run_dir.iterdir()):
         if not child.is_dir():
             continue
-        m = re.match(r"checkpoint[-_]epoch[-_](\d+)", child.name, re.IGNORECASE)
-        if not m:
+        ep = _parse_epoch_from_subdir_name(child.name)
+        if ep is None or ep in seen_epochs:
             continue
-        ep = int(m.group(1))
+        seen_epochs.add(ep)
         # PEFT adapters (adapter_config.json) and VoxCPM2 LoRAs (lora_config.json) load from their directory
         if (child / "adapter_config.json").is_file() or (child / "lora_config.json").is_file():
             target = child
         else:
             st_files = sorted(child.glob("*.safetensors"))
             target = st_files[0] if st_files else child
-        entries.append(CheckpointEntry(label=f"Epoch {ep}", epoch=ep, path=target, is_final=False))
+        raw_entries.append((ep, target))
 
-    entries.sort(key=lambda e: e.epoch)
+    raw_entries.sort(key=lambda item: item[0])
 
     # Final adapter in run_dir
     final_target: Optional[Path] = None
@@ -64,11 +114,11 @@ def discover_run_checkpoints(lora_or_run_path: str | Path) -> List[CheckpointEnt
         top_st = sorted(run_dir.glob("*.safetensors"))
         if top_st:
             final_target = top_st[0]
-        elif (run_dir / "training_summary.json").is_file():
+        elif summary_p.is_file():
             final_target = run_dir
 
+    final_ep = 0
     if final_target is not None:
-        final_ep = 0
         for meta_name in ("training_summary.json", "config.json"):
             meta_p = run_dir / meta_name
             if meta_p.is_file():
@@ -79,10 +129,42 @@ def discover_run_checkpoints(lora_or_run_path: str | Path) -> List[CheckpointEnt
                         break
                 except Exception:
                     pass
-        if final_ep <= 0 and entries:
-            final_ep = entries[-1].epoch
-        lbl = f"Final (Ep {final_ep})" if final_ep > 0 else "Final"
-        entries.append(CheckpointEntry(label=lbl, epoch=final_ep, path=final_target, is_final=True))
+        if final_ep <= 0 and raw_entries:
+            final_ep = raw_entries[-1][0]
+
+    # Resolve best_epoch to an existing entry (if best_epoch has no saved intermediate folder, Final inherits best)
+    available_epochs = {ep for ep, _ in raw_entries}
+    if final_target is not None and final_ep > 0:
+        available_epochs.add(final_ep)
+    if best_epoch is not None and best_epoch not in available_epochs:
+        best_epoch = final_ep if (final_target is not None and final_ep > 0) else None
+
+    entries: List[CheckpointEntry] = []
+    for ep, target in raw_entries:
+        vloss = val_by_epoch.get(ep)
+        is_best = bool(best_epoch is not None and ep == best_epoch)
+        if is_best:
+            val_part = f" • val {vloss:.4f}" if vloss is not None else ""
+            lbl = f"★ Best (Ep {ep}{val_part})"
+        elif vloss is not None:
+            lbl = f"Epoch {ep} (val {vloss:.4f})"
+        else:
+            lbl = f"Epoch {ep}"
+        entries.append(CheckpointEntry(label=lbl, epoch=ep, path=target, is_final=False, val_loss=vloss, is_best=is_best))
+
+    if final_target is not None:
+        vloss = val_by_epoch.get(final_ep)
+        is_best = bool(best_epoch is not None and final_ep > 0 and final_ep == best_epoch)
+        if is_best:
+            val_part = f" • val {vloss:.4f}" if vloss is not None else ""
+            lbl = f"★ Best Final (Ep {final_ep}{val_part})"
+        elif final_ep > 0 and vloss is not None:
+            lbl = f"Final (Ep {final_ep} • val {vloss:.4f})"
+        elif final_ep > 0:
+            lbl = f"Final (Ep {final_ep})"
+        else:
+            lbl = "Final"
+        entries.append(CheckpointEntry(label=lbl, epoch=final_ep, path=final_target, is_final=True, val_loss=vloss, is_best=is_best))
 
     return entries
 
@@ -168,7 +250,7 @@ def analyze_training_advice(
     if run_dir_or_file:
         p = Path(run_dir_or_file)
         rdir = p if p.is_dir() else p.parent
-        if rdir.name.lower().startswith(("checkpoint-", "checkpoint_")) and (rdir.parent / "training_summary.json").is_file():
+        if _is_checkpoint_subdir_name(rdir.name) and (rdir.parent / "training_summary.json").is_file():
             rdir = rdir.parent
         sp = rdir / "training_summary.json"
         if sp.is_file():
