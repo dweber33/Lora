@@ -2,6 +2,21 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.22.0] — 2026-12-13
+
+### Added
+- **"Record Once, Adapt per Model" Non-Destructive Voice Dataset Filters (`voice_dataset.py`, `config.py`, `trainer.py`, `dataset_page.py`, `train_page.py`, `lab_notebook.py`):**
+  - Added backward-compatible voice filter settings to `TrainingConfig`: **Expressive Tags** (`"auto"` | `"include"` | `"exclude"`), **Min Sample Rate** (`0` / `24000` / `48000` Hz), **Excluded Categories** (from `voice_session.json`), and **Manual Per-Clip Exclusion** checkboxes — never deleting or modifying any `.wav` or `.txt` files on disk.
+  - In **`Auto`** mode, **Orpheus 3B** keeps `<gasp>`/`<laugh>`/`<sigh>`/`<chuckle>` clips intact, while **VoxCPM2**, **SpeechT5**, and **Whisper** automatically exclude tagged clips so unexplained vocalizations aren't trained against stripped text.
+  - Added a clean **Dataset Filter Bar** on Step 2 with live active vs. excluded counts/reasons, dimmed excluded rows with reason badges (`Expressive tag`, `< 48 kHz`, `Category`, `Manual`), per-clip checkboxes, and **Reset to Model Default**.
+  - Wired Step 4 preflight, step estimation, `trainer.py` train/val loading, `training_summary.json`, and `lab_notebook.md` / `lab_notebook.html` to use and record the exact same filtered clip list.
+- **Guided Voice Recorder Expressive Tag Badge (`dataset_builder_dialog.py`):**
+  - Displays a subtle **`✨ Orpheus Expressive Tag`** pill on script lines containing non-verbal tags with a plain-English tooltip explaining model-aware handling.
+- **Base-Voice Overlap Elimination (`inference.py`, `test_page.py`, `settings_page.py`):**
+  - **VoxCPM2 Reference Voice Clip (.wav):** Step 5 now offers `Auto-pick cleanest 5–8s dataset clip`, `Choose custom .wav…`, or `None (Standalone LoRA)` and passes the chosen clip via `reference_wav_path` to `vox_model.generate(...)` so synthesis anchors onto your actual timbre instead of VoxCPM2's default narrator prior.
+  - **Orpheus 3B Base Speaker Anchor Helper:** Step 3 now includes a quick-pick selector for Orpheus's built-in voice anchors (**Male:** `dan`, `leo`, `zac`; **Female:** `tara`, `leah`, `jess`, `mia`, `zoe`; or **Custom name**) with plain-English guidance.
+  - Added `tests/test_voice_filters_and_anchors.py` (**113 total tests passing**).
+
 ## [0.21.0] — 2026-12-13
 
 ### Added

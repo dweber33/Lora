@@ -109,6 +109,19 @@ def _save_run_metadata(
     (out_dir / "training_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
 
+def _scan_voice_with_config_filters(config: TrainingConfig, *, max_audio_seconds: Optional[int] = None):
+    return scan_voice_dataset(
+        config.dataset_dir,
+        target_sample_rate=config.sample_rate,
+        max_audio_seconds=max_audio_seconds if max_audio_seconds is not None else config.max_audio_seconds,
+        model_family=config.model_family,
+        expressive_tag_filter=config.voice_expressive_tag_filter,
+        min_sample_rate=config.voice_min_sample_rate,
+        excluded_categories=config.voice_excluded_categories,
+        excluded_clips=config.voice_excluded_clips,
+    )
+
+
 def _count_dataset_items(config: TrainingConfig) -> Tuple[int, str]:
     modality = config.get_modality()
     if modality == Modality.IMAGE:
@@ -117,12 +130,12 @@ def _count_dataset_items(config: TrainingConfig) -> Tuple[int, str]:
     if modality == Modality.TEXT:
         ds = scan_text_dataset(config.dataset_dir, max_seq_length=config.max_seq_length)
         return ds.example_count, f"{ds.example_count} text example(s) (~{ds.avg_tokens} avg tokens)"
-    ds = scan_voice_dataset(
-        config.dataset_dir,
-        target_sample_rate=config.sample_rate,
-        max_audio_seconds=config.max_audio_seconds,
+    ds = _scan_voice_with_config_filters(config)
+    excl_note = f", {ds.clip_count - ds.active_clip_count} filtered out" if ds.active_clip_count < ds.clip_count else ""
+    return (
+        ds.active_clip_count,
+        f"{ds.active_clip_count} audio clip(s) ({ds.active_transcribed_count} transcribed, {ds.active_duration_sec:.1f}s{excl_note})",
     )
-    return ds.clip_count, f"{ds.clip_count} audio clip(s) ({ds.transcribed_count} transcribed, {ds.total_duration_sec:.1f}s)"
 
 
 def extract_diffusers_lora_state_dict(model: Any) -> Dict[str, Any]:
@@ -591,6 +604,12 @@ def _run_dry_run(
     )
     elapsed_seconds = round(time.monotonic() - start_time, 2)
     best_loss = round(min(losses), 5) if losses else None
+    voice_filter_meta: Dict[str, Any] = {}
+    if modality == Modality.VOICE:
+        v_ds = _scan_voice_with_config_filters(config)
+        if v_ds.filter_stats is not None:
+            voice_filter_meta = {"voice_filter_summary": v_ds.filter_stats.to_metadata_dict()}
+
     _save_run_metadata(
         out_dir,
         config,
@@ -613,6 +632,7 @@ def _run_dry_run(
             "elapsed_seconds": elapsed_seconds,
             "checkpoints": checkpoints,
             "output_file": str(final_note),
+            **voice_filter_meta,
         },
     )
     emit_event(
@@ -1591,16 +1611,17 @@ def _run_voice_training(
     is_whisper = model_family in (ModelFamily.WHISPER_SMALL, ModelFamily.WHISPER_MEDIUM)
     effective_max_sec = min(config.max_audio_seconds, 30) if is_whisper else config.max_audio_seconds
 
-    ds_summary = scan_voice_dataset(
-        config.dataset_dir,
-        target_sample_rate=config.sample_rate,
-        max_audio_seconds=effective_max_sec,
-    )
-    transcribed_all = [c for c in ds_summary.items if c.has_transcript]
+    ds_summary = _scan_voice_with_config_filters(config, max_audio_seconds=effective_max_sec)
+    if ds_summary.filter_stats is not None:
+        emit_event("log", message=f"Voice dataset filters: {ds_summary.filter_stats.format_summary_banner()}")
+    transcribed_all = [c for c in ds_summary.active_items if c.has_transcript]
     if not transcribed_all:
         emit_event(
             "error",
-            message="No transcribed audio clips found. Add .txt transcripts or metadata.csv on Step 2 first.",
+            message=(
+                "No transcribed audio clips remain after active dataset filters. "
+                "Adjust your Step 2 Voice Filters or add .txt transcripts / metadata.csv first."
+            ),
         )
         return 1
 
@@ -2183,6 +2204,11 @@ def _run_voice_training(
             "elapsed_seconds": elapsed_seconds,
             "checkpoints": checkpoints,
             "output_file": str(out_dir),
+            **(
+                {"voice_filter_summary": ds_summary.filter_stats.to_metadata_dict()}
+                if ds_summary.filter_stats is not None
+                else {}
+            ),
             **voice_run_metrics,
         },
     )

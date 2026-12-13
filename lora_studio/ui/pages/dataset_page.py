@@ -6,8 +6,9 @@ from pathlib import Path
 from typing import List, Optional
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QIcon, QImageReader, QPixmap
+from PySide6.QtGui import QAction, QColor, QIcon, QImageReader, QPixmap
 from PySide6.QtWidgets import (
+    QComboBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -15,6 +16,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -46,10 +48,12 @@ from lora_studio.core.text_dataset import (
     scan_text_dataset,
 )
 from lora_studio.core.voice_dataset import (
+    VOICE_MIN_SAMPLE_RATE_OPTIONS,
     VoiceClip,
     VoiceDatasetSummary,
     auto_create_starter_transcripts,
     export_metadata_csv,
+    resolve_expressive_tag_policy,
     scan_voice_dataset,
     write_transcript,
 )
@@ -115,6 +119,9 @@ class DatasetPage(QWidget):
         self._current_image_item: Optional[DatasetItem] = None
         self._current_text_index: int = -1
         self._current_voice_clip: Optional[VoiceClip] = None
+        self._syncing_voice_filters: bool = False
+        self._syncing_voice_list: bool = False
+        self._voice_cat_actions: dict[str, QAction] = {}
         self._thumb_cache: dict[tuple[str, int], QIcon] = {}
         self._loaded_image_folder: str = ""
 
@@ -475,6 +482,73 @@ class DatasetPage(QWidget):
         path_row.addWidget(export_csv_btn)
         layout.addLayout(path_row)
 
+        # Model-Aware + Manual Non-Destructive Dataset Filter Bar
+        filter_card = QFrame()
+        filter_card.setObjectName("Card")
+        filter_col = QVBoxLayout(filter_card)
+        filter_col.setContentsMargins(14, 10, 14, 10)
+        filter_col.setSpacing(6)
+
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(10)
+
+        tag_lbl = QLabel("Expressive Tags:")
+        tag_lbl.setStyleSheet("font-size: 12px; font-weight: 600; background: transparent;")
+        filter_row.addWidget(tag_lbl)
+
+        self.voice_tag_filter_combo = QComboBox()
+        self.voice_tag_filter_combo.addItem("Auto (Model Default)", "auto")
+        self.voice_tag_filter_combo.addItem("Include All (keep <gasp>/<laugh>)", "include")
+        self.voice_tag_filter_combo.addItem("Exclude Tagged Clips", "exclude")
+        self.voice_tag_filter_combo.setMinimumWidth(210)
+        self.voice_tag_filter_combo.setToolTip(
+            "Controls clips with inline non-verbal tags (<gasp>, <laugh>, <sigh>, etc.). "
+            "Auto includes them for Orpheus 3B and skips them for VoxCPM2, SpeechT5, and Whisper — non-destructively."
+        )
+        self.voice_tag_filter_combo.currentIndexChanged.connect(self._on_voice_filter_controls_changed)
+        filter_row.addWidget(self.voice_tag_filter_combo)
+
+        sr_lbl = QLabel("Min Sample Rate:")
+        sr_lbl.setStyleSheet("font-size: 12px; font-weight: 600; background: transparent;")
+        filter_row.addWidget(sr_lbl)
+
+        self.voice_sr_filter_combo = QComboBox()
+        for sr_label, sr_val in VOICE_MIN_SAMPLE_RATE_OPTIONS:
+            self.voice_sr_filter_combo.addItem(sr_label, sr_val)
+        self.voice_sr_filter_combo.setMinimumWidth(175)
+        self.voice_sr_filter_combo.setToolTip(
+            "Filter out lower-rate clips (e.g. 16 kHz Bluetooth) to train on pure ≥ 24 kHz or 48 kHz recordings without duplicating folders."
+        )
+        self.voice_sr_filter_combo.currentIndexChanged.connect(self._on_voice_filter_controls_changed)
+        filter_row.addWidget(self.voice_sr_filter_combo)
+
+        self.voice_cat_filter_btn = QPushButton("Categories (All) ▾")
+        self.voice_cat_filter_btn.setObjectName("SecondaryButton")
+        self.voice_cat_filter_btn.setToolTip(
+            "Include or exclude specific script categories from voice_session.json (non-destructive)."
+        )
+        self.voice_cat_menu = QMenu(self)
+        self.voice_cat_filter_btn.setMenu(self.voice_cat_menu)
+        self.voice_cat_filter_btn.setVisible(False)
+        filter_row.addWidget(self.voice_cat_filter_btn)
+
+        filter_row.addStretch()
+
+        self.voice_filter_reset_btn = QPushButton("Reset to Model Default")
+        self.voice_filter_reset_btn.setObjectName("SecondaryButton")
+        self.voice_filter_reset_btn.setToolTip("Reset expressive tags, sample rate, categories, and manual clip checkboxes.")
+        self.voice_filter_reset_btn.clicked.connect(self._reset_voice_filters)
+        filter_row.addWidget(self.voice_filter_reset_btn)
+        filter_col.addLayout(filter_row)
+
+        self.voice_filter_summary_lbl = QLabel("No audio clips loaded")
+        self.voice_filter_summary_lbl.setWordWrap(True)
+        self.voice_filter_summary_lbl.setStyleSheet(
+            "font-size: 12px; font-weight: 600; color: #93C5FD; background: transparent;"
+        )
+        filter_col.addWidget(self.voice_filter_summary_lbl)
+        layout.addWidget(filter_card)
+
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setChildrenCollapsible(False)
 
@@ -490,6 +564,7 @@ class DatasetPage(QWidget):
 
         self.voice_list = QListWidget()
         self.voice_list.currentRowChanged.connect(self._on_voice_selected)
+        self.voice_list.itemChanged.connect(self._on_voice_item_checked)
         left_col.addWidget(self.voice_list, 1)
         splitter.addWidget(left_card)
 
@@ -913,27 +988,150 @@ class DatasetPage(QWidget):
         self.refresh_voice_dataset()
         self.dataset_changed.emit()
 
-    def refresh_voice_dataset(self) -> None:
+    def _sync_voice_filter_controls(self) -> None:
+        """Sync Step 2 filter dropdowns & category menu from TrainingConfig + scanned categories."""
+        self._syncing_voice_filters = True
+        try:
+            _eff, auto_label, _note = resolve_expressive_tag_policy(
+                self.config.model_family,
+                self.config.voice_expressive_tag_filter,
+            )
+            self.voice_tag_filter_combo.setItemText(0, auto_label)
+            tag_idx = self.voice_tag_filter_combo.findData(self.config.voice_expressive_tag_filter)
+            self.voice_tag_filter_combo.setCurrentIndex(tag_idx if tag_idx >= 0 else 0)
+
+            sr_idx = self.voice_sr_filter_combo.findData(int(self.config.voice_min_sample_rate or 0))
+            self.voice_sr_filter_combo.setCurrentIndex(sr_idx if sr_idx >= 0 else 0)
+
+            avail_cats = list(self.voice_summary.available_categories)
+            self.voice_cat_menu.clear()
+            self._voice_cat_actions.clear()
+            if avail_cats:
+                excl_set = set(self.config.voice_excluded_categories)
+                for ckey, clbl in avail_cats:
+                    act = QAction(clbl, self.voice_cat_menu)
+                    act.setCheckable(True)
+                    act.setChecked(ckey not in excl_set)
+                    act.triggered.connect(lambda checked=False, k=ckey: self._on_voice_category_toggled(k, checked))
+                    self.voice_cat_menu.addAction(act)
+                    self._voice_cat_actions[ckey] = act
+                active_cat_cnt = sum(1 for k, _ in avail_cats if k not in excl_set)
+                lbl = (
+                    "Categories (All) ▾"
+                    if active_cat_cnt == len(avail_cats)
+                    else f"Categories ({active_cat_cnt}/{len(avail_cats)}) ▾"
+                )
+                self.voice_cat_filter_btn.setText(lbl)
+                self.voice_cat_filter_btn.setVisible(True)
+            else:
+                self.voice_cat_filter_btn.setVisible(False)
+        finally:
+            self._syncing_voice_filters = False
+
+    def _on_voice_filter_controls_changed(self, _idx: int = 0) -> None:
+        if self._syncing_voice_filters:
+            return
+        tag_mode = self.voice_tag_filter_combo.currentData()
+        if tag_mode is not None:
+            self.config.voice_expressive_tag_filter = str(tag_mode)
+        min_sr = self.voice_sr_filter_combo.currentData()
+        if min_sr is not None:
+            self.config.voice_min_sample_rate = int(min_sr)
+        self.refresh_voice_dataset()
+        self.dataset_changed.emit()
+
+    def _on_voice_category_toggled(self, cat_key: str, included: bool) -> None:
+        if self._syncing_voice_filters:
+            return
+        excl = [c for c in self.config.voice_excluded_categories if c != cat_key]
+        if not included:
+            excl.append(cat_key)
+        self.config.voice_excluded_categories = sorted(set(excl))
+        self.refresh_voice_dataset()
+        self.dataset_changed.emit()
+
+    def _reset_voice_filters(self) -> None:
+        self.config.reset_voice_filters()
+        self.refresh_voice_dataset()
+        self.dataset_changed.emit()
+
+    def _on_voice_item_checked(self, item: QListWidgetItem) -> None:
+        if self._syncing_voice_list:
+            return
+        fname = item.data(Qt.ItemDataRole.UserRole)
+        if not fname:
+            return
+        checked = item.checkState() == Qt.CheckState.Checked
+        excl = [f for f in self.config.voice_excluded_clips if f.lower() != str(fname).lower()]
+        if not checked:
+            excl.append(str(fname))
+        self.config.voice_excluded_clips = sorted(set(excl))
+        row = self.voice_list.currentRow()
+        self.refresh_voice_dataset(preserve_row=row)
+        self.dataset_changed.emit()
+
+    def refresh_voice_dataset(self, preserve_row: int = -1) -> None:
         self.voice_summary = scan_voice_dataset(
             self.config.dataset_dir,
             target_sample_rate=self.config.sample_rate,
             max_audio_seconds=self.config.max_audio_seconds,
+            model_family=self.config.model_family,
+            expressive_tag_filter=self.config.voice_expressive_tag_filter,
+            min_sample_rate=self.config.voice_min_sample_rate,
+            excluded_categories=self.config.voice_excluded_categories,
+            excluded_clips=self.config.voice_excluded_clips,
         )
-        self.voice_list.clear()
-        self._current_voice_clip = None
-        total_sec = self.voice_summary.total_duration_sec
-        self.voice_count_label.setText(
-            f"Audio Clips ({self.voice_summary.clip_count}) — {self.voice_summary.transcribed_count} transcribed • {total_sec:.1f}s"
-        )
+        self._sync_voice_filter_controls()
 
-        for clip in self.voice_summary.items:
-            dot = "✓" if clip.has_transcript else "○"
-            sr_txt = f"{clip.sample_rate} Hz" if clip.sample_rate else "unknown Hz"
-            dur_txt = f"{clip.duration_sec:.1f}s" if clip.duration_sec else "?"
-            self.voice_list.addItem(f"{dot}  {clip.filename}\n     {dur_txt} • {sr_txt}")
+        self._syncing_voice_list = True
+        try:
+            self.voice_list.clear()
+            self._current_voice_clip = None
+            active_sec = self.voice_summary.active_duration_sec
+            self.voice_count_label.setText(
+                f"Audio Clips ({self.voice_summary.active_clip_count}/{self.voice_summary.clip_count} active) "
+                f"— {self.voice_summary.active_transcribed_count} transcribed • {active_sec:.1f}s"
+            )
+
+            manual_excl_set = {f.lower() for f in self.config.voice_excluded_clips}
+            for clip in self.voice_summary.items:
+                dot = "✓" if clip.has_transcript else "○"
+                sr_txt = f"{clip.sample_rate / 1000.0:.1f} kHz" if clip.sample_rate else "unknown Hz"
+                dur_txt = f"{clip.duration_sec:.1f}s" if clip.duration_sec else "?"
+                cat_part = f" • {clip.category_label}" if clip.category_label else ""
+                if clip.included:
+                    row_txt = f"{dot}  {clip.filename}\n     {dur_txt} • {sr_txt}{cat_part}"
+                else:
+                    reason_str = ", ".join(clip.exclude_reasons)
+                    row_txt = f"⊘  {clip.filename}  [Excluded: {reason_str}]\n     {dur_txt} • {sr_txt}{cat_part}"
+
+                li = QListWidgetItem(row_txt)
+                li.setFlags(li.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                li.setData(Qt.ItemDataRole.UserRole, clip.filename)
+                li.setCheckState(
+                    Qt.CheckState.Unchecked if clip.filename.lower() in manual_excl_set else Qt.CheckState.Checked
+                )
+                if not clip.included:
+                    li.setForeground(QColor("#64748B"))
+                self.voice_list.addItem(li)
+        finally:
+            self._syncing_voice_list = False
+
+        stats = self.voice_summary.filter_stats
+        if stats is not None:
+            self.voice_filter_summary_lbl.setText(stats.format_summary_banner())
+            color = "#FDE68A" if stats.active_clips == 0 and stats.total_clips > 0 else (
+                "#93C5FD" if stats.excluded_total > 0 else "#6EE7B7"
+            )
+            self.voice_filter_summary_lbl.setStyleSheet(
+                f"font-size: 12px; font-weight: 600; color: {color}; background: transparent;"
+            )
+        else:
+            self.voice_filter_summary_lbl.setText("No audio clips loaded")
 
         if self.voice_summary.items:
-            self.voice_list.setCurrentRow(0)
+            target_row = preserve_row if 0 <= preserve_row < len(self.voice_summary.items) else 0
+            self.voice_list.setCurrentRow(target_row)
         else:
             self.voice_clip_title.setText("No clip selected")
             self.voice_clip_meta.setText("Drop a folder of .wav audio clips above or click 'Browse Folder…'.")
@@ -942,18 +1140,21 @@ class DatasetPage(QWidget):
             self.save_voice_btn.setEnabled(False)
 
         self.voice_health_body.setText(_format_health_html(self.voice_summary.checks))
-        self.insight_widget.update_voice_stats(self.voice_summary.items, self.config.max_audio_seconds)
+        self.insight_widget.update_voice_stats(self.voice_summary.active_items, self.config.max_audio_seconds)
 
     def _on_voice_selected(self, row: int) -> None:
         if row < 0 or row >= len(self.voice_summary.items):
             return
         clip = self.voice_summary.items[row]
         self._current_voice_clip = clip
-        self.voice_clip_title.setText(clip.filename)
+        status_tag = "" if clip.included else f"  [Excluded: {', '.join(clip.exclude_reasons)}]"
+        self.voice_clip_title.setText(f"{clip.filename}{status_tag}")
         ch_lbl = "Mono" if clip.channels == 1 else f"{clip.channels}ch" if clip.channels else "?"
+        cat_txt = f"  •  Category: {clip.category_label}" if clip.category_label else ""
+        tag_txt = f"  •  Tags: {', '.join(clip.inline_tags)}" if clip.inline_tags else ""
         self.voice_clip_meta.setText(
             f"Duration: {clip.duration_sec:.2f}s  •  Sample Rate: {clip.sample_rate or '?'} Hz  •  {ch_lbl}  •  "
-            f"{clip.file_size_bytes / 1024.0:.0f} KB"
+            f"{clip.file_size_bytes / 1024.0:.0f} KB{cat_txt}{tag_txt}"
         )
         self.voice_transcript_edit.setEnabled(True)
         self.save_voice_btn.setEnabled(True)

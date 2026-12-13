@@ -317,6 +317,53 @@ class TestLoRAPage(QWidget):
         pr_col.addWidget(self.voice_presets_row)
         cfg_col.addWidget(self.prompt_row_widget)
 
+        # VoxCPM2 Reference Voice Clip selector (anchors timbre to user's voice instead of default female prior)
+        self.vox_ref_row_widget = QWidget()
+        self.vox_ref_row_widget.setStyleSheet("background: transparent;")
+        vr_col = QVBoxLayout(self.vox_ref_row_widget)
+        vr_col.setContentsMargins(0, 0, 0, 0)
+        vr_col.setSpacing(4)
+
+        vr_lay = QHBoxLayout()
+        vr_lay.setContentsMargins(0, 0, 0, 0)
+        vr_lay.setSpacing(8)
+        vr_lbl = QLabel("Reference Voice Clip (.wav):")
+        vr_lbl.setStyleSheet("font-size: 12px; font-weight: 600; background: transparent;")
+        vr_lay.addWidget(vr_lbl)
+
+        self.vox_ref_mode_combo = QComboBox()
+        self.vox_ref_mode_combo.addItem("Auto-pick cleanest 5–8s dataset clip", "auto")
+        self.vox_ref_mode_combo.addItem("Choose custom .wav…", "custom")
+        self.vox_ref_mode_combo.addItem("None (Standalone LoRA)", "none")
+        self.vox_ref_mode_combo.setMinimumWidth(235)
+        self.vox_ref_mode_combo.setToolTip(
+            "Passes a clean 5–8s clip of your voice via VoxCPM2's reference_wav_path so synthesis anchors to your actual timbre "
+            "instead of falling back to VoxCPM2's default narrator voice."
+        )
+        self.vox_ref_mode_combo.currentIndexChanged.connect(self._on_vox_ref_mode_changed)
+        vr_lay.addWidget(self.vox_ref_mode_combo)
+
+        self.vox_ref_edit = QLineEdit()
+        self.vox_ref_edit.setPlaceholderText("Auto-selected from dataset (or choose custom .wav)…")
+        self.vox_ref_edit.setReadOnly(True)
+        vr_lay.addWidget(self.vox_ref_edit, 1)
+
+        self.vox_ref_browse_btn = QPushButton("Browse .wav…")
+        self.vox_ref_browse_btn.setObjectName("SecondaryButton")
+        self.vox_ref_browse_btn.clicked.connect(self._browse_vox_ref_wav)
+        vr_lay.addWidget(self.vox_ref_browse_btn)
+        vr_col.addLayout(vr_lay)
+
+        self.vox_ref_note_lbl = QLabel(
+            "Tip: Anchoring with a clean 5–8s clip of your voice prevents VoxCPM2 from drifting toward its default narrator timbre."
+        )
+        self.vox_ref_note_lbl.setStyleSheet("font-size: 11px; color: #94A3B8; background: transparent;")
+        self.vox_ref_note_lbl.setWordWrap(True)
+        vr_col.addWidget(self.vox_ref_note_lbl)
+
+        self.vox_ref_row_widget.setVisible(False)
+        cfg_col.addWidget(self.vox_ref_row_widget)
+
         # Whisper ASR test audio input row
         self.audio_row_widget = QWidget()
         self.audio_row_widget.setStyleSheet("background: transparent;")
@@ -679,6 +726,8 @@ class TestLoRAPage(QWidget):
             "system_prompt": self.config.system_prompt,
             "trigger_word": self.config.trigger_word,
             "speaker_name": self.config.speaker_name,
+            "dataset_dir": self.config.dataset_dir,
+            "voice_excluded_clips": list(self.config.voice_excluded_clips),
             "whisper_language": self.config.whisper_language,
             "seed": self.config.seed,
             "config_path": "",
@@ -697,6 +746,9 @@ class TestLoRAPage(QWidget):
 
         self.prompt_row_widget.setVisible(not is_whisper)
         self.voice_presets_row.setVisible(is_tts)
+        self.vox_ref_row_widget.setVisible(fam == ModelFamily.VOXCPM2)
+        if fam == ModelFamily.VOXCPM2:
+            self._sync_vox_ref_display(eff)
         self.audio_row_widget.setVisible(is_whisper)
         self.mode_single_btn.setVisible(is_img)
         self.mode_grid_btn.setVisible(is_img)
@@ -855,6 +907,66 @@ class TestLoRAPage(QWidget):
         if path:
             self.audio_in_edit.setText(path)
 
+    def _on_vox_ref_mode_changed(self, _idx: int = 0) -> None:
+        self._sync_vox_ref_display(self._effective_target())
+
+    def _browse_vox_ref_wav(self) -> None:
+        eff = self._effective_target()
+        start = str(eff.get("dataset_dir") or self.config.dataset_dir or Path.home())
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Reference Voice Clip (.wav)",
+            start,
+            "Audio Files (*.wav *.flac *.mp3 *.ogg);;All Files (*)",
+        )
+        if path:
+            idx_custom = self.vox_ref_mode_combo.findData("custom")
+            if idx_custom >= 0:
+                self.vox_ref_mode_combo.setCurrentIndex(idx_custom)
+            self.vox_ref_edit.setText(path)
+
+    def _resolve_vox_reference_wav(self, eff: Dict[str, Any]) -> str:
+        """Resolve VoxCPM2 reference_wav_path according to the Reference Voice Clip selector."""
+        if str(eff.get("model_family")) != ModelFamily.VOXCPM2.value:
+            return ""
+        mode = str(self.vox_ref_mode_combo.currentData() or "auto")
+        if mode == "none":
+            return ""
+        if mode == "custom":
+            cand = self.vox_ref_edit.text().strip()
+            return cand if (cand and Path(cand).is_file()) else ""
+        # mode == "auto": pick cleanest 5-8s clip from the run's or active project's dataset_dir
+        from lora_studio.core.voice_dataset import pick_best_reference_voice_clip
+
+        ds_dir = str(eff.get("dataset_dir") or self.config.dataset_dir or "").strip()
+        excl = eff.get("voice_excluded_clips") or self.config.voice_excluded_clips or []
+        best = pick_best_reference_voice_clip(ds_dir, excluded_clips=excl) if ds_dir else None
+        return str(best.audio_path) if best is not None else ""
+
+    def _sync_vox_ref_display(self, eff: Dict[str, Any]) -> None:
+        mode = str(self.vox_ref_mode_combo.currentData() or "auto")
+        if mode == "custom":
+            self.vox_ref_edit.setReadOnly(False)
+            self.vox_ref_edit.setEnabled(True)
+            self.vox_ref_browse_btn.setEnabled(True)
+            self.vox_ref_edit.setPlaceholderText("Pick or paste a clean 5–8s .wav file of your voice…")
+        elif mode == "none":
+            self.vox_ref_edit.setReadOnly(True)
+            self.vox_ref_edit.setEnabled(False)
+            self.vox_ref_browse_btn.setEnabled(False)
+            self.vox_ref_edit.setText("")
+            self.vox_ref_edit.setPlaceholderText("Standalone LoRA (no reference voice clip passed)")
+        else:
+            self.vox_ref_edit.setReadOnly(True)
+            self.vox_ref_edit.setEnabled(True)
+            self.vox_ref_browse_btn.setEnabled(True)
+            auto_path = self._resolve_vox_reference_wav(eff)
+            if auto_path:
+                self.vox_ref_edit.setText(auto_path)
+            else:
+                self.vox_ref_edit.setText("")
+                self.vox_ref_edit.setPlaceholderText("No dataset clips found — pick a custom .wav or set Dataset Folder on Step 2")
+
     def _open_file(self, path: Optional[Path]) -> None:
         if path and path.exists():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.resolve())))
@@ -898,6 +1010,7 @@ class TestLoRAPage(QWidget):
         raw_lora = self.lora_path_edit.text().strip()
         if raw_lora and eff["modality"] in (Modality.TEXT.value, Modality.VOICE.value):
             raw_lora = str(resolve_peft_adapter_dir(raw_lora))
+        ref_wav_path = self._resolve_vox_reference_wav(eff)
         return InferenceRequest(
             modality=str(eff["modality"]),
             model_family=str(eff["model_family"]),
@@ -906,6 +1019,7 @@ class TestLoRAPage(QWidget):
             prompt=self.prompt_edit.text().strip(),
             system_prompt=str(eff.get("system_prompt") or self.config.system_prompt),
             audio_input_path=self.audio_in_edit.text().strip(),
+            reference_wav_path=ref_wav_path,
             lora_strength=self.strength_slider.value() / 100.0,
             compare_base=self.compare_check.isChecked(),
             seed=int(eff.get("seed", self.config.seed)),
@@ -1147,7 +1261,9 @@ class TestLoRAPage(QWidget):
                     dur_l, sr_l = self.lora_waveform.load_wav(self._last_lora_audio)
                     engine = evt.get("engine", "")
                     if engine == "voxcpm2":
-                        emb_note = " • ✓ 48 kHz VoxCPM2 Studio Codec"
+                        ref_used = str(evt.get("reference_audio") or "").strip()
+                        ref_part = f" • Ref: {Path(ref_used).name}" if ref_used else " • Standalone LoRA"
+                        emb_note = f" • ✓ 48 kHz VoxCPM2 Studio Codec{ref_part}"
                     elif engine == "orpheus_3b":
                         emb_note = " • ✓ 24 kHz SNAC Studio Codec"
                     elif has_emb:

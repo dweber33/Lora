@@ -364,8 +364,16 @@ class TrainPage(QWidget):
             self.config.dataset_dir,
             target_sample_rate=self.config.sample_rate,
             max_audio_seconds=self.config.max_audio_seconds,
+            model_family=self.config.model_family,
+            expressive_tag_filter=self.config.voice_expressive_tag_filter,
+            min_sample_rate=self.config.voice_min_sample_rate,
+            excluded_categories=self.config.voice_excluded_categories,
+            excluded_clips=self.config.voice_excluded_clips,
         )
-        return ds.clip_count, f"{ds.clip_count} audio clip(s)"
+        if ds.clip_count > ds.active_clip_count:
+            excl = ds.clip_count - ds.active_clip_count
+            return ds.active_clip_count, f"{ds.active_clip_count}/{ds.clip_count} audio clip(s) ({excl} filtered)"
+        return ds.active_clip_count, f"{ds.active_clip_count} audio clip(s)"
 
     def refresh_preflight(self) -> None:
         self.dry_run_check.blockSignals(True)

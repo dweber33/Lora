@@ -34,6 +34,7 @@ class InferenceRequest:
     prompt: str = ""
     system_prompt: str = "You are a helpful, clear, and concise assistant."
     audio_input_path: str = ""
+    reference_wav_path: str = ""
     lora_strength: float = 0.85
     compare_base: bool = True
     seed: int = 42
@@ -125,6 +126,8 @@ def resolve_lora_run_metadata(lora_path: str | Path) -> Dict[str, Any] | None:
                 "system_prompt": str(raw.get("system_prompt", "")),
                 "trigger_word": str(raw.get("trigger_word", "")),
                 "speaker_name": str(raw.get("speaker_name", "")),
+                "dataset_dir": str(raw.get("dataset_dir", "")),
+                "voice_excluded_clips": list(raw.get("voice_excluded_clips") or []),
                 "whisper_language": str(raw.get("whisper_language", "en")),
                 "seed": int(raw.get("seed", 42)),
             }
@@ -207,7 +210,15 @@ def _run_dry_inference(req: InferenceRequest) -> int:
         base_wav = out_dir / "speech_base.wav"
         _write_dry_run_wav(base_wav, freq_hz=330.0, sr=sr)
         base_wav_str = str(base_wav)
-    emit_event("infer_result", modality="voice_tts", lora_audio=str(lora_wav), base_audio=base_wav_str, sample_rate=sr, engine=engine)
+    emit_event(
+        "infer_result",
+        modality="voice_tts",
+        lora_audio=str(lora_wav),
+        base_audio=base_wav_str,
+        sample_rate=sr,
+        engine=engine,
+        reference_audio=req.reference_wav_path if (engine == "voxcpm2" and req.reference_wav_path) else "",
+    )
     return 0
 
 
@@ -464,6 +475,8 @@ def run_inference(req: InferenceRequest) -> int:
             )
             sr_out = int(getattr(vox_model.tts_model, "sample_rate", VOXCPM2_OUTPUT_SAMPLE_RATE))
             text_to_speak = req.prompt.strip() or "Hello! This is a quick test of my custom 48 kHz VoxCPM2 voice."
+            ref_wav = req.reference_wav_path.strip()
+            ref_wav_arg = ref_wav if (ref_wav and Path(ref_wav).is_file()) else None
 
             base_wav_str = ""
             if req.compare_base:
@@ -479,17 +492,21 @@ def run_inference(req: InferenceRequest) -> int:
                 sf.write(str(bp), wav_b, sr_out)
                 base_wav_str = str(bp)
 
+            ref_stage_note = f" + ref '{Path(ref_wav_arg).name}'" if ref_wav_arg else ""
             emit_event(
                 "stage",
-                stage=f"Synthesizing your 48 kHz VoxCPM2 Voice LoRA (strength {req.lora_strength:.2f})...",
+                stage=f"Synthesizing your 48 kHz VoxCPM2 Voice LoRA (strength {req.lora_strength:.2f}{ref_stage_note})...",
             )
             set_voxcpm_lora_strength(vox_model.tts_model, req.lora_strength)
             _reseed_torch(req.seed)
-            wav_l = vox_model.generate(
-                text=text_to_speak,
-                cfg_value=2.0,
-                inference_timesteps=10,
-            )
+            gen_kwargs: Dict[str, Any] = {
+                "text": text_to_speak,
+                "cfg_value": 2.0,
+                "inference_timesteps": 10,
+            }
+            if ref_wav_arg:
+                gen_kwargs["reference_wav_path"] = ref_wav_arg
+            wav_l = vox_model.generate(**gen_kwargs)
             lp = out_dir / "speech_with_lora.wav"
             sf.write(str(lp), wav_l, sr_out)
             emit_event(
@@ -500,6 +517,7 @@ def run_inference(req: InferenceRequest) -> int:
                 has_speaker_embedding=False,
                 sample_rate=sr_out,
                 engine="voxcpm2",
+                reference_audio=ref_wav_arg or "",
             )
             return 0
 

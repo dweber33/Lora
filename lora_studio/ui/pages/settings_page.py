@@ -180,9 +180,60 @@ class SettingsPage(QWidget):
         self.system_prompt_block = _explained_block("system_prompt", self.system_prompt_edit)
         basics_layout.addWidget(self.system_prompt_block, 0, 0, 1, 2)
 
+        speaker_wrap = QWidget()
+        speaker_wrap.setStyleSheet("background: transparent;")
+        speaker_col = QVBoxLayout(speaker_wrap)
+        speaker_col.setContentsMargins(0, 0, 0, 0)
+        speaker_col.setSpacing(6)
+
         self.speaker_name_edit = QLineEdit()
-        self.speaker_name_edit.textChanged.connect(self._write_back)
-        self.speaker_block = _explained_block("speaker_name", self.speaker_name_edit)
+        self.speaker_name_edit.textChanged.connect(self._on_speaker_name_text_changed)
+        speaker_col.addWidget(self.speaker_name_edit)
+
+        # Orpheus 3B Base Speaker Anchor quick-pick helper
+        self.orpheus_anchor_widget = QWidget()
+        self.orpheus_anchor_widget.setStyleSheet("background: transparent;")
+        oa_col = QVBoxLayout(self.orpheus_anchor_widget)
+        oa_col.setContentsMargins(0, 0, 0, 0)
+        oa_col.setSpacing(4)
+
+        oa_row = QHBoxLayout()
+        oa_row.setContentsMargins(0, 0, 0, 0)
+        oa_row.setSpacing(8)
+        oa_lbl = QLabel("Orpheus Base Speaker Anchor:")
+        oa_lbl.setStyleSheet("font-size: 12px; font-weight: 600; color: #93C5FD; background: transparent;")
+        oa_row.addWidget(oa_lbl)
+
+        self.orpheus_anchor_combo = QComboBox()
+        self._orpheus_anchor_voices = (
+            ("Custom name (type above)", ""),
+            ("Male — dan (built-in Orpheus anchor)", "dan"),
+            ("Male — leo (built-in Orpheus anchor)", "leo"),
+            ("Male — zac (built-in Orpheus anchor)", "zac"),
+            ("Female — tara (built-in Orpheus anchor)", "tara"),
+            ("Female — leah (built-in Orpheus anchor)", "leah"),
+            ("Female — jess (built-in Orpheus anchor)", "jess"),
+            ("Female — mia (built-in Orpheus anchor)", "mia"),
+            ("Female — zoe (built-in Orpheus anchor)", "zoe"),
+        )
+        for lbl, val in self._orpheus_anchor_voices:
+            self.orpheus_anchor_combo.addItem(lbl, val)
+        self.orpheus_anchor_combo.currentIndexChanged.connect(self._on_orpheus_anchor_selected)
+        oa_row.addWidget(self.orpheus_anchor_combo, 1)
+        oa_col.addLayout(oa_row)
+
+        oa_note = QLabel(
+            "Tip: Anchoring to a matching built-in Orpheus voice (e.g. 'dan', 'leo', or 'zac' for a male voice; "
+            "'tara' or 'leah' for a female voice) before training avoids fighting Orpheus's female-leaning default prior."
+        )
+        oa_note.setWordWrap(True)
+        oa_note.setStyleSheet("font-size: 11px; color: #94A3B8; background: transparent;")
+        oa_col.addWidget(oa_note)
+
+        self.orpheus_anchor_widget.setVisible(False)
+        speaker_col.addWidget(self.orpheus_anchor_widget)
+
+        self.speaker_block = _explained_block("speaker_name", speaker_wrap)
         basics_layout.addWidget(self.speaker_block, 0, 0, 1, 2)
 
         # Base model row with local checkpoint picker
@@ -753,6 +804,7 @@ class SettingsPage(QWidget):
             self.sample_prompts_block.setVisible(is_img and family != ModelFamily.FLUX)
             self.system_prompt_block.setVisible(is_txt)
             self.speaker_block.setVisible(is_voice)
+            self.orpheus_anchor_widget.setVisible(family == ModelFamily.ORPHEUS_3B)
             self.max_audio_spin.setMaximum(30 if is_whisper else 60)
 
             self.resolution_block.setVisible(is_img)
@@ -766,6 +818,7 @@ class SettingsPage(QWidget):
             self.trigger_word_edit.setText(self.config.trigger_word)
             self.system_prompt_edit.setText(self.config.system_prompt)
             self.speaker_name_edit.setText(self.config.speaker_name)
+            self._sync_orpheus_anchor_combo(self.config.speaker_name)
             self.base_model_edit.setText(self.config.base_model)
             self.output_dir_edit.setText(self.config.output_dir)
             joined_prompts = "\n".join(self.config.sample_prompts)
@@ -802,6 +855,27 @@ class SettingsPage(QWidget):
             self._refresh_hf_status_hint()
         finally:
             self._syncing = False
+
+    def _sync_orpheus_anchor_combo(self, speaker_name: str) -> None:
+        if not hasattr(self, "orpheus_anchor_combo"):
+            return
+        low = (speaker_name or "").strip().lower()
+        idx = self.orpheus_anchor_combo.findData(low)
+        self.orpheus_anchor_combo.blockSignals(True)
+        self.orpheus_anchor_combo.setCurrentIndex(idx if idx > 0 else 0)
+        self.orpheus_anchor_combo.blockSignals(False)
+
+    def _on_speaker_name_text_changed(self, text: str) -> None:
+        if not self._syncing:
+            self._sync_orpheus_anchor_combo(text)
+            self._write_back()
+
+    def _on_orpheus_anchor_selected(self, idx: int) -> None:
+        if self._syncing or idx < 0:
+            return
+        anchor = str(self.orpheus_anchor_combo.itemData(idx) or "").strip()
+        if anchor and self.speaker_name_edit.text().strip() != anchor:
+            self.speaker_name_edit.setText(anchor)
 
     def _update_preset_summary(self) -> None:
         mod_spec = get_modality_spec(self.config.get_modality())

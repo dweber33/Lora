@@ -255,6 +255,29 @@ def generate_lab_notebook(
     badge_color = {"ok": "#10B981", "warn": "#F59E0B", "info": "#3B82F6"}.get(advice["status"], "#3B82F6")
     title_str = f"{config.project_name or 'LoRA Run'} — Training Lab Notebook"
 
+    voice_filter_html = ""
+    voice_filter_md = ""
+    if config.get_modality() == Modality.VOICE:
+        vf = summary.get("voice_filter_summary") if isinstance(summary.get("voice_filter_summary"), dict) else None
+        if vf and vf.get("summary_text"):
+            vf_text = str(vf["summary_text"])
+        else:
+            from lora_studio.core.voice_dataset import resolve_expressive_tag_policy
+
+            _eff_act, _auto_lbl, _reason = resolve_expressive_tag_policy(
+                config.model_family,
+                config.voice_expressive_tag_filter,
+            )
+            sr_txt = f"≥ {config.voice_min_sample_rate // 1000} kHz" if config.voice_min_sample_rate else "All rates"
+            vf_text = (
+                f"Expressive tags: {config.voice_expressive_tag_filter} ({_eff_act}) • "
+                f"Min Sample Rate: {sr_txt} • "
+                f"Excluded categories: {len(config.voice_excluded_categories)} • "
+                f"Manually excluded clips: {len(config.voice_excluded_clips)}"
+            )
+        voice_filter_html = f"      <tr><th>Voice Dataset Filters</th><td>{html.escape(vf_text)}</td></tr>\n"
+        voice_filter_md = f"- **Voice Dataset Filters:** {vf_text}\n"
+
     html_doc = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -305,7 +328,7 @@ def generate_lab_notebook(
     <table>
       <tr><th>Base Model</th><td>{html.escape(config.base_model)}</td></tr>
       <tr><th>Dataset Split</th><td>{items} training item(s){f' • {val_items} held-out validation item(s)' if val_items else ' (too small for hold-out split)'}</td></tr>
-      <tr><th>LoRA Anatomy</th><td>{html.escape(anatomy.takeaway)}</td></tr>
+{voice_filter_html}      <tr><th>LoRA Anatomy</th><td>{html.escape(anatomy.takeaway)}</td></tr>
       <tr><th>Schedule &amp; Pace</th><td>LR {config.learning_rate:.1e} ({html.escape(config.lr_scheduler)}), {config.epochs} epochs, {total_steps} steps, batch {config.batch_size} × accum {config.gradient_accumulation_steps}</td></tr>
       <tr><th>Memory &amp; Precision</th><td>{config.mixed_precision.upper()} • 4-Bit QLoRA: {'ON' if config.use_4bit_qlora else 'OFF'} • Grad Checkpointing: {'ON' if config.gradient_checkpointing else 'OFF'} • Peak VRAM: {html.escape(peak_vram_txt)}</td></tr>
       <tr><th>Gradient Stability</th><td>{html.escape(grad_summary)}</td></tr>
@@ -344,6 +367,7 @@ def generate_lab_notebook(
         f"- **Model & Preset:** `{model_spec.short_name}` (`{config.base_model}`) — {preset_spec.name}\n"
         f"- **Dataset:** {items} training item(s)"
         + (f", {val_items} held-out validation item(s)\n" if val_items else "\n")
+        + voice_filter_md
         + f"- **LoRA Anatomy:** {anatomy.takeaway}\n"
         f"- **VRAM:** {peak_vram_txt}\n"
         f"- **Gradient Stability:** {grad_summary}\n"

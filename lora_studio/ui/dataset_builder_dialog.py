@@ -1855,6 +1855,19 @@ class DatasetBuilderDialog(QDialog):
             "border-radius: 9px; padding: 2px 10px; font-size: 11px; font-weight: 700;"
         )
         tp_top.addWidget(self.tp_category_badge)
+
+        self.tp_orpheus_tag_badge = QLabel("✨ Orpheus Expressive Tag")
+        self.tp_orpheus_tag_badge.setStyleSheet(
+            "background-color: rgba(16, 185, 129, 36); color: #A7F3D0; border: 1px solid #10B981; "
+            "border-radius: 9px; padding: 2px 10px; font-size: 11px; font-weight: 700;"
+        )
+        self.tp_orpheus_tag_badge.setToolTip(
+            "Orpheus Expressive Tag — This script line contains a non-verbal vocal tag (<gasp>, <laugh>, <sigh>, etc.).\n"
+            "Used automatically by Orpheus 3B, and automatically skipped by VoxCPM2, SpeechT5, and Whisper "
+            "unless manually included in Step 2's Dataset Filter Bar."
+        )
+        self.tp_orpheus_tag_badge.setVisible(False)
+        tp_top.addWidget(self.tp_orpheus_tag_badge)
         tp_top.addStretch()
 
         self.v_phonetic_check = QCheckBox("Show Phonetic Helper")
@@ -3874,8 +3887,14 @@ class DatasetBuilderDialog(QDialog):
             else:
                 sr_note = "Mono 16-bit PCM WAV at mic's native rate"
         self.tp_filename_lbl.setText(f"Clip: {draft.line.clip_filename}   •   {sr_note} (auto-saved with .txt & metadata.csv)")
+        from lora_studio.core.voice_dataset import has_inline_expressive_tags
+
+        has_nonverbal_tag = has_inline_expressive_tags(draft.line.text)
+        if hasattr(self, "tp_orpheus_tag_badge"):
+            self.tp_orpheus_tag_badge.setVisible(has_nonverbal_tag)
+
         cue = (draft.line.delivery_cue or "").strip() or "Podcast Anchor — warm & engaged"
-        if draft.line.category_key == "orpheus_tags" or any(tag in draft.line.text for tag in ("<chuckle>", "<laugh>", "<sigh>", "<gasp>")):
+        if draft.line.category_key == "orpheus_tags" or has_nonverbal_tag:
             self.tp_cue_badge.setStyleSheet(
                 "background-color: rgba(16, 185, 129, 34); color: #A7F3D0; border: 1px solid #10B981; "
                 "border-radius: 8px; padding: 6px 12px; font-size: 12px; font-weight: 700;"

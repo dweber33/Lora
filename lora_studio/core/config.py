@@ -265,6 +265,11 @@ class TrainingConfig:
     sample_rate: int = 16000
     max_audio_seconds: int = 15
     whisper_language: str = "en"
+    # Non-destructive Voice Dataset filters ("Record Once, Adapt per Model")
+    voice_expressive_tag_filter: str = "auto"  # "auto" | "include" | "exclude"
+    voice_min_sample_rate: int = 0  # 0 = All, 24000 = >=24kHz, 48000 = 48kHz only
+    voice_excluded_categories: List[str] = field(default_factory=list)
+    voice_excluded_clips: List[str] = field(default_factory=list)
     lora_rank: int = 8
     lora_alpha: int = 8
     learning_rate: float = 8e-5
@@ -348,6 +353,13 @@ class TrainingConfig:
         self.mixed_precision = hp.mixed_precision
         self.gradient_checkpointing = hp.gradient_checkpointing
         self.save_every_n_epochs = hp.save_every_n_epochs
+
+    def reset_voice_filters(self) -> None:
+        """Reset all non-destructive voice dataset filters back to model-aware defaults."""
+        self.voice_expressive_tag_filter = "auto"
+        self.voice_min_sample_rate = 0
+        self.voice_excluded_categories = []
+        self.voice_excluded_clips = []
 
     def get_modality(self) -> Modality:
         return Modality(self.modality)
