@@ -29,7 +29,7 @@ from lora_studio.core.phonetics import (
 )
 from lora_studio.core.presets import Modality, ModelFamily, QualityPreset
 from lora_studio.core.text_dataset import TextExample
-from lora_studio.core.voice_dataset import has_inline_expressive_tags, write_transcript
+from lora_studio.core.voice_dataset import INLINE_EXPRESSIVE_TAG_RE, has_inline_expressive_tags, write_transcript
 from lora_studio.core.voice_script_easy import generate_easy_pack_raw_entries
 from lora_studio.core.voice_script_packs import (
     BASE_CATEGORY_DELIVERY_CUES,
@@ -2486,6 +2486,73 @@ def trim_unrecorded_voice_drafts(
     return (kept, hidden)
 
 
+def replace_unrecorded_tagged_voice_drafts(
+    drafts: Sequence[VoiceClipDraft],
+    *,
+    tier: VoiceDatasetTier | str = VoiceDatasetTier.PRO,
+    script_pack_id: VoiceScriptPack | str = VoiceScriptPack.CLASSIC,
+    custom_terms: Optional[Sequence[str]] = None,
+    filename_prefix: str = "clip",
+    write_disk: bool = False,
+) -> List[VoiceClipDraft]:
+    """Replace inline `<tag>` lines on UNRECORDED drafts with clean tag-free lines when expressive tags are OFF.
+
+    Guarantees:
+      - NEVER alters any recorded clip (`d.recorded` or `d.wav_path.is_file()`).
+      - Preserves each unrecorded draft's exact `index`, `clip_filename`, and `wav_path`.
+      - When `write_disk=True`, updates the unrecorded `.txt` on disk to match (never touching recorded `.txt` files).
+    """
+    out = list(drafts)
+    tagged_positions = [
+        i
+        for i, d in enumerate(out)
+        if not d.recorded and not d.wav_path.is_file() and has_inline_expressive_tags(d.line.text)
+    ]
+    if not tagged_positions:
+        return out
+
+    excl_texts = [d.line.text for d in out if d.line.text.strip()]
+    t_enum = VoiceDatasetTier(tier) if isinstance(tier, str) else tier
+    # Use PRO pool if needed so replacements always find plenty of clean non-tagged lines
+    gen_tier = VoiceDatasetTier.PRO if t_enum == VoiceDatasetTier.BASE else t_enum
+    replacements = generate_tiered_voice_script(
+        gen_tier,
+        num_lines=len(tagged_positions),
+        custom_terms=list(custom_terms) if custom_terms else None,
+        filename_prefix=filename_prefix,
+        exclude_texts=excl_texts,
+        script_pack_id=script_pack_id,
+        include_expressive_tags=False,
+    )
+
+    for rep_idx, pos in enumerate(tagged_positions):
+        old_d = out[pos]
+        if rep_idx < len(replacements) and not has_inline_expressive_tags(replacements[rep_idx].text):
+            rep = replacements[rep_idx]
+            new_line = VoiceScriptLine(
+                index=old_d.line.index,
+                clip_filename=old_d.line.clip_filename,
+                category_key=rep.category_key,
+                category_label=rep.category_label,
+                text=rep.text,
+                delivery_cue=rep.delivery_cue,
+            )
+        else:
+            cleaned = re.sub(r"\s{2,}", " ", INLINE_EXPRESSIVE_TAG_RE.sub("", old_d.line.text)).strip()
+            new_line = VoiceScriptLine(
+                index=old_d.line.index,
+                clip_filename=old_d.line.clip_filename,
+                category_key=old_d.line.category_key,
+                category_label=old_d.line.category_label,
+                text=cleaned,
+                delivery_cue=old_d.line.delivery_cue,
+            )
+        out[pos] = VoiceClipDraft(line=new_line, wav_path=old_d.wav_path)
+        if write_disk and not old_d.wav_path.is_file():
+            write_transcript(old_d.wav_path, new_line.text)
+    return out
+
+
 def upgrade_voice_workspace_tier(
     output_dir: Path,
     target_tier: VoiceDatasetTier | str,
@@ -2599,6 +2666,17 @@ def upgrade_voice_workspace_tier(
         if m_pre:
             detected_prefix = m_pre.group(1)
 
+    # If expressive tags are OFF, clean any UNRECORDED base drafts that still carry <gasp>/<laugh>/<sigh> tags
+    if not eff_tags and base_drafts:
+        base_drafts = replace_unrecorded_tagged_voice_drafts(
+            base_drafts,
+            tier=t_enum,
+            script_pack_id=eff_pack,
+            custom_terms=custom_terms,
+            filename_prefix=detected_prefix,
+            write_disk=True,
+        )
+
     existing_indices: List[int] = [d.line.index for d in base_drafts]
     for d in base_drafts:
         m_num = re.search(r"(\d+)\.wav$", d.line.clip_filename, re.IGNORECASE)
@@ -2632,13 +2710,18 @@ def upgrade_voice_workspace_tier(
             existing_fnames.add(fname.lower())
 
             # If an earlier higher-tier build already created this unrecorded .txt on disk,
-            # reuse its exact text so switching Pro -> Base -> Pro is 100% lossless and consistent!
+            # reuse its exact text so switching Pro -> Base -> Pro is 100% lossless and consistent —
+            # EXCEPT when expressive tags are OFF and that unrecorded .txt contains an inline <tag>!
             eff_text = ln.text
             txt_path = (output_dir / fname).with_suffix(".txt")
             if txt_path.is_file():
                 try:
                     disk_txt = txt_path.read_text(encoding="utf-8").strip()
-                    if disk_txt and disk_txt.lower() not in existing_texts_lower:
+                    if (
+                        disk_txt
+                        and disk_txt.lower() not in existing_texts_lower
+                        and (eff_tags or not has_inline_expressive_tags(disk_txt))
+                    ):
                         eff_text = disk_txt
                 except Exception:
                     pass

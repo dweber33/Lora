@@ -503,3 +503,121 @@ def test_step2_dataset_page_multi_folder_panel_and_toggling(tmp_path: Path):
 
     page.close()
     app.processEvents()
+
+
+def test_expanding_folder_with_stale_unrecorded_tagged_txt_strips_tags_when_disabled_and_protects_recorded(tmp_path: Path):
+    """Unchecking 'Include expressive cue tags' must never reuse stale unrecorded <sigh>/<gasp> .txt files on disk."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    from lora_studio.core.dataset_builder import VoiceScriptLine, upgrade_voice_workspace_tier
+    from lora_studio.ui.dataset_builder_dialog import DatasetBuilderDialog
+
+    app = QApplication.instance() or QApplication([])
+
+    ws = tmp_path / "TagCleanWS"
+    ws.mkdir()
+
+    # Existing 4-clip session:
+    # - Clips 1 & 2 are RECORDED (clip 2 has <laugh>, MUST stay 100% untouched!)
+    # - Clips 3 & 4 are UNRECORDED (clip 4 has <sigh> in base_drafts -> must be replaced when tags OFF!)
+    # - Stale pre-written unrecorded files clip 5 & 6 exist on disk with <sigh> and <gasp> (no .wav!)
+    initial_lines = [
+        VoiceScriptLine(1, "dan_001.wav", "podcast_anchor", "Anchor", "Recorded clean line one.", "Warm"),
+        VoiceScriptLine(2, "dan_002.wav", "orpheus_tags", "Tags", "Recorded <laugh> line two stays locked!", "Laugh"),
+        VoiceScriptLine(3, "dan_003.wav", "podcast_anchor", "Anchor", "Unrecorded clean line three.", "Warm"),
+        VoiceScriptLine(4, "dan_004.wav", "orpheus_tags", "Tags", "Unrecorded <sigh> line four should be replaced.", "Sigh"),
+    ]
+    drafts = build_voice_clip_drafts(ws, initial_lines)
+    for ln in initial_lines:
+        (ws / ln.clip_filename).with_suffix(".txt").write_text(ln.text, encoding="utf-8")
+    _write_wav(ws / "dan_001.wav", seconds=2.0, sr=48000)
+    _write_wav(ws / "dan_002.wav", seconds=2.0, sr=48000)
+    drafts[0].recorded = True
+    drafts[1].recorded = True
+
+    # Pre-written stale unrecorded .txt files for slots 5 & 6 containing <sigh> and <gasp>
+    (ws / "dan_005.txt").write_text("Stale unrecorded <sigh> line five on disk.", encoding="utf-8")
+    (ws / "dan_006.txt").write_text("Stale unrecorded <gasp> line six on disk.", encoding="utf-8")
+
+    save_voice_session(
+        ws,
+        blueprint_id="voice_tts",
+        speaker_name="dan",
+        custom_terms=[],
+        drafts=drafts,
+        current_index=2,
+        dataset_tier=VoiceDatasetTier.BASE,
+        script_pack_id=VoiceScriptPack.CLASSIC,
+        include_expressive_tags=True,
+    )
+
+    # 1. GUI preview + build test: open on ws, toggle expressive tags OFF, expand to 10 clips -> 0 tags on any unrecorded slot!
+    dlg = DatasetBuilderDialog(
+        Modality.VOICE,
+        current_model=ModelFamily.VOXCPM2,
+        project_name="dan",
+        initial_dataset_dir=ws,
+    )
+    assert dlg._voice_include_expressive_tags is True
+    dlg.voice_expressive_tags_check.setChecked(False)
+    dlg.set_voice_clip_target(10)
+    assert len(dlg._voice_drafts) == 10
+    # Recorded clip 2 MUST keep its <laugh> transcript untouched!
+    assert dlg._voice_drafts[1].recorded is True
+    assert dlg._voice_drafts[1].line.text == "Recorded <laugh> line two stays locked!"
+    # Every UNRECORDED clip (including slot 4, 5, 6..10) MUST have ZERO inline <tag> markers!
+    unrec_preview = [d for d in dlg._voice_drafts if not d.recorded]
+    assert len(unrec_preview) == 8
+    assert not any(has_inline_expressive_tags(d.line.text) for d in unrec_preview)
+
+    # Also build/update workspace from GUI -> overwrites stale unrecorded .txt files 4, 5, 6 cleanly on disk!
+    dlg._run_voice_workspace_build()
+    assert (ws / "dan_002.txt").read_text(encoding="utf-8").strip() == "Recorded <laugh> line two stays locked!"
+    for d in dlg._voice_drafts:
+        if not d.recorded:
+            disk_txt = d.wav_path.with_suffix(".txt").read_text(encoding="utf-8").strip()
+            assert not has_inline_expressive_tags(disk_txt), f"Tagged unrecorded .txt on disk: {d.line.clip_filename}: {disk_txt}"
+    dlg.close()
+    app.processEvents()
+
+    # 2. Core upgrade_voice_workspace_tier disk test on a separate folder with stale unrecorded <sigh>/<gasp> .txt files:
+    ws2 = tmp_path / "TagCleanWS_Core"
+    ws2.mkdir()
+    drafts2 = build_voice_clip_drafts(ws2, initial_lines)
+    for ln in initial_lines:
+        (ws2 / ln.clip_filename).with_suffix(".txt").write_text(ln.text, encoding="utf-8")
+    _write_wav(ws2 / "dan_001.wav", seconds=2.0, sr=48000)
+    _write_wav(ws2 / "dan_002.wav", seconds=2.0, sr=48000)
+    drafts2[0].recorded = True
+    drafts2[1].recorded = True
+    (ws2 / "dan_005.txt").write_text("Stale unrecorded <sigh> line five on disk.", encoding="utf-8")
+    (ws2 / "dan_006.txt").write_text("Stale unrecorded <gasp> line six on disk.", encoding="utf-8")
+    save_voice_session(
+        ws2,
+        blueprint_id="voice_tts",
+        speaker_name="dan",
+        custom_terms=[],
+        drafts=drafts2,
+        current_index=2,
+        dataset_tier=VoiceDatasetTier.BASE,
+        script_pack_id=VoiceScriptPack.CLASSIC,
+        include_expressive_tags=True,
+    )
+
+    combined, added = upgrade_voice_workspace_tier(
+        ws2,
+        VoiceDatasetTier.MEDIUM,
+        target_total_lines=10,
+        speaker_name="dan",
+        script_pack_id=VoiceScriptPack.CLASSIC,
+        include_expressive_tags=False,
+    )
+    assert added == 6
+    assert len(combined) == 10
+    assert (ws2 / "dan_002.txt").read_text(encoding="utf-8").strip() == "Recorded <laugh> line two stays locked!"
+    for d in combined:
+        if not d.recorded:
+            assert not has_inline_expressive_tags(d.line.text), f"Tagged unrecorded draft: {d.line.clip_filename}: {d.line.text}"
+            disk_txt = d.wav_path.with_suffix(".txt").read_text(encoding="utf-8").strip()
+            assert not has_inline_expressive_tags(disk_txt), f"Tagged unrecorded .txt on disk: {d.line.clip_filename}: {disk_txt}"

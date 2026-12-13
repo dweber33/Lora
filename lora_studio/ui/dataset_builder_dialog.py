@@ -100,6 +100,7 @@ from lora_studio.core.dataset_builder import (
     mono_floats_to_pcm16_bytes,
     pcm_bytes_to_mono_floats,
     prepare_image_dataset_from_drafts,
+    replace_unrecorded_tagged_voice_drafts,
     resample_mono_floats,
     save_image_builder_session,
     save_recorded_wav,
@@ -129,6 +130,7 @@ from lora_studio.core.presets import (
     get_preset_spec,
 )
 from lora_studio.core.text_dataset import TextExample, save_text_dataset
+from lora_studio.core.voice_dataset import has_inline_expressive_tags
 from lora_studio.ui.mic_guide_dialog import (
     MicGuideDialog,
     MicHardwareProfile,
@@ -3643,6 +3645,15 @@ class DatasetBuilderDialog(QDialog):
             hidden_unrec = 0
             if desired_total < len(base_drafts):
                 kept_drafts, hidden_unrec = trim_unrecorded_voice_drafts(base_drafts, desired_total)
+                if not self._voice_include_expressive_tags:
+                    kept_drafts = replace_unrecorded_tagged_voice_drafts(
+                        kept_drafts,
+                        tier=self._voice_tier,
+                        script_pack_id=self._voice_script_pack,
+                        custom_terms=terms,
+                        filename_prefix=prefix,
+                        write_disk=False,
+                    )
                 self._voice_drafts = kept_drafts
                 self._voice_categorized_lines = [d.line for d in self._voice_drafts]
                 self._voice_script_lines = [d.line.text for d in self._voice_drafts]
@@ -3668,6 +3679,15 @@ class DatasetBuilderDialog(QDialog):
                     m_pre = re.match(r"^(.+?)_\d+\.wav$", base_drafts[0].line.clip_filename, re.IGNORECASE)
                     if m_pre:
                         det_prefix = m_pre.group(1)
+                if not self._voice_include_expressive_tags and base_drafts:
+                    base_drafts = replace_unrecorded_tagged_voice_drafts(
+                        base_drafts,
+                        tier=self._voice_tier,
+                        script_pack_id=self._voice_script_pack,
+                        custom_terms=terms,
+                        filename_prefix=det_prefix,
+                        write_disk=False,
+                    )
                 max_idx = max((d.line.index for d in base_drafts), default=0)
                 excl = [d.line.text for d in base_drafts if d.line.text.strip()]
                 excl_lower = {t.strip().lower() for t in excl}
@@ -3690,7 +3710,11 @@ class DatasetBuilderDialog(QDialog):
                         if txt_p.is_file():
                             try:
                                 disk_txt = txt_p.read_text(encoding="utf-8").strip()
-                                if disk_txt and disk_txt.lower() not in excl_lower:
+                                if (
+                                    disk_txt
+                                    and disk_txt.lower() not in excl_lower
+                                    and (self._voice_include_expressive_tags or not has_inline_expressive_tags(disk_txt))
+                                ):
                                     eff_txt = disk_txt
                             except Exception:
                                 pass
