@@ -150,6 +150,7 @@ class TestLoRAPage(QWidget):
         self._received_terminal_event = False
         self._last_lora_audio: Optional[Path] = None
         self._last_base_audio: Optional[Path] = None
+        self._last_lora_standalone_audio: Optional[Path] = None
         self._playing_side: str = ""  # "base" | "lora" | ""
         self._detected_run_meta: Optional[Dict[str, Any]] = None
         self._gpu_busy_checker: Optional[Callable[[], str]] = None
@@ -533,6 +534,43 @@ class TestLoRAPage(QWidget):
         bvl.addLayout(bv_btns)
         bvl.addStretch()
         voice_cards_row.addWidget(base_v_card, 1)
+
+        # Standalone Trained LoRA Card (shown automatically for 3-way VoxCPM2 comparison when ref clip is active)
+        self.standalone_v_card = QFrame()
+        self.standalone_v_card.setObjectName("Card")
+        self.standalone_v_card.setVisible(False)
+        svl = QVBoxLayout(self.standalone_v_card)
+        svl.setContentsMargins(16, 14, 16, 14)
+        svl.setSpacing(10)
+        self.standalone_voice_hdr = QLabel("Trained LoRA Alone (No Ref)")
+        self.standalone_voice_hdr.setObjectName("SectionTitle")
+        svl.addWidget(self.standalone_voice_hdr)
+
+        self.standalone_voice_meta = QLabel("Tests what your trained LoRA learned without any reference clip.")
+        self.standalone_voice_meta.setObjectName("MutedText")
+        self.standalone_voice_meta.setWordWrap(True)
+        svl.addWidget(self.standalone_voice_meta)
+
+        self.standalone_waveform = WaveformPreviewWidget("#A78BFA")
+        svl.addWidget(self.standalone_waveform)
+
+        sv_btns = QHBoxLayout()
+        sv_btns.setSpacing(8)
+        self.play_standalone_btn = QPushButton("▶  Play Standalone")
+        self.play_standalone_btn.setObjectName("PrimaryButton")
+        self.play_standalone_btn.setEnabled(False)
+        self.play_standalone_btn.clicked.connect(lambda: self._toggle_voice_playback("standalone"))
+        sv_btns.addWidget(self.play_standalone_btn)
+
+        self.open_standalone_wav_btn = QPushButton("Open .wav")
+        self.open_standalone_wav_btn.setObjectName("SecondaryButton")
+        self.open_standalone_wav_btn.setEnabled(False)
+        self.open_standalone_wav_btn.clicked.connect(lambda: self._open_file(self._last_lora_standalone_audio))
+        sv_btns.addWidget(self.open_standalone_wav_btn)
+        sv_btns.addStretch()
+        svl.addLayout(sv_btns)
+        svl.addStretch()
+        voice_cards_row.addWidget(self.standalone_v_card, 1)
 
         # Trained Voice Card
         lora_v_card = QFrame()
@@ -983,7 +1021,11 @@ class TestLoRAPage(QWidget):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.resolve())))
 
     def _toggle_voice_playback(self, side: str) -> None:
-        target = self._last_base_audio if side == "base" else self._last_lora_audio
+        target = {
+            "base": self._last_base_audio,
+            "standalone": self._last_lora_standalone_audio,
+            "lora": self._last_lora_audio,
+        }.get(side)
         if self._audio_player.is_playing and self._playing_side == side:
             self._audio_player.stop_playback()
             return
@@ -991,6 +1033,7 @@ class TestLoRAPage(QWidget):
             return
         self._playing_side = side
         self.play_base_btn.setText("■  Stop" if side == "base" else "▶  Play Base Voice")
+        self.play_standalone_btn.setText("■  Stop" if side == "standalone" else "▶  Play Standalone")
         self.play_lora_btn.setText("■  Stop" if side == "lora" else "▶  Play Trained Voice")
         if not self._audio_player.play_wav(target):
             self._on_audio_playback_finished()
@@ -999,6 +1042,7 @@ class TestLoRAPage(QWidget):
     def _on_audio_playback_finished(self) -> None:
         self._playing_side = ""
         self.play_base_btn.setText("▶  Play Base Voice")
+        self.play_standalone_btn.setText("▶  Play Standalone")
         self.play_lora_btn.setText("▶  Play Trained Voice")
 
     def _save_lora_audio_as(self) -> None:
@@ -1255,24 +1299,37 @@ class TestLoRAPage(QWidget):
                 self.out_stack.setCurrentIndex(2)
                 lp = evt.get("lora_audio", "")
                 bp = evt.get("base_audio", "")
+                sp = evt.get("lora_standalone_audio", "")
                 has_emb = evt.get("has_speaker_embedding")
+                ref_used = str(evt.get("reference_audio") or "").strip()
                 self._last_lora_audio = Path(lp) if lp else None
                 self._last_base_audio = Path(bp) if bp else None
+                self._last_lora_standalone_audio = Path(sp) if sp else None
 
                 lora_ok = bool(self._last_lora_audio and self._last_lora_audio.exists())
                 base_ok = bool(self._last_base_audio and self._last_base_audio.exists())
+                standalone_ok = bool(self._last_lora_standalone_audio and self._last_lora_standalone_audio.exists())
 
                 self.play_lora_btn.setEnabled(lora_ok)
                 self.save_lora_wav_btn.setEnabled(lora_ok)
                 self.open_lora_wav_btn.setEnabled(lora_ok)
                 self.play_base_btn.setEnabled(base_ok)
                 self.open_base_wav_btn.setEnabled(base_ok)
+                self.standalone_v_card.setVisible(standalone_ok)
+                self.play_standalone_btn.setEnabled(standalone_ok)
+                self.open_standalone_wav_btn.setEnabled(standalone_ok)
+
+                engine = evt.get("engine", "")
+                if engine == "voxcpm2" and ref_used:
+                    self.base_voice_hdr.setText("Base + Ref (Zero-Shot, No Training)")
+                    self.lora_voice_hdr.setText("Trained LoRA + Ref (Combined)")
+                else:
+                    self.base_voice_hdr.setText("Base Voice (Default)")
+                    self.lora_voice_hdr.setText("Your Trained Voice LoRA")
 
                 if lora_ok:
                     dur_l, sr_l = self.lora_waveform.load_wav(self._last_lora_audio)
-                    engine = evt.get("engine", "")
                     if engine == "voxcpm2":
-                        ref_used = str(evt.get("reference_audio") or "").strip()
                         ref_part = f" • Ref: {Path(ref_used).name}" if ref_used else " • Standalone LoRA"
                         emb_note = f" • ✓ 48 kHz VoxCPM2 Studio Codec{ref_part}"
                     elif engine == "orpheus_3b":
@@ -1285,14 +1342,27 @@ class TestLoRAPage(QWidget):
                 else:
                     self.lora_waveform.clear("No trained voice generated")
 
+                if standalone_ok:
+                    dur_s, sr_s = self.standalone_waveform.load_wav(self._last_lora_standalone_audio)
+                    self.standalone_voice_meta.setText(
+                        f"Ready to play • {dur_s:.1f}s • {sr_s / 1000.0:.1f} kHz mono • Pure LoRA weights (no reference clip)"
+                    )
+                else:
+                    self.standalone_waveform.clear("Standalone clip not generated")
+
                 if base_ok:
                     dur_b, sr_b = self.base_waveform.load_wav(self._last_base_audio)
-                    self.base_voice_meta.setText(f"Ready to play • {dur_b:.1f}s • {sr_b / 1000.0:.1f} kHz mono")
+                    ref_note_b = f" • Same Ref: {Path(ref_used).name}" if (engine == "voxcpm2" and ref_used) else ""
+                    self.base_voice_meta.setText(f"Ready to play • {dur_b:.1f}s • {sr_b / 1000.0:.1f} kHz mono{ref_note_b}")
                 else:
                     self.base_waveform.clear("Base comparison unchecked")
                     self.base_voice_meta.setText("Enable 'Compare Base' above to compare against the Base Voice.")
 
-                self.status_lbl.setText("Done ✓ — Click Play on either card below to listen side-by-side.")
+                self.status_lbl.setText(
+                    "Done ✓ — Compare Base + Ref (zero-shot) vs. Trained Alone vs. Trained + Ref below."
+                    if standalone_ok
+                    else "Done ✓ — Click Play on either card below to listen side-by-side."
+                )
 
     def _on_error(self, proc: QProcess, err) -> None:
         if proc is not self._process:

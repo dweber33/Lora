@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -16,6 +17,7 @@ from lora_studio.core.presets import (
     get_model_spec,
     get_preset_params,
 )
+from lora_studio.core.safe_io import atomic_write_json
 
 
 CONFIG_SCHEMA_VERSION = 1
@@ -248,6 +250,8 @@ class ValidationIssue:
 @dataclass
 class TrainingConfig:
     project_name: str = "my_first_lora"
+    project_id: str = ""
+    project_folder: str = ""
     modality: str = Modality.IMAGE.value
     model_family: str = ModelFamily.SDXL.value
     preset: str = QualityPreset.BEGINNER.value
@@ -306,6 +310,8 @@ class TrainingConfig:
         hp = get_preset_params(model, preset)
         return cls(
             project_name=project_name,
+            project_id=str(uuid.uuid4()),
+            project_folder="",
             modality=model_spec.modality.value,
             model_family=model.value,
             preset=preset.value,
@@ -399,10 +405,19 @@ class TrainingConfig:
     def get_preset(self) -> QualityPreset:
         return QualityPreset(self.preset)
 
+    def ensure_project_id(self) -> str:
+        """Ensure this project has a stable UUID (migrating older configs in place without moving files)."""
+        if not self.project_id.strip():
+            self.project_id = str(uuid.uuid4())
+        return self.project_id
+
     def safe_project_slug(self) -> str:
         return "".join(c if c.isalnum() or c in "-_" else "_" for c in self.project_name.strip()) or "lora_run"
 
     def project_output_path(self) -> Path:
+        if self.project_folder.strip():
+            pf = Path(self.project_folder.strip())
+            return pf if pf.is_absolute() else (Path(self.output_dir) / pf)
         return Path(self.output_dir) / self.safe_project_slug()
 
     def create_run_output_path(self) -> Path:
@@ -417,10 +432,14 @@ class TrainingConfig:
         candidate.mkdir(parents=True, exist_ok=True)
         return candidate
 
-    def estimate_total_steps(self, item_count: int) -> int:
+    def estimate_total_steps(self, item_count: int, *, val_fraction: float = 0.0) -> int:
         if item_count <= 0:
             return 0
-        steps_per_epoch = max(1, math.ceil(item_count / max(1, self.batch_size * self.gradient_accumulation_steps)))
+        eff_items = item_count
+        if val_fraction > 0.0 and item_count >= 5:
+            val_n = max(1, min(int(round(item_count * val_fraction)), item_count - 1))
+            eff_items = max(1, item_count - val_n)
+        steps_per_epoch = max(1, math.ceil(eff_items / max(1, self.batch_size * self.gradient_accumulation_steps)))
         return steps_per_epoch * max(1, self.epochs)
 
     def validate(self, item_count: int | None = None, image_count: int | None = None) -> List[ValidationIssue]:
@@ -698,9 +717,7 @@ class TrainingConfig:
 
     def save_json(self, path: str | Path) -> Path:
         target = Path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
-        return target
+        return atomic_write_json(target, self.to_dict(), indent=2, keep_backup=True)
 
     @classmethod
     def load_json(cls, path: str | Path) -> "TrainingConfig":

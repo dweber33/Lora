@@ -2,6 +2,27 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.24.0] — 2026-12-13
+
+### Added & Fixed (Milestone 1 — Data Safety, Project Identity & VoxCPM2 Accuracy)
+- **Crash-Safe Atomic File I/O (`lora_studio/core/safe_io.py`, `config.py`, `project_state.py`, `dataset_builder.py`):**
+  - All `project.json`, `app_state.json`, `config.json`, `voice_session.json`, `builder_session.json`, and recorded `.wav` files now write through `.tmp` + `fsync` + `os.replace` (keeping a `.bak` snapshot for JSON files) so crashes mid-save can never corrupt project state or recordings.
+- **Autosave, Stable `project_id`, In-Place Rename & Active Project Sidebar Switcher (`project_state.py`, `main_window.py`):**
+  - Added ~1s debounced autosave on `config_changed`, `dataset_changed`, `project_name_changed`, and `preset_applied`, plus automatic flush before `+ New LoRA Project`, opening another project, resuming a session, or closing the app — eliminating silent loss of edits.
+  - Added stable `project_id` (UUID) and `project_folder` anchoring to `project.json` so renaming a project updates `project.json` in place instead of spawning duplicate folders and stranding older runs.
+  - Added an **Active Project** card at the top of the sidebar showing the project name, a **Recent Projects Switcher dropdown** (`app_state.json` `recent_projects` + `+ New LoRA Project` + `Open Project File…`), model & dataset count, live **`Saved ✓` / `Saving…`** pill, and dynamic window title.
+- **Untrained Projects List & Safe "Resume in Builder" (`project_tracker.py`, `projects_page.py`, `main_window.py`):**
+  - `ProjectsPage` now discovers and displays EVERY saved `project.json` (including untrained 0-run draft projects) with 1-click **Open Project**, plus **Try** / **Export** when trained.
+  - Clicking **Resume in Builder** on a recording session now detects which saved project owns that dataset and prompts (**Open owning project & Resume** / **Attach to current** / **Cancel**) instead of silently overwriting an unrelated open project's dataset.
+- **Three VoxCPM2 Quality Fixes (`inference.py`, `test_page.py`, `trainer.py`):**
+  - **Fair 3-Way Step 5 Comparison:** Passes the same `reference_wav_path` to BOTH Base (zero-shot) and Trained VoxCPM2, plus synthesizes a 3rd **Trained LoRA Alone (No Ref)** clip so you can compare zero-shot vs. pure LoRA vs. LoRA + reference side by side.
+  - **Seeded Held-Out Validation:** Wraps `_voice_val_fn` in `torch.random.fork_rng()` with a fixed validation seed so epoch-to-epoch validation losses use identical diffusion noise.
+  - **Capped Warmup (~10%):** Caps `lr_warmup_steps` at `min(requested, max(1, round(0.10 * total_steps)))` so short 60-clip runs don't spend most of training stuck in warmup.
+- **Six Wording Fixes & Step 2 Layout Upgrade (`dataset_builder.py`, `presets.py`, `config.py`, `train_page.py`, `dataset_page.py`):**
+  - Updated `voice_tts` blueprint wording for VoxCPM2 48 kHz / 300 clips / `-18 dBFS RMS` leveling; fixed `Medium (120–349 clips)` label; subtracted the 10% validation split in Step 4's step estimate; scaled Step 4's VoxCPM2 time hint dynamically with active clip count & epochs.
+  - Collapsed Step 2's Voice drop zone once loaded, ensured the `Remove` button in **Included Voice Datasets** is never clipped, expanded the transcript box, and added a built-in **Waveform + ▶ Play Clip** preview directly inside Step 2's clip inspector.
+  - Added regression tests in `tests/test_projects_and_sessions.py` (**124 total tests passing**).
+
 ## [0.23.1] — 2026-12-13
 
 ### Fixed

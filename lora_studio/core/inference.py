@@ -480,17 +480,42 @@ def run_inference(req: InferenceRequest) -> int:
 
             base_wav_str = ""
             if req.compare_base:
-                emit_event("stage", stage="Synthesizing Base VoxCPM2 48 kHz voice (LoRA disabled)...")
+                base_ref_note = f" + ref '{Path(ref_wav_arg).name}' (fair zero-shot)" if ref_wav_arg else ""
+                emit_event(
+                    "stage",
+                    stage=f"Synthesizing Base VoxCPM2 48 kHz voice (LoRA disabled{base_ref_note})...",
+                )
                 set_voxcpm_lora_strength(vox_model.tts_model, 0.0)
                 _reseed_torch(req.seed)
-                wav_b = vox_model.generate(
+                base_gen_kwargs: Dict[str, Any] = {
+                    "text": text_to_speak,
+                    "cfg_value": 2.0,
+                    "inference_timesteps": 10,
+                }
+                if ref_wav_arg:
+                    # Fair comparison: pass the SAME reference clip to Base (zero-shot cloning) and Trained!
+                    base_gen_kwargs["reference_wav_path"] = ref_wav_arg
+                wav_b = vox_model.generate(**base_gen_kwargs)
+                bp = out_dir / "speech_base.wav"
+                sf.write(str(bp), wav_b, sr_out)
+                base_wav_str = str(bp)
+
+            lora_standalone_str = ""
+            if ref_wav_arg:
+                emit_event(
+                    "stage",
+                    stage=f"Synthesizing Trained VoxCPM2 LoRA standalone (strength {req.lora_strength:.2f}, no reference clip)...",
+                )
+                set_voxcpm_lora_strength(vox_model.tts_model, req.lora_strength)
+                _reseed_torch(req.seed)
+                wav_ls = vox_model.generate(
                     text=text_to_speak,
                     cfg_value=2.0,
                     inference_timesteps=10,
                 )
-                bp = out_dir / "speech_base.wav"
-                sf.write(str(bp), wav_b, sr_out)
-                base_wav_str = str(bp)
+                lsp = out_dir / "speech_lora_standalone.wav"
+                sf.write(str(lsp), wav_ls, sr_out)
+                lora_standalone_str = str(lsp)
 
             ref_stage_note = f" + ref '{Path(ref_wav_arg).name}'" if ref_wav_arg else ""
             emit_event(
@@ -514,6 +539,7 @@ def run_inference(req: InferenceRequest) -> int:
                 modality="voice_tts",
                 lora_audio=str(lp),
                 base_audio=base_wav_str,
+                lora_standalone_audio=lora_standalone_str,
                 has_speaker_embedding=False,
                 sample_rate=sr_out,
                 engine="voxcpm2",

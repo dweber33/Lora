@@ -199,14 +199,44 @@ class StorageBreakdown:
 
 
 @dataclass
+class SavedProjectRecord:
+    project_file: Path
+    project_dir: Path
+    project_id: str
+    project_name: str
+    modality: str
+    model_family: str
+    model_short_name: str
+    dataset_dir: str = ""
+    extra_voice_dataset_dirs: List[str] = field(default_factory=list)
+    updated_at: str = ""
+    run_count: int = 0
+    best_loss: Optional[float] = None
+    best_adapter_path: Optional[Path] = None
+    trigger_word: str = ""
+    speaker_name: str = ""
+
+    def all_dataset_dirs(self) -> List[str]:
+        out: List[str] = []
+        for d in [self.dataset_dir, *self.extra_voice_dataset_dirs]:
+            s = str(d or "").strip()
+            if s and s not in out:
+                out.append(s)
+        return out
+
+
+@dataclass
 class DashboardSnapshot:
     runs: List[TrainingRunRecord] = field(default_factory=list)
     sessions: List[DatasetSessionRecord] = field(default_factory=list)
     storage: StorageBreakdown = field(default_factory=StorageBreakdown)
+    projects: List[SavedProjectRecord] = field(default_factory=list)
 
     @property
     def total_projects(self) -> int:
-        return len({r.project_name for r in self.runs})
+        names = {r.project_name for r in self.runs}
+        names.update(p.project_name for p in self.projects if p.project_name)
+        return len(names)
 
     @property
     def total_runs(self) -> int:
@@ -573,19 +603,162 @@ def compute_storage_breakdown(
     )
 
 
+def _parse_project_file(project_file: Path) -> Optional[SavedProjectRecord]:
+    if not project_file.is_file():
+        return None
+    try:
+        raw = json.loads(project_file.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return None
+    except Exception:
+        return None
+    cfg = raw.get("config") if isinstance(raw.get("config"), dict) else raw
+    if not isinstance(cfg, dict):
+        return None
+    mod = str(raw.get("modality") or cfg.get("modality") or Modality.IMAGE.value)
+    mf = str(cfg.get("model_family") or "")
+    try:
+        m_short = get_model_spec(ModelFamily(mf)).short_name
+    except Exception:
+        m_short = mf or "Custom"
+    pname = str(raw.get("project_name") or cfg.get("project_name") or project_file.parent.name).strip()
+    if not pname:
+        pname = project_file.parent.name
+    pid = str(raw.get("project_id") or cfg.get("project_id") or "").strip()
+    updated = str(raw.get("updated_at") or "")
+    if not updated:
+        try:
+            updated = datetime.fromtimestamp(project_file.stat().st_mtime).isoformat(timespec="seconds")
+        except OSError:
+            updated = ""
+    extra_dirs = [str(d) for d in (cfg.get("extra_voice_dataset_dirs") or []) if str(d or "").strip()]
+    return SavedProjectRecord(
+        project_file=project_file,
+        project_dir=project_file.parent,
+        project_id=pid,
+        project_name=pname,
+        modality=mod,
+        model_family=mf,
+        model_short_name=m_short,
+        dataset_dir=str(cfg.get("dataset_dir") or "").strip(),
+        extra_voice_dataset_dirs=extra_dirs,
+        updated_at=updated,
+        trigger_word=str(cfg.get("trigger_word") or "").strip(),
+        speaker_name=str(cfg.get("speaker_name") or "").strip(),
+    )
+
+
+def scan_saved_projects(
+    output_roots: Sequence[Path | str],
+    *,
+    extra_project_files: Sequence[Path | str] = (),
+    runs: Sequence[TrainingRunRecord] = (),
+    max_depth: int = 2,
+) -> List[SavedProjectRecord]:
+    """Discover every saved `project.json` (trained or untrained) across output roots and recent_projects."""
+    seen: set[str] = set()
+    records: List[SavedProjectRecord] = []
+
+    def _add(p: Path) -> None:
+        if not p.is_file():
+            return
+        try:
+            key = str(p.resolve()).lower()
+        except OSError:
+            key = str(p).lower()
+        if key in seen:
+            return
+        seen.add(key)
+        rec = _parse_project_file(p)
+        if rec is not None:
+            records.append(rec)
+
+    for pf in extra_project_files:
+        if pf and str(pf).strip():
+            _add(Path(pf))
+
+    for root in _dedupe_existing_dirs(output_roots):
+        stack: List[tuple[Path, int]] = [(root, 0)]
+        while stack:
+            cur, depth = stack.pop()
+            pf = cur / "project.json"
+            if pf.is_file():
+                _add(pf)
+            if depth >= max_depth:
+                continue
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        if entry.is_dir(follow_symlinks=False) and entry.name not in {"__pycache__", ".git", "samples"}:
+                            if not entry.name.startswith("run_") and not entry.name.startswith("checkpoint-"):
+                                stack.append((Path(entry.path), depth + 1))
+            except OSError:
+                continue
+
+    # Enrich each saved project with run counts & best loss/adapter
+    for rec in records:
+        try:
+            pdir_key = str(rec.project_dir.resolve()).lower()
+        except OSError:
+            pdir_key = str(rec.project_dir).lower()
+        matched_runs: List[TrainingRunRecord] = []
+        for r in runs:
+            try:
+                rpar_key = str(r.run_dir.parent.resolve()).lower()
+            except OSError:
+                rpar_key = str(r.run_dir.parent).lower()
+            if rpar_key == pdir_key or r.project_name == rec.project_name:
+                matched_runs.append(r)
+        rec.run_count = len(matched_runs)
+        losses = [r.final_loss for r in matched_runs if r.final_loss is not None]
+        if losses:
+            rec.best_loss = min(losses)
+        ready = [r for r in matched_runs if r.is_adapter_ready]
+        if ready:
+            best_r = min(ready, key=lambda r: (r.final_loss if r.final_loss is not None else 9999.0))
+            rec.best_adapter_path = best_r.output_file or best_r.run_dir
+
+    records.sort(key=lambda r: r.updated_at, reverse=True)
+    return records
+
+
+def find_owning_project_for_dataset(
+    dataset_path: Path | str,
+    projects: Sequence[SavedProjectRecord],
+) -> Optional[SavedProjectRecord]:
+    """Return the first SavedProjectRecord whose dataset_dir or extra_voice_dataset_dirs matches `dataset_path`."""
+    if not dataset_path or not str(dataset_path).strip():
+        return None
+    try:
+        target_key = str(Path(dataset_path).expanduser().resolve()).lower()
+    except OSError:
+        target_key = str(dataset_path).strip().rstrip("/\\").lower()
+    for proj in projects:
+        for d in proj.all_dataset_dirs():
+            try:
+                d_key = str(Path(d).expanduser().resolve()).lower()
+            except OSError:
+                d_key = str(d).strip().rstrip("/\\").lower()
+            if d_key == target_key:
+                return proj
+    return None
+
+
 def scan_dashboard_snapshot(
     output_roots: Optional[Sequence[Path | str]] = None,
     dataset_roots: Optional[Sequence[Path | str]] = None,
     hf_cache_dir: Optional[Path | str] = None,
+    extra_project_files: Optional[Sequence[Path | str]] = None,
 ) -> DashboardSnapshot:
-    """Gather all training runs, resumable builder sessions, and disk storage stats."""
+    """Gather all saved projects (trained or untrained), training runs, resumable builder sessions, and disk storage stats."""
     out_list: List[Path | str] = list(output_roots) if output_roots is not None else [Path(default_output_dir())]
     ds_list: List[Path | str] = list(dataset_roots) if dataset_roots is not None else [default_datasets_dir()]
 
     runs = scan_training_runs(out_list)
+    projects = scan_saved_projects(out_list, extra_project_files=extra_project_files or (), runs=runs)
     sessions = scan_dataset_sessions(ds_list)
     storage = compute_storage_breakdown(out_list, ds_list, hf_cache_dir=hf_cache_dir)
-    return DashboardSnapshot(runs=runs, sessions=sessions, storage=storage)
+    return DashboardSnapshot(runs=runs, sessions=sessions, storage=storage, projects=projects)
 
 
 def delete_training_run(run_dir: Path) -> bool:

@@ -46,6 +46,17 @@ def _make_sine(freq_hz: float, dur_sec: float, sr: int = 16000, amp: float = 0.2
     return [amp * math.sin(2.0 * math.pi * freq_hz * i / float(sr)) for i in range(n)]
 
 
+def _write_wav(path: Path, seconds: float = 1.2, sr: int = 16000) -> Path:
+    save_recorded_wav(
+        _make_sine(440.0, seconds, sr=sr, amp=0.25),
+        sr,
+        path,
+        auto_trim_silence=False,
+        normalize_audio=False,
+    )
+    return path
+
+
 def _make_sharp_photo(size: tuple[int, int] = (900, 900), rgb: tuple[int, int, int] = (50, 80, 120)) -> Image.Image:
     im = Image.new("RGB", size, color=(155, 165, 175))
     draw = ImageDraw.Draw(im)
@@ -582,3 +593,244 @@ def test_startup_landing_new_project_and_project_name_sync(tmp_path: Path):
     assert "Step 1" in win.train_page.fix_btn.text()
 
     win.close()
+
+
+def test_v024_confirmed_project_bugs_autosave_rename_untrained_list_and_safe_resume(tmp_path: Path):
+    """Regression suite for all 4 confirmed project bugs from the v0.23.1 review:
+    1. '+ New LoRA Project' flushes unsaved edits (excluded clips + changed tag filter) instead of discarding them.
+    2. Untrained saved projects appear on the Projects page & sidebar recent-project switcher and can be reopened.
+    3. Renaming 'Narrator' -> 'Narrator_v2' updates project.json IN PLACE without creating a second duplicate folder.
+    4. 'Resume in Builder' on another project's session does NOT silently attach that dataset to the open project.
+    """
+    from PySide6.QtWidgets import QApplication
+
+    from lora_studio.core.dataset_builder import (
+        VoiceDatasetTier,
+        build_voice_clip_drafts,
+        generate_tiered_voice_script,
+        save_voice_session,
+    )
+    from lora_studio.core.project_state import load_project_file
+    from lora_studio.core.safe_io import backup_path_for
+    from lora_studio.ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    out_root = tmp_path / "outputs"
+    ds_root = tmp_path / "datasets"
+    app_state = tmp_path / "app_state.json"
+
+    # Build two real voice dataset folders: NarratorDS and DanielVoice
+    narr_ds = ds_root / "NarratorDS"
+    dan_ds = ds_root / "DanielVoice"
+    for d, prefix in ((narr_ds, "narr"), (dan_ds, "dan")):
+        d.mkdir(parents=True)
+        lines = generate_tiered_voice_script(VoiceDatasetTier.BASE, num_lines=5, filename_prefix=prefix)
+        drafts = build_voice_clip_drafts(d, lines)
+        for idx, dr in enumerate(drafts, start=1):
+            _write_wav(dr.wav_path, seconds=1.2)
+            dr.wav_path.with_suffix(".txt").write_text(dr.line.text, encoding="utf-8")
+            dr.recorded = True
+        save_voice_session(d, blueprint_id="voice_tts", speaker_name=prefix, custom_terms=[], drafts=drafts, current_index=2)
+
+    win = MainWindow(restore_last_project=True, app_state_path=app_state)
+    win.config.output_dir = str(out_root)
+    win.projects_page._extra_output_roots = [out_root]
+    win.projects_page._extra_dataset_roots = [ds_root]
+
+    # --- Confirmed Bug #1 & #3: Create 'Narrator', edit filters + excluded clips, rename -> NO duplicate folder & NO lost edits ---
+    win.config.project_name = "Narrator"
+    win.project_state.apply_preset(ModelFamily.VOXCPM2, QualityPreset.BALANCED)
+    win.config.dataset_dir = str(narr_ds)
+    win.config.voice_expressive_tag_filter = "include"
+    win.config.voice_excluded_clips = ["narr_001.wav", "narr_002.wav", "narr_003.wav"]
+    win._on_dataset_or_settings_changed()
+    assert win._autosave_timer.isActive() is True
+    saved_p1 = win.flush_autosave()
+    assert saved_p1 is not None and saved_p1.is_file()
+    narr_folder = saved_p1.parent
+    narr_pid = win.config.project_id
+    assert narr_pid != ""
+
+    # Sidebar header + window title show active project name
+    assert "Narrator" in win.windowTitle()
+    assert "Narrator" in win.project_switcher_btn.text()
+    assert "Saved" in win.save_status_lbl.text()
+
+    # Rename 'Narrator' -> 'Narrator_v2': MUST save IN PLACE inside the SAME folder (no duplicate Narrator_v2 folder!)
+    win.setup_page.project_name_edit.setText("Narrator_v2")
+    app.processEvents()
+    win.flush_autosave()
+    assert (narr_folder / "project.json").is_file()
+    assert backup_path_for(narr_folder / "project.json").is_file()  # atomic write keeps .bak!
+    assert not (out_root / "Narrator_v2").exists(), "Renaming must NOT create a duplicate project folder!"
+    reloaded_renamed = load_project_file(narr_folder / "project.json")
+    assert reloaded_renamed is not None
+    assert reloaded_renamed.project_name == "Narrator_v2"
+    assert reloaded_renamed.project_id == narr_pid
+
+    # Make MORE unsaved edits, then immediately click '+ New LoRA Project' -> edits MUST be auto-flushed, NEVER lost!
+    win.config.voice_expressive_tag_filter = "exclude"
+    win.config.voice_excluded_clips = ["narr_001.wav", "narr_002.wav", "narr_003.wav", "narr_004.wav"]
+    win._on_dataset_or_settings_changed()
+    win.start_new_project()
+    after_new = load_project_file(narr_folder / "project.json")
+    assert after_new is not None
+    assert after_new.voice_expressive_tag_filter == "exclude"
+    assert len(after_new.voice_excluded_clips) == 4
+
+    # --- Confirmed Bug #2: Untrained projects (0 runs) MUST appear on the Projects page & recent-project switcher ---
+    snap = win.projects_page.refresh_sync()
+    assert any(p.project_name == "Narrator_v2" and p.run_count == 0 for p in snap.projects)
+    assert win.projects_page.loras_grid.count() >= 1
+    recents = win.project_state.recent_project_entries()
+    assert any(e["name"] == "Narrator_v2" for e in recents)
+
+    # Reopen Narrator_v2 cleanly from its project.json
+    assert win.open_project_file(str(narr_folder / "project.json")) is True
+    assert win.config.project_name == "Narrator_v2"
+    assert win.config.voice_expressive_tag_filter == "exclude"
+    assert len(win.config.voice_excluded_clips) == 4
+
+    # --- Confirmed Bug #4: Resuming 'DanielVoice' while 'Narrator_v2' is open must NOT silently attach DanielVoice ---
+    # Save a separate project owning DanielVoice
+    dan_proj_dir = out_root / "DanielVoice"
+    dan_cfg = TrainingConfig.from_preset(
+        ModelFamily.VOXCPM2,
+        QualityPreset.BALANCED,
+        project_name="DanielVoice",
+        dataset_dir=str(dan_ds),
+        output_dir=str(out_root),
+    )
+    from lora_studio.core.project_state import save_project_file
+
+    save_project_file(dan_cfg, project_file=dan_proj_dir / "project.json")
+
+    # Cancel policy leaves Narrator_v2's dataset 100% untouched
+    win.resume_builder_session(Modality.VOICE.value, str(dan_ds / "voice_session.json"), attach_policy="cancel")
+    assert win.config.project_name == "Narrator_v2"
+    assert Path(win.config.dataset_dir) == narr_ds
+
+    win.close()
+    app.processEvents()
+
+
+def test_v024_voxcpm2_fixes_fair_3way_comparison_warmup_cap_wording_and_step2_waveform(tmp_path: Path, monkeypatch):
+    """Verify 3 VoxCPM2 fixes (fair 3-way Step 5, seeded val, 10% warmup cap), 6 wording fixes, and Step 2 waveform/play."""
+    import sys
+    import types
+
+    import torch
+
+    from lora_studio.core.dataset_builder import get_blueprint
+    from lora_studio.core.inference import InferenceRequest, run_inference
+    from lora_studio.core.presets import estimate_voice_time_hint, recommend_voice_training_epochs
+    from lora_studio.core.trainer import effective_warmup_steps
+
+    # 1. Warmup cap at ~10% of total steps (e.g. 30 requested on 49 total steps -> capped to 5)
+    assert effective_warmup_steps(30, 49) == 5
+    assert effective_warmup_steps(30, 156) == 16
+    assert effective_warmup_steps(5, 200) == 5
+    assert effective_warmup_steps(0, 100) == 0
+
+    # 2. Step estimate subtracts 10% validation holdout when val_fraction=0.10
+    cfg = TrainingConfig.from_preset(ModelFamily.VOXCPM2, QualityPreset.BALANCED)
+    cfg.batch_size = 1
+    cfg.gradient_accumulation_steps = 8
+    cfg.epochs = 7
+    assert cfg.estimate_total_steps(60, val_fraction=0.10) == 49  # 54 train clips / 8 = 7 steps/ep * 7 = 49
+    assert cfg.estimate_total_steps(60, val_fraction=0.0) == 56
+
+    # 3. Wording fixes: Medium (120-349 clips), dynamic VoxCPM2 time hint, updated voice_tts blueprint
+    rec = recommend_voice_training_epochs(ModelFamily.VOXCPM2, 150, current_epochs=7)
+    assert "120–349" in rec.tier_label
+    hint_60 = estimate_voice_time_hint(ModelFamily.VOXCPM2, QualityPreset.BALANCED, 60, 7)
+    hint_455 = estimate_voice_time_hint(ModelFamily.VOXCPM2, QualityPreset.BALANCED, 455, 3)
+    assert "(60 clips)" in hint_60
+    assert "(455 clips)" in hint_455
+    bp = get_blueprint("voice_tts")
+    assert "VoxCPM2" in bp.title
+    assert "48 kHz" in bp.summary
+    assert "-3 dBFS" not in "\n".join(bp.golden_rules) + "\n".join(bp.dos)
+
+    # 4. Fair 3-way Step 5 VoxCPM2 comparison passes SAME reference_wav_path to Base & Trained, PLUS standalone LoRA!
+    adapter_dir = tmp_path / "vox_adapter"
+    adapter_dir.mkdir()
+    (adapter_dir / "lora_weights.safetensors").write_bytes(b"stub")
+    (adapter_dir / "lora_config.json").write_text(json.dumps({"base_model": "openbmb/VoxCPM2", "lora_config": {"r": 16, "alpha": 16}}), encoding="utf-8")
+    ref_wav = _write_wav(tmp_path / "ref_daniel.wav", seconds=2.0, sr=48000)
+
+    gen_calls = []
+
+    class _FakeVoxModel:
+        def __init__(self):
+            self.tts_model = types.SimpleNamespace(sample_rate=48000)
+
+        def generate(self, **kwargs):
+            gen_calls.append(dict(kwargs))
+            return [0.0] * 4800
+
+    import importlib.machinery
+
+    fake_vox_mod = types.ModuleType("voxcpm")
+    fake_vox_mod.__spec__ = importlib.machinery.ModuleSpec("voxcpm", None)
+    fake_vox_mod.VoxCPM = types.SimpleNamespace(from_pretrained=lambda **kw: _FakeVoxModel())
+    fake_vox_model_pkg = types.ModuleType("voxcpm.model")
+    fake_vox_model_pkg.__spec__ = importlib.machinery.ModuleSpec("voxcpm.model", None)
+    fake_vox_cfg = types.ModuleType("voxcpm.model.voxcpm2")
+    fake_vox_cfg.__spec__ = importlib.machinery.ModuleSpec("voxcpm.model.voxcpm2", None)
+    fake_vox_cfg.LoRAConfig = lambda **kw: kw
+    fake_sf = types.ModuleType("soundfile")
+    fake_sf.__spec__ = importlib.machinery.ModuleSpec("soundfile", None)
+    fake_sf.write = lambda p, data, sr: _write_wav(Path(p), seconds=0.1, sr=sr)
+
+    monkeypatch.setitem(sys.modules, "voxcpm", fake_vox_mod)
+    monkeypatch.setitem(sys.modules, "voxcpm.model", fake_vox_model_pkg)
+    monkeypatch.setitem(sys.modules, "voxcpm.model.voxcpm2", fake_vox_cfg)
+    monkeypatch.setitem(sys.modules, "soundfile", fake_sf)
+    monkeypatch.setattr("lora_studio.core.voxcpm_bridge.set_voxcpm_lora_strength", lambda m, s: None)
+
+    emitted = []
+    monkeypatch.setattr("lora_studio.core.inference.emit_event", lambda kind, **kw: emitted.append({"type": kind, **kw}))
+
+    req = InferenceRequest(
+        modality=Modality.VOICE.value,
+        model_family=ModelFamily.VOXCPM2.value,
+        base_model="openbmb/VoxCPM2",
+        lora_path=str(adapter_dir),
+        prompt="Hello fair comparison!",
+        output_dir=str(tmp_path / "eval_out"),
+        compare_base=True,
+        lora_strength=0.8,
+        reference_wav_path=str(ref_wav),
+        dry_run=False,
+    )
+    rc = run_inference(req)
+    assert rc == 0, f"Inference failed: {emitted}"
+    # Exactly 3 calls: (1) Base + Ref, (2) Trained Standalone (no ref), (3) Trained + Ref!
+    assert len(gen_calls) == 3
+    assert gen_calls[0].get("reference_wav_path") == str(ref_wav)
+    assert "reference_wav_path" not in gen_calls[1]
+    assert gen_calls[2].get("reference_wav_path") == str(ref_wav)
+    res_evts = [e for e in emitted if e.get("type") == "infer_result"]
+    assert len(res_evts) == 1
+    assert Path(res_evts[0]["base_audio"]).is_file()
+    assert Path(res_evts[0]["lora_standalone_audio"]).is_file()
+    assert Path(res_evts[0]["lora_audio"]).is_file()
+
+    # 5. Step 2 DatasetPage Voice inspector has waveform & play button + hides drop zone when loaded
+    from PySide6.QtWidgets import QApplication
+    from lora_studio.ui.pages.dataset_page import DatasetPage
+
+    app = QApplication.instance() or QApplication([])
+    vdir = tmp_path / "step2_voice"
+    vdir.mkdir()
+    _write_wav(vdir / "clip_001.wav", seconds=1.5, sr=48000)
+    (vdir / "clip_001.txt").write_text("Step two waveform test.", encoding="utf-8")
+    cfg2 = TrainingConfig.from_preset(ModelFamily.VOXCPM2, QualityPreset.BEGINNER, dataset_dir=str(vdir))
+    dp = DatasetPage(cfg2)
+    dp.refresh_voice_dataset()
+    assert dp.voice_drop_zone.isHidden() is True
+    assert dp.play_voice_clip_btn.isEnabled() is True
+    assert dp.voice_transcript_edit.minimumHeight() >= 88
+    dp.close()
+    app.processEvents()

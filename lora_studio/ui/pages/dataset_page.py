@@ -5,8 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import List, Optional
 
-from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QAction, QColor, QIcon, QImageReader, QPixmap
+from PySide6.QtCore import QSize, Qt, QUrl, Signal
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QImageReader, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSplitter,
     QStackedWidget,
     QVBoxLayout,
@@ -58,8 +59,9 @@ from lora_studio.core.voice_dataset import (
     scan_voice_dataset,
     write_transcript,
 )
-from lora_studio.ui.dataset_builder_dialog import DatasetBuilderDialog
+from lora_studio.ui.dataset_builder_dialog import DatasetBuilderDialog, VoiceAudioController
 from lora_studio.ui.edu_widgets import DatasetInsightWidget
+from lora_studio.ui.pages.test_page import WaveformPreviewWidget
 from lora_studio.ui.theme import PALETTE
 from lora_studio.ui.widgets import FolderDropZone
 
@@ -450,9 +452,10 @@ class DatasetPage(QWidget):
         panel = QWidget()
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(12)
+        layout.setSpacing(8)
 
         self.voice_drop_zone = FolderDropZone()
+        self.voice_drop_zone.setMaximumHeight(76)
         self.voice_drop_zone.title_label.setText("Drag & drop your voice audio clips folder here")
         self.voice_drop_zone.sub_label.setText(
             "Supports WAV (recommended), FLAC, MP3, OGG • Reads matching .txt transcripts or metadata.csv"
@@ -487,8 +490,8 @@ class DatasetPage(QWidget):
         self.voice_datasets_card = QFrame()
         self.voice_datasets_card.setObjectName("Card")
         vd_col = QVBoxLayout(self.voice_datasets_card)
-        vd_col.setContentsMargins(14, 10, 14, 10)
-        vd_col.setSpacing(6)
+        vd_col.setContentsMargins(12, 7, 12, 7)
+        vd_col.setSpacing(4)
 
         vd_hdr_row = QHBoxLayout()
         vd_hdr_row.setSpacing(8)
@@ -520,8 +523,8 @@ class DatasetPage(QWidget):
         filter_card = QFrame()
         filter_card.setObjectName("Card")
         filter_col = QVBoxLayout(filter_card)
-        filter_col.setContentsMargins(14, 10, 14, 10)
-        filter_col.setSpacing(6)
+        filter_col.setContentsMargins(12, 7, 12, 7)
+        filter_col.setSpacing(4)
 
         filter_row = QHBoxLayout()
         filter_row.setSpacing(10)
@@ -613,10 +616,20 @@ class DatasetPage(QWidget):
         ed_layout.setContentsMargins(14, 14, 14, 14)
         ed_layout.setSpacing(8)
 
+        self._voice_preview_player = VoiceAudioController(self)
+        self._voice_preview_player.playback_finished.connect(self._on_voice_preview_finished)
+
         top_bar = QHBoxLayout()
+        top_bar.setSpacing(8)
         self.voice_clip_title = QLabel("No clip selected")
         self.voice_clip_title.setStyleSheet("font-size: 14px; font-weight: 700; background: transparent;")
         top_bar.addWidget(self.voice_clip_title, 1)
+
+        self.play_voice_clip_btn = QPushButton("▶ Play Clip")
+        self.play_voice_clip_btn.setObjectName("SecondaryButton")
+        self.play_voice_clip_btn.setEnabled(False)
+        self.play_voice_clip_btn.clicked.connect(self._toggle_voice_clip_preview)
+        top_bar.addWidget(self.play_voice_clip_btn)
 
         self.save_voice_btn = QPushButton("Save Transcript")
         self.save_voice_btn.setObjectName("PrimaryButton")
@@ -630,26 +643,25 @@ class DatasetPage(QWidget):
         self.voice_clip_meta.setWordWrap(True)
         ed_layout.addWidget(self.voice_clip_meta)
 
-        voice_tip = QLabel(
-            "Tip: Type the exact words spoken in this clip (including punctuation). Clean, noise-free recordings yield the best voice LoRAs."
-        )
-        voice_tip.setStyleSheet("font-size: 11px; color: #C4B5FD; background: transparent;")
-        voice_tip.setWordWrap(True)
-        ed_layout.addWidget(voice_tip)
+        self.voice_clip_waveform = WaveformPreviewWidget(PALETTE["accent"])
+        self.voice_clip_waveform.setFixedHeight(44)
+        ed_layout.addWidget(self.voice_clip_waveform)
 
         self.voice_transcript_edit = QPlainTextEdit()
-        self.voice_transcript_edit.setMaximumHeight(96)
+        self.voice_transcript_edit.setMinimumHeight(88)
         self.voice_transcript_edit.setPlaceholderText("Exact spoken words in this audio clip...")
         self.voice_transcript_edit.setEnabled(False)
-        ed_layout.addWidget(self.voice_transcript_edit)
+        ed_layout.addWidget(self.voice_transcript_edit, 1)
 
-        right_col.addWidget(ed_card)
+        right_col.addWidget(ed_card, 3)
         voice_health_card, self.voice_health_body = _make_health_card("Voice Dataset Readiness Checklist")
-        right_col.addWidget(voice_health_card, 1)
+        voice_health_card.setMaximumHeight(175)
+        right_col.addWidget(voice_health_card, 2)
 
         splitter.addWidget(right_panel)
         splitter.setStretchFactor(0, 2)
         splitter.setStretchFactor(1, 3)
+        splitter.setMinimumHeight(280)
         layout.addWidget(splitter, 1)
         return panel
 
@@ -1141,13 +1153,14 @@ class DatasetPage(QWidget):
 
             meta_lbl = QLabel(meta_txt)
             meta_lbl.setStyleSheet(f"font-size: 11px; color: {meta_col}; background: transparent;")
-            row_l.addWidget(meta_lbl)
-            row_l.addStretch()
+            row_l.addWidget(meta_lbl, 1)
 
             if not fs.is_primary:
                 rm_btn = QPushButton("Remove")
                 rm_btn.setObjectName("SecondaryButton")
-                rm_btn.setFixedHeight(24)
+                rm_btn.setFixedHeight(26)
+                rm_btn.setMinimumWidth(68)
+                rm_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
                 rm_btn.setToolTip(f"Remove '{fs.label}' from this run (does not delete any files on disk).")
                 rm_btn.clicked.connect(lambda _c=False, f=folder_str: self.remove_extra_voice_folder(f))
                 row_l.addWidget(rm_btn)
@@ -1258,6 +1271,8 @@ class DatasetPage(QWidget):
         )
         self._rebuild_voice_datasets_panel()
         self._sync_voice_filter_controls()
+        # Collapse the drop zone once clips/folders are loaded so the clip list & transcript box get full room
+        self.voice_drop_zone.setVisible(len(self.voice_summary.folder_stats) == 0)
 
         multi_folder = len(self.voice_summary.folder_stats) > 1
         self._syncing_voice_list = True
@@ -1315,8 +1330,12 @@ class DatasetPage(QWidget):
             target_row = preserve_row if 0 <= preserve_row < len(self.voice_summary.items) else 0
             self.voice_list.setCurrentRow(target_row)
         else:
+            self._voice_preview_player.stop_playback()
             self.voice_clip_title.setText("No clip selected")
             self.voice_clip_meta.setText("Drop a folder of .wav audio clips above or click 'Browse Folder…'.")
+            self.voice_clip_waveform.clear("Select a clip to preview waveform")
+            self.play_voice_clip_btn.setEnabled(False)
+            self.play_voice_clip_btn.setText("▶ Play Clip")
             self.voice_transcript_edit.clear()
             self.voice_transcript_edit.setEnabled(False)
             self.save_voice_btn.setEnabled(False)
@@ -1324,9 +1343,26 @@ class DatasetPage(QWidget):
         self.voice_health_body.setText(_format_health_html(self.voice_summary.checks))
         self.insight_widget.update_voice_stats(self.voice_summary.active_items, self.config.max_audio_seconds)
 
+    def _toggle_voice_clip_preview(self) -> None:
+        if self._voice_preview_player.is_playing:
+            self._voice_preview_player.stop_playback()
+            self.play_voice_clip_btn.setText("▶ Play Clip")
+            return
+        if not self._current_voice_clip or not self._current_voice_clip.audio_path.is_file():
+            return
+        self.play_voice_clip_btn.setText("■ Stop")
+        if not self._voice_preview_player.play_wav(self._current_voice_clip.audio_path):
+            self.play_voice_clip_btn.setText("▶ Play Clip")
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._current_voice_clip.audio_path.resolve())))
+
+    def _on_voice_preview_finished(self) -> None:
+        self.play_voice_clip_btn.setText("▶ Play Clip")
+
     def _on_voice_selected(self, row: int) -> None:
         if row < 0 or row >= len(self.voice_summary.items):
             return
+        self._voice_preview_player.stop_playback()
+        self.play_voice_clip_btn.setText("▶ Play Clip")
         clip = self.voice_summary.items[row]
         self._current_voice_clip = clip
         status_tag = "" if clip.included else f"  [Excluded: {', '.join(clip.exclude_reasons)}]"
@@ -1339,6 +1375,11 @@ class DatasetPage(QWidget):
             f"Duration: {clip.duration_sec:.2f}s  •  Sample Rate: {clip.sample_rate or '?'} Hz  •  {ch_lbl}  •  "
             f"{clip.file_size_bytes / 1024.0:.0f} KB{src_txt}{cat_txt}{tag_txt}"
         )
+        self.play_voice_clip_btn.setEnabled(clip.audio_path.is_file())
+        if clip.audio_path.is_file() and clip.audio_path.suffix.lower() == ".wav":
+            self.voice_clip_waveform.load_wav(clip.audio_path)
+        else:
+            self.voice_clip_waveform.clear("Waveform preview available for .wav clips")
         self.voice_transcript_edit.setEnabled(True)
         self.save_voice_btn.setEnabled(True)
         self.voice_transcript_edit.setPlainText(clip.transcript)

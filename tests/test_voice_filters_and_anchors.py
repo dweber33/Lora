@@ -273,10 +273,14 @@ def test_voxcpm2_reference_wav_path_passed_to_generate(tmp_path: Path, monkeypat
 
     rc = run_inference(req)
     assert rc == 0
-    assert len(captured_calls) == 2
-    # Base pass has NO reference_wav_path; LoRA pass forwards reference_wav_path cleanly!
-    assert "reference_wav_path" not in captured_calls[0]
-    assert captured_calls[1].get("reference_wav_path") == str(ref_wav)
+    # Fair 3-way comparison when reference_wav_path is set:
+    # (0) Base + Ref (zero-shot), (1) Trained LoRA standalone (no ref), (2) Trained LoRA + Ref!
+    assert len(captured_calls) == 3
+    assert captured_calls[0].get("reference_wav_path") == str(ref_wav)
+    assert "reference_wav_path" not in captured_calls[1]
+    assert captured_calls[2].get("reference_wav_path") == str(ref_wav)
+    assert (out_dir / "speech_base.wav").is_file()
+    assert (out_dir / "speech_lora_standalone.wav").is_file()
     assert (out_dir / "speech_with_lora.wav").is_file()
 
 

@@ -28,6 +28,7 @@ from lora_studio.core.phonetics import (
     strip_custom_term_hints,
 )
 from lora_studio.core.presets import Modality, ModelFamily, QualityPreset
+from lora_studio.core.safe_io import atomic_write_json, atomic_write_wav_pcm16
 from lora_studio.core.text_dataset import TextExample
 from lora_studio.core.voice_dataset import INLINE_EXPRESSIVE_TAG_RE, has_inline_expressive_tags, write_transcript
 from lora_studio.core.voice_script_easy import generate_easy_pack_raw_entries
@@ -921,8 +922,8 @@ GOAL_BLUEPRINTS: Dict[str, GoalBlueprint] = {
             "Add your tricky names, acronyms, or technical jargon into Stage 3's Custom Words box so the script weaves them directly into your takes.",
         ),
         dos=(
-            "Record directly in Stage 3 using your everyday dictation microphone (auto-saved as 16 kHz mono 16-bit WAV).",
-            "Keep auto-trim silence (>0.25s) and -3 dBFS normalization enabled for consistent clips.",
+            "Record directly in Stage 3 using your everyday dictation microphone (auto-saved at your mic's native sample rate).",
+            "Keep auto-trim silence (>0.25s) and -18 dBFS RMS loudness leveling (-1 dBFS peak ceiling) enabled for consistent clips.",
         ),
         donts=(
             "Never leave long unsplit 60-second recordings — Whisper skips clips longer than 30s.",
@@ -932,13 +933,13 @@ GOAL_BLUEPRINTS: Dict[str, GoalBlueprint] = {
     "voice_tts": GoalBlueprint(
         id="voice_tts",
         modality=Modality.VOICE,
-        title="Custom Speaking Voice (Orpheus 3B / SpeechT5)",
-        badge="50–80 clips",
-        summary="Build a clean studio dataset to clone a lifelike 24 kHz neural voice with Orpheus 3B (or lightweight SpeechT5) using our built-in phonetic script, live meter, and 1-click recorder.",
-        ideal_count_label="60–80 studio clips across all 5 phonetic categories (4–10s each, ~8–15 min total)",
-        min_recommended=30,
-        ideal_recommended=60,
-        recommended_model=ModelFamily.ORPHEUS_3B,
+        title="Custom Speaking Voice (VoxCPM2 / Orpheus 3B / SpeechT5)",
+        badge="60–1,000 clips (300 recommended)",
+        summary="Build a clean studio dataset to clone your lifelike speaking voice (48 kHz studio audio on VoxCPM2, 24 kHz on Orpheus 3B, or lightweight 16 kHz SpeechT5) using our built-in scripts, live meter, and 1-click recorder.",
+        ideal_count_label="300 clips recommended (60 quick test up to 1,000 master archive, ~4–10s each)",
+        min_recommended=60,
+        ideal_recommended=300,
+        recommended_model=ModelFamily.VOXCPM2,
         recommended_preset=QualityPreset.BALANCED,
         shot_categories=_voice_shot_categories(
             {
@@ -955,10 +956,10 @@ GOAL_BLUEPRINTS: Dict[str, GoalBlueprint] = {
             ChecklistItem("All 5 phonetic & prosody categories covered", "Core phonemes, questions, pauses/lists, numbers, expressive tone", "Covers all 44 English sounds and natural pitch contours."),
         ),
         golden_rules=(
-            "A complete 80-line phonetically balanced script and built-in studio recorder are ready in Stage 3 — press Spacebar to record, play back, or re-record any line.",
+            "Complete 1,000-line Everyday Easy & Studio Classic scripts and a built-in studio recorder are ready in Stage 3 — press Spacebar to record, play back, or re-record any line.",
             "Audio cleanliness beats everything: watch the live meter before recording and eliminate fans, AC hum, echo, and desk bumps.",
-            "LoRA Studio automatically saves every take as mono 16-bit PCM WAV at your mic's native sample rate (zero lossy downsampling) with optional silence trimming (>0.25s) and -18 dBFS RMS average-loudness matching.",
-            "For the most natural, human-sounding voice on 10+ GB GPUs, train on Orpheus 3B (24 kHz SNAC). For 6–8 GB GPUs, SpeechT5 TTS extracts your SpeechBrain x-vector alongside the LoRA.",
+            "LoRA Studio automatically saves every take as mono 16-bit PCM WAV at your mic's native sample rate (zero lossy downsampling) with optional silence trimming (>0.25s) and -18 dBFS RMS loudness leveling (-1 dBFS peak ceiling).",
+            "Train on VoxCPM2 for native 48 kHz studio cloning, Orpheus 3B for 24 kHz audio with inline expressive tags (<laugh>, <sigh>), or SpeechT5 on 6–8 GB GPUs.",
         ),
         dos=(
             "Use Stage 3's Play Back button on your first 2 takes to check for echo or mouth clicks.",
@@ -1988,11 +1989,7 @@ def save_recorded_wav(
     final_rms_db, final_peak_db = compute_audio_levels_dbfs(processed)
     pcm16 = mono_floats_to_pcm16_bytes(processed)
 
-    with wave.open(str(dest_path), "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(save_sr)
-        wf.writeframes(pcm16)
+    atomic_write_wav_pcm16(dest_path, pcm16, channels=1, sample_rate=save_sr)
 
     duration_sec = round(len(processed) / float(save_sr), 2) if save_sr > 0 else 0.0
     return VoiceRecordingMetrics(
@@ -2342,7 +2339,7 @@ def save_voice_session(
         "script_lines": serialized_lines,
     }
     session_file = output_dir / VOICE_SESSION_FILENAME
-    session_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    atomic_write_json(session_file, payload, indent=2, keep_backup=True)
     return session_file
 
 
@@ -3278,7 +3275,7 @@ def save_image_builder_session(
         "photos": photos_payload,
     }
     session_file = output_dir / BUILDER_SESSION_FILENAME
-    session_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    atomic_write_json(session_file, payload, indent=2, keep_backup=True)
     return session_file
 
 
@@ -3373,7 +3370,7 @@ def save_text_builder_session(
         ],
     }
     session_file = output_file.parent / BUILDER_SESSION_FILENAME
-    session_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    atomic_write_json(session_file, payload, indent=2, keep_backup=True)
     return session_file
 
 

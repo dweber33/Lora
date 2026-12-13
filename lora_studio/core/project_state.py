@@ -12,6 +12,7 @@ from PySide6.QtCore import QObject, Signal
 
 from lora_studio.core.config import CONFIG_SCHEMA_VERSION, TrainingConfig, default_output_dir
 from lora_studio.core.presets import Modality, ModelFamily, QualityPreset, default_model_for_modality
+from lora_studio.core.safe_io import atomic_write_json
 
 PROJECT_FILENAME = "project.json"
 PROJECT_SCHEMA_VERSION = 1
@@ -47,32 +48,37 @@ def load_app_state(state_path: Optional[Path] = None) -> Dict[str, Any]:
 
 def save_app_state(data: Dict[str, Any], state_path: Optional[Path] = None) -> Path:
     path = Path(state_path) if state_path is not None else default_app_state_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = dict(data)
     payload["schema_version"] = 1
     payload["updated_at"] = datetime.now(timezone.utc).isoformat()
-    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    return path
+    return atomic_write_json(path, payload, indent=2, keep_backup=True)
 
 
 def save_project_file(config: TrainingConfig, project_file: Optional[Path] = None) -> Path:
-    """Persist a LoRA Studio project.json inside <output_dir>/<project_slug>/project.json."""
+    """Persist a LoRA Studio project.json atomically (with .bak) using stable project_id & folder."""
+    pid = config.ensure_project_id()
     target = Path(project_file) if project_file is not None else (config.project_output_path() / PROJECT_FILENAME)
-    target.parent.mkdir(parents=True, exist_ok=True)
+    # Lock project_folder once saved so renaming project_name later updates project.json IN PLACE instead of making a duplicate folder!
+    if not config.project_folder.strip():
+        try:
+            rel = target.parent.resolve().relative_to(Path(config.output_dir).resolve())
+            config.project_folder = str(rel)
+        except Exception:
+            config.project_folder = str(target.parent)
     payload = {
         "schema_version": PROJECT_SCHEMA_VERSION,
         "config_schema_version": CONFIG_SCHEMA_VERSION,
+        "project_id": pid,
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "project_name": config.project_name,
         "modality": config.modality,
         "config": config.to_dict(),
     }
-    target.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    return target
+    return atomic_write_json(target, payload, indent=2, keep_backup=True)
 
 
 def load_project_file(project_file: Path) -> Optional[TrainingConfig]:
-    """Load a TrainingConfig from a project.json (or legacy config.json)."""
+    """Load a TrainingConfig from a project.json (or legacy config.json), migrating missing project_id/project_folder."""
     p = Path(project_file)
     if p.is_dir():
         p = p / PROJECT_FILENAME
@@ -83,7 +89,18 @@ def load_project_file(project_file: Path) -> Optional[TrainingConfig]:
         if not isinstance(raw, dict):
             return None
         cfg_data = raw.get("config") if isinstance(raw.get("config"), dict) else raw
-        return TrainingConfig.from_dict(cfg_data)
+        cfg = TrainingConfig.from_dict(cfg_data)
+        if not cfg.project_id.strip():
+            cfg.project_id = str(raw.get("project_id") or "").strip()
+        cfg.ensure_project_id()
+        # Anchor loaded project.json to its actual folder so renaming never spawns a second folder
+        if p.name == PROJECT_FILENAME and not cfg.project_folder.strip():
+            try:
+                rel = p.parent.resolve().relative_to(Path(cfg.output_dir).resolve())
+                cfg.project_folder = str(rel)
+            except Exception:
+                cfg.project_folder = str(p.parent)
+        return cfg
     except Exception:
         return None
 
@@ -174,7 +191,14 @@ class ProjectState(QObject):
         *,
         preset: QualityPreset = QualityPreset.BEGINNER,
         project_name: str = "new_lora_project",
+        save_existing: bool = True,
     ) -> None:
+        """Flush any active project before starting a fresh one so unsaved edits are never silently discarded."""
+        if save_existing and self._active_project_file is not None and self.config.project_name.strip():
+            try:
+                self.save_current_project(remember=True)
+            except Exception:
+                pass
         existing_output_dir = self.config.output_dir or default_output_dir()
         fresh = TrainingConfig.from_preset(
             default_model,
@@ -207,12 +231,56 @@ class ProjectState(QObject):
     def save_current_project(self, *, remember: bool = True) -> Optional[Path]:
         if not self.config.project_name.strip():
             return None
-        saved = save_project_file(self.config)
+        # Reuse existing project.json path when renaming so renaming updates IN PLACE (no duplicate project folder!)
+        target = self._active_project_file
+        if target is None:
+            # Allocate a unique folder for brand-new projects if a different project already owns that slug
+            base_dir = self.config.project_output_path()
+            cand_file = base_dir / PROJECT_FILENAME
+            if cand_file.is_file():
+                try:
+                    existing_raw = json.loads(cand_file.read_text(encoding="utf-8"))
+                    existing_pid = str(existing_raw.get("project_id") or (existing_raw.get("config") or {}).get("project_id") or "").strip()
+                except Exception:
+                    existing_pid = ""
+                cur_pid = self.config.ensure_project_id()
+                if existing_pid and existing_pid != cur_pid:
+                    idx = 2
+                    while (base_dir.parent / f"{base_dir.name}_{idx}" / PROJECT_FILENAME).is_file():
+                        idx += 1
+                    base_dir = base_dir.parent / f"{base_dir.name}_{idx}"
+                    cand_file = base_dir / PROJECT_FILENAME
+            target = cand_file
+        saved = save_project_file(self.config, project_file=target)
         self._active_project_file = saved
         if remember:
             self._remember_project(saved)
         self.project_saved.emit(str(saved))
         return saved
+
+    def recent_project_entries(self) -> List[Dict[str, str]]:
+        """Return existing recent projects from app_state.json as `[{path, name, modality, model_family}]`."""
+        state = load_app_state(self._app_state_path)
+        entries: List[Dict[str, str]] = []
+        seen: set[str] = set()
+        for raw_p in state.get("recent_projects", []) or []:
+            p = Path(str(raw_p))
+            if not p.is_file():
+                continue
+            key = str(p.resolve()).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                raw = json.loads(p.read_text(encoding="utf-8"))
+                cfg = raw.get("config") if isinstance(raw.get("config"), dict) else raw
+                name = str(raw.get("project_name") or cfg.get("project_name") or p.parent.name)
+                mod = str(raw.get("modality") or cfg.get("modality") or Modality.IMAGE.value)
+                mf = str(cfg.get("model_family") or "")
+                entries.append({"path": str(p), "name": name, "modality": mod, "model_family": mf})
+            except Exception:
+                continue
+        return entries
 
     def _remember_project(self, project_file: Path) -> None:
         state = load_app_state(self._app_state_path)

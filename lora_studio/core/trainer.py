@@ -208,6 +208,14 @@ def encode_multiturn_example(
 # SHARED UNIFIED TRAINING LOOP
 # =============================================================================
 
+def effective_warmup_steps(requested_warmup: int, total_steps: int) -> int:
+    """Cap LR warmup at ~10% of total optimizer steps so short runs never spend most of training in warmup."""
+    req = max(0, int(requested_warmup or 0))
+    if req == 0 or total_steps <= 0:
+        return 0
+    return min(req, max(1, int(round(0.10 * total_steps))))
+
+
 def _build_lr_lambda(scheduler_name: str, warmup_steps: int, total_steps: int) -> Callable[[int], float]:
     warmup = max(0, warmup_steps)
     total = max(1, total_steps)
@@ -301,11 +309,17 @@ def _run_training_loop(
 
     steps_per_epoch = max(1, math.ceil(len(dataloader) / max(1, config.gradient_accumulation_steps)))
     total_steps = steps_per_epoch * config.epochs
+    eff_warmup = effective_warmup_steps(config.lr_warmup_steps, total_steps)
+    if eff_warmup < config.lr_warmup_steps:
+        emit_event(
+            "log",
+            message=f"Capped LR warmup from {config.lr_warmup_steps} → {eff_warmup} step(s) (~10% of {total_steps} total steps).",
+        )
 
     optimizer = torch.optim.AdamW(trainable_params, lr=config.learning_rate, weight_decay=1e-2)
     lr_scheduler = torch.optim.lr_scheduler.LambdaLR(
         optimizer,
-        lr_lambda=_build_lr_lambda(config.lr_scheduler, config.lr_warmup_steps, total_steps),
+        lr_lambda=_build_lr_lambda(config.lr_scheduler, eff_warmup, total_steps),
     )
     scaler = torch.amp.GradScaler("cuda", enabled=use_grad_scaler)
 
@@ -2150,10 +2164,21 @@ def _run_voice_training(
             return None
         model.eval()
         vals: List[float] = []
+        val_seed = int(config.seed) + 1000
+        rng_devices = (
+            [device.index if device.index is not None else 0]
+            if device.type == "cuda"
+            else []
+        )
         try:
-            with torch.no_grad():
-                for vb in val_voice_loader:
-                    vals.append(float(forward_step(vb).detach().item()))
+            # Seed the held-out check deterministically so stochastic diffusion noise stays identical across epochs!
+            with torch.random.fork_rng(devices=rng_devices, enabled=True):
+                torch.manual_seed(val_seed)
+                if device.type == "cuda":
+                    torch.cuda.manual_seed_all(val_seed)
+                with torch.no_grad():
+                    for vb in val_voice_loader:
+                        vals.append(float(forward_step(vb).detach().item()))
         finally:
             model.train()
         return (sum(vals) / len(vals)) if vals else None

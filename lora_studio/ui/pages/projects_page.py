@@ -28,9 +28,11 @@ from PySide6.QtWidgets import (
 from lora_studio.core.config import TrainingConfig, default_output_dir
 from lora_studio.core.dataset_builder import default_datasets_dir
 from lora_studio.core.presets import Modality, get_modality_spec
+from lora_studio.core.project_state import load_app_state
 from lora_studio.core.project_tracker import (
     DashboardSnapshot,
     DatasetSessionRecord,
+    SavedProjectRecord,
     TrainingRunRecord,
     delete_training_run,
     format_bytes,
@@ -52,18 +54,21 @@ class _DashboardScanWorker(QThread):
         output_roots: List[Path],
         dataset_roots: List[Path],
         hf_cache_dir: Optional[Path] = None,
+        extra_project_files: Optional[List[Path]] = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self._output_roots = output_roots
         self._dataset_roots = dataset_roots
         self._hf_cache_dir = hf_cache_dir
+        self._extra_project_files = list(extra_project_files or [])
 
     def run(self) -> None:
         snap = scan_dashboard_snapshot(
             output_roots=self._output_roots,
             dataset_roots=self._dataset_roots,
             hf_cache_dir=self._hf_cache_dir,
+            extra_project_files=self._extra_project_files,
         )
         self.finished_snapshot.emit(snap)
 
@@ -83,6 +88,7 @@ class ProjectsPage(QWidget):
     """Project-first landing hub leading with Your LoRAs visual cards, resumable sessions & run history."""
 
     new_project_requested = Signal()
+    open_project_requested = Signal(str)         # project.json path
     resume_session_requested = Signal(str, str)  # modality_value, session_path
     load_config_requested = Signal(str)          # config.json path
     try_lora_requested = Signal(str)             # adapter / safetensors path
@@ -95,6 +101,8 @@ class ProjectsPage(QWidget):
         extra_output_roots: Optional[List[Path]] = None,
         extra_dataset_roots: Optional[List[Path]] = None,
         hf_cache_override: Optional[Path] = None,
+        app_state_path: Optional[Path] = None,
+        include_recent_projects: bool = True,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -102,6 +110,8 @@ class ProjectsPage(QWidget):
         self._extra_output_roots: List[Path] = list(extra_output_roots or [])
         self._extra_dataset_roots: List[Path] = list(extra_dataset_roots or [])
         self._hf_cache_override: Optional[Path] = hf_cache_override
+        self._app_state_path: Optional[Path] = app_state_path
+        self._include_recent_projects: bool = bool(include_recent_projects)
 
         self._snapshot: DashboardSnapshot = DashboardSnapshot()
         self._filtered_runs: List[TrainingRunRecord] = []
@@ -187,10 +197,10 @@ class ProjectsPage(QWidget):
         loras_outer.setSpacing(8)
 
         loras_hdr_row = QHBoxLayout()
-        self.loras_hdr_lbl = QLabel("Your LoRAs (0)")
+        self.loras_hdr_lbl = QLabel("Your Projects & LoRAs (0)")
         self.loras_hdr_lbl.setObjectName("SectionTitle")
         loras_hdr_row.addWidget(self.loras_hdr_lbl, 1)
-        loras_hint = QLabel("Best or latest run per project — 1-click Try, Export, or Retrain")
+        loras_hint = QLabel("All saved projects (trained or in progress) — 1-click Open, Try, Export, or Retrain")
         loras_hint.setObjectName("MutedText")
         loras_hdr_row.addWidget(loras_hint)
         loras_outer.addLayout(loras_hdr_row)
@@ -360,6 +370,12 @@ class ProjectsPage(QWidget):
         ds_roots.extend(self._extra_dataset_roots)
         return out_roots, ds_roots
 
+    def _collect_recent_project_files(self) -> List[Path]:
+        if not self._include_recent_projects and self._app_state_path is None:
+            return []
+        state = load_app_state(self._app_state_path)
+        return [Path(str(p)) for p in (state.get("recent_projects") or []) if str(p or "").strip()]
+
     def refresh_async(self) -> None:
         """Scan outputs, dataset sessions, and HF cache on a background QThread (never blocks UI)."""
         if self._scan_worker is not None and self._scan_worker.isRunning():
@@ -371,6 +387,7 @@ class ProjectsPage(QWidget):
             out_roots,
             ds_roots,
             hf_cache_dir=self._hf_cache_override,
+            extra_project_files=self._collect_recent_project_files(),
             parent=self,
         )
         worker.finished_snapshot.connect(lambda snap, w=worker: self._on_scan_finished(w, snap))
@@ -401,6 +418,7 @@ class ProjectsPage(QWidget):
             output_roots=out_roots,
             dataset_roots=ds_roots,
             hf_cache_dir=self._hf_cache_override,
+            extra_project_files=self._collect_recent_project_files(),
         )
         self.apply_snapshot(snap)
         return snap
@@ -453,26 +471,53 @@ class ProjectsPage(QWidget):
         )
 
     def _render_your_loras_cards(self) -> None:
-        """Render hero 'Your LoRAs' visual cards (1 card per project: thumbnail, trigger, Try / Export / Retrain)."""
+        """Render hero 'Your Projects & LoRAs' visual cards (includes BOTH trained LoRAs and untrained saved projects!)."""
         _clear_layout(self.loras_grid)
-        visible = [
+        visible_runs = [
             r for r in self._snapshot.runs
             if self._active_filter == "all" or r.modality == self._active_filter
         ]
-        # Pick best/latest representative run per project
-        by_project: Dict[str, List[TrainingRunRecord]] = {}
-        for r in visible:
-            by_project.setdefault(r.project_name, []).append(r)
+        visible_projects = [
+            p for p in self._snapshot.projects
+            if self._active_filter == "all" or p.modality == self._active_filter
+        ]
 
-        self.loras_hdr_lbl.setText(f"Your LoRAs ({len(by_project)})")
-        if not by_project:
+        # Build unified card descriptors: saved projects first (trained OR untrained!), plus any run-only legacy projects
+        by_run_project: Dict[str, List[TrainingRunRecord]] = {}
+        for r in visible_runs:
+            by_run_project.setdefault(r.project_name, []).append(r)
+
+        card_entries: List[tuple[Optional[SavedProjectRecord], List[TrainingRunRecord], str]] = []
+        covered_run_projects: set[str] = set()
+        for proj in visible_projects:
+            matched: List[TrainingRunRecord] = []
+            try:
+                pdir_key = str(proj.project_dir.resolve()).lower()
+            except OSError:
+                pdir_key = str(proj.project_dir).lower()
+            for r in visible_runs:
+                try:
+                    rpar_key = str(r.run_dir.parent.resolve()).lower()
+                except OSError:
+                    rpar_key = str(r.run_dir.parent).lower()
+                if rpar_key == pdir_key or r.project_name == proj.project_name:
+                    matched.append(r)
+                    covered_run_projects.add(r.project_name)
+            card_entries.append((proj, matched, proj.project_name))
+
+        for pname, pruns in by_run_project.items():
+            if pname not in covered_run_projects:
+                card_entries.append((None, pruns, pname))
+
+        self.loras_hdr_lbl.setText(f"Your Projects & LoRAs ({len(card_entries)})")
+        if not card_entries:
             empty_card = QFrame()
             empty_card.setObjectName("SubCard")
             ec = QHBoxLayout(empty_card)
             ec.setContentsMargins(14, 12, 14, 12)
             ec.setSpacing(12)
             lbl = QLabel(
-                "<b>No trained LoRAs yet.</b><br/>"
+                "<b>No LoRA projects yet.</b><br/>"
                 f"<span style='color:{PALETTE['text_muted']};'>Click '+ New LoRA Project' to name your first LoRA, "
                 "build a guided dataset, and launch training.</span>"
             )
@@ -485,16 +530,19 @@ class ProjectsPage(QWidget):
             self.loras_grid.addWidget(empty_card, 0, 0, 1, 3)
             return
 
-        for idx, (pname, pruns) in enumerate(list(by_project.items())[:6]):
-            # Prefer real ready run with lowest loss, else newest run
-            real_runs = [r for r in pruns if r.is_adapter_ready]
-            pool = real_runs or pruns
-            hero = min(
-                pool,
-                key=lambda r: (r.final_loss if r.final_loss is not None else 9999.0),
-            )
+        for idx, (proj, pruns, pname) in enumerate(card_entries[:9]):
+            hero: Optional[TrainingRunRecord] = None
+            if pruns:
+                real_runs = [r for r in pruns if r.is_adapter_ready]
+                pool = real_runs or pruns
+                hero = min(
+                    pool,
+                    key=lambda r: (r.final_loss if r.final_loss is not None else 9999.0),
+                )
+            mod_val = proj.modality if proj is not None else (hero.modality if hero is not None else Modality.IMAGE.value)
+            model_badge = proj.model_short_name if proj is not None else (hero.model_short_name if hero is not None else "LoRA")
             try:
-                accent = get_modality_spec(Modality(hero.modality)).accent_hex
+                accent = get_modality_spec(Modality(mod_val)).accent_hex
             except Exception:
                 accent = PALETTE["accent"]
 
@@ -507,12 +555,11 @@ class ProjectsPage(QWidget):
             top_row = QHBoxLayout()
             top_row.setSpacing(10)
 
-            # Thumbnail or crisp modality emblem
             thumb_lbl = QLabel()
             thumb_lbl.setFixedSize(56, 56)
             thumb_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             loaded_thumb = False
-            if hero.sample_images:
+            if hero is not None and hero.sample_images:
                 reader = QImageReader(str(hero.sample_images[0]))
                 reader.setAutoTransform(True)
                 sz = reader.size()
@@ -526,7 +573,7 @@ class ProjectsPage(QWidget):
                     )
                     loaded_thumb = True
             if not loaded_thumb:
-                emblem = {"image": "IMG", "text": "LLM", "voice": "VOX"}.get(hero.modality, "LORA")
+                emblem = {"image": "IMG", "text": "LLM", "voice": "VOX"}.get(mod_val, "LORA")
                 thumb_lbl.setText(emblem)
                 thumb_lbl.setStyleSheet(
                     f"background-color: {PALETTE['bg_card']}; color: {accent}; border: 1px solid {accent}; "
@@ -541,17 +588,25 @@ class ProjectsPage(QWidget):
             p_lbl = QLabel(pname)
             p_lbl.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {PALETTE['text_primary']}; background: transparent;")
             name_row.addWidget(p_lbl, 1)
-            name_row.addWidget(BadgePill(hero.model_short_name, accent))
+            name_row.addWidget(BadgePill(model_badge, accent))
             info_col.addLayout(name_row)
 
-            if hero.modality == Modality.IMAGE.value and hero.trigger_word:
-                sub_line = f"Trigger: <b>{hero.trigger_word}</b>"
-            elif hero.modality == Modality.VOICE.value and hero.speaker_name:
-                sub_line = f"Voice: <b>{hero.speaker_name}</b>"
+            if hero is not None:
+                if mod_val == Modality.IMAGE.value and hero.trigger_word:
+                    sub_line = f"Trigger: <b>{hero.trigger_word}</b>"
+                elif mod_val == Modality.VOICE.value and hero.speaker_name:
+                    sub_line = f"Voice: <b>{hero.speaker_name}</b> • {len(pruns)} run(s)"
+                else:
+                    sub_line = f"{hero.status} • {len(pruns)} run(s)"
+                loss_bit = f" • Best {hero.final_loss:.4f}" if hero.final_loss is not None else ""
+                meta_txt = f"{sub_line}{loss_bit}"
             else:
-                sub_line = f"{hero.status} • {len(pruns)} run(s)"
-            loss_bit = f" • Best {hero.final_loss:.4f}" if hero.final_loss is not None else ""
-            meta_lbl = QLabel(f"{sub_line}{loss_bit}")
+                ds_dirs = proj.all_dataset_dirs() if proj is not None else []
+                ds_bit = f"{len(ds_dirs)} dataset(s)" if ds_dirs else "No dataset yet"
+                upd_bit = f" • Saved {format_timestamp_short(proj.updated_at)}" if (proj and proj.updated_at) else ""
+                meta_txt = f"Draft (0 runs) • {ds_bit}{upd_bit}"
+
+            meta_lbl = QLabel(meta_txt)
             meta_lbl.setWordWrap(True)
             meta_lbl.setStyleSheet(f"font-size: 11px; color: {PALETTE['text_muted']}; background: transparent;")
             info_col.addWidget(meta_lbl)
@@ -560,28 +615,38 @@ class ProjectsPage(QWidget):
 
             btn_row = QHBoxLayout()
             btn_row.setSpacing(6)
-            target_path = str(hero.output_file if (hero.output_file and hero.output_file.exists()) else hero.run_dir)
 
-            try_b = QPushButton("Try →")
-            try_b.setObjectName("CompactSuccess")
-            try_b.setCursor(Qt.CursorShape.PointingHandCursor)
-            try_b.clicked.connect(lambda _c=False, tp=target_path: self.try_lora_requested.emit(tp))
-            btn_row.addWidget(try_b)
+            if proj is not None:
+                open_b = QPushButton("Open Project")
+                open_b.setObjectName("CompactAction")
+                open_b.setCursor(Qt.CursorShape.PointingHandCursor)
+                open_b.clicked.connect(lambda _c=False, pf=str(proj.project_file): self.open_project_requested.emit(pf))
+                btn_row.addWidget(open_b)
 
-            exp_b = QPushButton("Export…")
-            exp_b.setObjectName("CompactSecondary")
-            exp_b.setCursor(Qt.CursorShape.PointingHandCursor)
-            exp_b.clicked.connect(lambda _c=False, tp=target_path: self.export_lora_requested.emit(tp))
-            btn_row.addWidget(exp_b)
+            if hero is not None:
+                target_path = str(hero.output_file if (hero.output_file and hero.output_file.exists()) else hero.run_dir)
+                try_b = QPushButton("Try →")
+                try_b.setObjectName("CompactSuccess")
+                try_b.setCursor(Qt.CursorShape.PointingHandCursor)
+                try_b.clicked.connect(lambda _c=False, tp=target_path: self.try_lora_requested.emit(tp))
+                btn_row.addWidget(try_b)
 
-            retrain_b = QPushButton("Retrain")
-            retrain_b.setObjectName("CompactAction")
-            retrain_b.setCursor(Qt.CursorShape.PointingHandCursor)
-            has_cfg = bool(hero.config_path and hero.config_path.is_file())
-            retrain_b.setEnabled(has_cfg)
-            if has_cfg:
-                retrain_b.clicked.connect(lambda _c=False, cp=str(hero.config_path): self.load_config_requested.emit(cp))
-            btn_row.addWidget(retrain_b)
+                exp_b = QPushButton("Export…")
+                exp_b.setObjectName("CompactSecondary")
+                exp_b.setCursor(Qt.CursorShape.PointingHandCursor)
+                exp_b.clicked.connect(lambda _c=False, tp=target_path: self.export_lora_requested.emit(tp))
+                btn_row.addWidget(exp_b)
+
+                if proj is None:
+                    retrain_b = QPushButton("Retrain")
+                    retrain_b.setObjectName("CompactAction")
+                    retrain_b.setCursor(Qt.CursorShape.PointingHandCursor)
+                    has_cfg = bool(hero.config_path and hero.config_path.is_file())
+                    retrain_b.setEnabled(has_cfg)
+                    if has_cfg:
+                        retrain_b.clicked.connect(lambda _c=False, cp=str(hero.config_path): self.load_config_requested.emit(cp))
+                    btn_row.addWidget(retrain_b)
+
             btn_row.addStretch()
             c_lay.addLayout(btn_row)
 

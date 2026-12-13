@@ -34,6 +34,7 @@ from lora_studio.core.dataset import scan_dataset
 from lora_studio.core.presets import (
     Modality,
     ModelFamily,
+    estimate_voice_time_hint,
     get_modality_spec,
     get_model_spec,
     get_preset_params,
@@ -402,18 +403,28 @@ class TrainPage(QWidget):
         mspec = get_model_spec(self.config.get_model_family())
         pspec = get_preset_spec(self.config.get_preset())
         hp = get_preset_params(self.config.get_model_family(), self.config.get_preset())
-        est_steps = self.config.estimate_total_steps(item_count)
+        est_steps = self.config.estimate_total_steps(item_count, val_fraction=0.10)
         est_disk_mb = estimate_run_disk_mb(
             self.config.get_model_family(),
             self.config.lora_rank,
             self.config.epochs,
             self.config.save_every_n_epochs,
         )
+        time_hint = (
+            estimate_voice_time_hint(
+                self.config.get_model_family(),
+                self.config.get_preset(),
+                item_count,
+                self.config.epochs,
+            )
+            if modality == Modality.VOICE
+            else hp.estimated_time_hint
+        )
 
         summary_line = (
             f"<b>Plan ({mod_spec.name}):</b> {self.config.project_name or '(unnamed)'} • "
             f"{mspec.short_name} ({pspec.name}) • "
-            f"{item_label} • ~{est_steps} steps • Est. {hp.estimated_time_hint} • ~{est_disk_mb:.0f} MB disk • "
+            f"{item_label} • ~{est_steps} steps • Est. {time_hint} • ~{est_disk_mb:.0f} MB disk • "
             f"Output: <code>{self.config.project_output_path()}</code>"
         )
 

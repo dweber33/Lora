@@ -6,12 +6,15 @@ import os
 from pathlib import Path
 from typing import List, Optional
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMenu,
+    QMessageBox,
     QPushButton,
     QStackedWidget,
     QVBoxLayout,
@@ -20,8 +23,9 @@ from PySide6.QtWidgets import (
 
 from lora_studio import __app_name__, __version__
 from lora_studio.core.config import TrainingConfig, default_output_dir
-from lora_studio.core.presets import Modality, ModelFamily, QualityPreset, get_modality_spec
-from lora_studio.core.project_state import ProjectState
+from lora_studio.core.presets import Modality, ModelFamily, QualityPreset, get_modality_spec, get_model_spec
+from lora_studio.core.project_state import PROJECT_FILENAME, ProjectState
+from lora_studio.core.project_tracker import find_owning_project_for_dataset, scan_saved_projects
 from lora_studio.core.system_info import query_gpu_info
 from lora_studio.ui.dataset_builder_dialog import DatasetBuilderDialog
 from lora_studio.ui.export_dialog import ExportLoRADialog
@@ -61,6 +65,13 @@ class MainWindow(QMainWindow):
             if restore_last_project is not None
             else (app_state_path is not None or os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen")
         )
+        self._app_state_path = app_state_path
+        self._dirty = False
+        self._autosave_timer = QTimer(self)
+        self._autosave_timer.setSingleShot(True)
+        self._autosave_timer.setInterval(1000)
+        self._autosave_timer.timeout.connect(self._run_autosave)
+
         self.project_state = ProjectState(self.config, app_state_path=app_state_path, parent=self)
         if self._persist_enabled:
             self.project_state.restore_last_project()
@@ -88,11 +99,45 @@ class MainWindow(QMainWindow):
         sb_layout.addWidget(brand_sub)
         sb_layout.addSpacing(8)
 
+        # Active Project Header + Recent-Project Switcher + Live Saved Indicator
+        self.project_header_card = QFrame()
+        self.project_header_card.setObjectName("Card")
+        ph_lay = QVBoxLayout(self.project_header_card)
+        ph_lay.setContentsMargins(10, 8, 10, 8)
+        ph_lay.setSpacing(4)
+
+        ph_top = QHBoxLayout()
+        ph_top.setSpacing(6)
+        ph_tag = QLabel("ACTIVE PROJECT")
+        ph_tag.setObjectName("SidebarSection")
+        ph_top.addWidget(ph_tag, 1)
+
+        self.save_status_lbl = QLabel("Saved ✓")
+        self.save_status_lbl.setStyleSheet("font-size: 10px; font-weight: 700; color: #6EE7B7; background: transparent;")
+        ph_top.addWidget(self.save_status_lbl)
+        ph_lay.addLayout(ph_top)
+
+        self.project_switcher_btn = QPushButton("my_first_lora ▾")
+        self.project_switcher_btn.setObjectName("SecondaryButton")
+        self.project_switcher_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.project_switcher_btn.setToolTip("Switch between recent projects, start a new project, or open a saved project.json")
+        self.project_switcher_menu = QMenu(self)
+        self.project_switcher_menu.aboutToShow.connect(self._rebuild_recent_projects_menu)
+        self.project_switcher_btn.setMenu(self.project_switcher_menu)
+        ph_lay.addWidget(self.project_switcher_btn)
+
+        self.project_meta_lbl = QLabel("")
+        self.project_meta_lbl.setWordWrap(True)
+        self.project_meta_lbl.setStyleSheet("font-size: 11px; color: #94A3B8; background: transparent;")
+        ph_lay.addWidget(self.project_meta_lbl)
+        sb_layout.addWidget(self.project_header_card)
+        sb_layout.addSpacing(4)
+
         # Active modality pill
         self.mode_pill = QLabel()
         self.mode_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
         sb_layout.addWidget(self.mode_pill)
-        sb_layout.addSpacing(10)
+        sb_layout.addSpacing(8)
 
         ws_hdr = QLabel("WORKSPACE")
         ws_hdr.setObjectName("SidebarSection")
@@ -175,7 +220,11 @@ class MainWindow(QMainWindow):
 
         # Page stack (0 = Projects & Stats landing hub; 1..5 = Guided Steps 1-5; 6 = Learn & Setup)
         self.stack = QStackedWidget()
-        self.projects_page = ProjectsPage(self.config)
+        self.projects_page = ProjectsPage(
+            self.config,
+            app_state_path=app_state_path,
+            include_recent_projects=self._persist_enabled,
+        )
         self.setup_page = SetupPage(self.config, self.gpu_info)
         self.dataset_page = DatasetPage(self.config)
         self.settings_page = SettingsPage(self.config)
@@ -194,12 +243,13 @@ class MainWindow(QMainWindow):
 
         # Cross-page sync
         self.projects_page.new_project_requested.connect(self.start_new_project)
+        self.projects_page.open_project_requested.connect(self.open_project_file)
         self.projects_page.resume_session_requested.connect(self.resume_builder_session)
         self.projects_page.load_config_requested.connect(self.load_run_config_into_studio)
         self.projects_page.try_lora_requested.connect(self.try_lora_in_playground)
         self.projects_page.export_lora_requested.connect(self.open_export_dialog)
 
-        self.setup_page.preset_applied.connect(self._sync_all_pages)
+        self.setup_page.preset_applied.connect(self._on_preset_applied)
         self.setup_page.project_name_changed.connect(self._on_project_name_changed)
         self.setup_page.next_requested.connect(lambda: self.select_page(2))
 
@@ -233,8 +283,117 @@ class MainWindow(QMainWindow):
         )
 
         self._refresh_mode_pill()
+        self._refresh_project_header()
         install_scroll_wheel_guard(self)
         self.select_page(0)
+
+    def _on_preset_applied(self) -> None:
+        self._sync_all_pages()
+        self._schedule_autosave()
+
+    def _schedule_autosave(self) -> None:
+        self._dirty = True
+        self._refresh_project_header()
+        if self._persist_enabled and self.config.project_name.strip():
+            self._autosave_timer.start()
+
+    def _run_autosave(self) -> None:
+        if not self._persist_enabled or not self.config.project_name.strip():
+            return
+        try:
+            saved = self.project_state.save_current_project(remember=True)
+            if saved is not None:
+                self._dirty = False
+        except Exception:
+            pass
+        self._refresh_project_header()
+
+    def flush_autosave(self) -> Optional[Path]:
+        """Immediately save any pending project edits so switching or creating a project never drops changes."""
+        self._autosave_timer.stop()
+        if not self._persist_enabled or not self.config.project_name.strip():
+            return None
+        try:
+            saved = self.project_state.save_current_project(remember=True)
+            if saved is not None:
+                self._dirty = False
+                self._refresh_project_header()
+                return saved
+        except Exception:
+            pass
+        return None
+
+    def _refresh_project_header(self) -> None:
+        pname = self.config.project_name.strip() or "(unnamed project)"
+        self.setWindowTitle(f"{pname} — {__app_name__} v{__version__}")
+        display_btn = pname if len(pname) <= 22 else f"{pname[:20]}…"
+        self.project_switcher_btn.setText(f"{display_btn.replace('&', '&&')} ▾")
+
+        try:
+            model_short = get_model_spec(self.config.get_model_family()).short_name
+        except Exception:
+            model_short = self.config.model_family
+        if self.config.get_modality() == Modality.VOICE:
+            ds_cnt = len(self.config.enabled_voice_dataset_dirs())
+            ds_txt = f"{ds_cnt} dataset{'s' if ds_cnt != 1 else ''}" if ds_cnt else "No dataset"
+        else:
+            ds_txt = Path(self.config.dataset_dir).name if self.config.dataset_dir.strip() else "No dataset"
+        self.project_meta_lbl.setText(f"{model_short} • {ds_txt}")
+
+        if self._dirty:
+            self.save_status_lbl.setText("Saving…" if self._autosave_timer.isActive() else "Unsaved")
+            self.save_status_lbl.setStyleSheet("font-size: 10px; font-weight: 700; color: #FDE68A; background: transparent;")
+        elif self.project_state.active_project_file is not None:
+            self.save_status_lbl.setText("Saved ✓")
+            self.save_status_lbl.setStyleSheet("font-size: 10px; font-weight: 700; color: #6EE7B7; background: transparent;")
+        else:
+            self.save_status_lbl.setText("Draft")
+            self.save_status_lbl.setStyleSheet("font-size: 10px; font-weight: 700; color: #94A3B8; background: transparent;")
+
+    def _rebuild_recent_projects_menu(self) -> None:
+        self.project_switcher_menu.clear()
+        recents = self.project_state.recent_project_entries()
+        active_path = (
+            str(self.project_state.active_project_file.resolve()).lower()
+            if self.project_state.active_project_file is not None
+            else ""
+        )
+        if recents:
+            for entry in recents:
+                p_str = entry["path"]
+                is_cur = str(Path(p_str).resolve()).lower() == active_path if active_path else False
+                prefix = "● " if is_cur else "   "
+                lbl = f"{prefix}{entry['name']}  ({entry['modality'].title()})".replace("&", "&&")
+                act = self.project_switcher_menu.addAction(lbl)
+                act.triggered.connect(lambda _c=False, pf=p_str: self.open_project_file(pf))
+            self.project_switcher_menu.addSeparator()
+        new_act = self.project_switcher_menu.addAction("+ New LoRA Project")
+        new_act.triggered.connect(self.start_new_project)
+        open_act = self.project_switcher_menu.addAction("Open Project File…")
+        open_act.triggered.connect(self._browse_open_project_file)
+
+    def _browse_open_project_file(self) -> None:
+        start = self.config.output_dir or default_output_dir()
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Open LoRA Studio Project",
+            start,
+            "LoRA Studio Project (project.json config.json);;JSON Files (*.json)",
+        )
+        if path:
+            self.open_project_file(path)
+
+    def open_project_file(self, project_path: str) -> bool:
+        """Flush current edits, open a saved project.json, and sync the whole workspace."""
+        self.flush_autosave()
+        if not self.project_state.load_config_file(project_path, remember=self._persist_enabled):
+            return False
+        self._dirty = False
+        self.setup_page.reset_auto_sync_tracking()
+        self._sync_all_pages()
+        self._refresh_project_header()
+        self.select_page(1)
+        return True
 
     def _on_learning_depth_changed(self, depth: str) -> None:
         self.depth_switch.set_depth(depth, emit_signal=False)
@@ -281,22 +440,35 @@ class MainWindow(QMainWindow):
             self.guide_page.refresh_status()
 
     def start_new_project(self) -> None:
-        """Reset to a clean new LoRA project and jump straight to Step 1 (Project & Preset)."""
+        """Flush unsaved changes on the current project, then reset to a clean new LoRA project on Step 1."""
+        # CRITICAL: Never silently discard unsaved edits when starting a new project!
+        if self._persist_enabled and (self._dirty or self.project_state.active_project_file is not None):
+            self.flush_autosave()
         default_model = (
             ModelFamily.SDXL if (self.gpu_info.available and self.gpu_info.vram_total_gb >= 12.0) else ModelFamily.SD15
         )
-        self.project_state.new_project(default_model, preset=QualityPreset.BEGINNER, project_name="new_lora_project")
+        self.project_state.new_project(
+            default_model,
+            preset=QualityPreset.BEGINNER,
+            project_name="new_lora_project",
+            save_existing=False,  # already flushed above
+        )
+        self._dirty = False
         self.setup_page.reset_auto_sync_tracking()
         self._sync_all_pages()
+        self._refresh_project_header()
         self.select_page(1)
         self.setup_page.focus_project_name()
 
     def load_run_config_into_studio(self, config_path: str) -> bool:
-        """Reload a past run's config.json or project.json into the workspace and jump to Step 3."""
+        """Flush current edits, reload a past run's config.json or project.json into the workspace, and jump to Step 3."""
+        self.flush_autosave()
         if not self.project_state.load_config_file(config_path, remember=self._persist_enabled):
             return False
+        self._dirty = False
         self.setup_page.reset_auto_sync_tracking()
         self._sync_all_pages()
+        self._refresh_project_header()
         self.select_page(3)
         return True
 
@@ -320,8 +492,122 @@ class MainWindow(QMainWindow):
         if self._persist_enabled:
             self.project_state.save_current_project(remember=True)
 
-    def resume_builder_session(self, modality_value: str, session_path: str) -> None:
-        """Launch the Guided Dataset Builder straight into Stage 3 with a saved session restored."""
+    def _find_session_owner_project(self, session_dir: Path):
+        out_roots = [Path(default_output_dir())]
+        if self.config.output_dir:
+            out_roots.append(Path(self.config.output_dir))
+        extra_pfs = [Path(e["path"]) for e in self.project_state.recent_project_entries()]
+        projects = scan_saved_projects(out_roots, extra_project_files=extra_pfs)
+        return find_owning_project_for_dataset(session_dir, projects)
+
+    def _current_project_owns_dataset(self, session_dir: Path) -> bool:
+        try:
+            sess_key = str(session_dir.expanduser().resolve()).lower()
+        except OSError:
+            sess_key = str(session_dir).strip().rstrip("/\\").lower()
+        candidates = (
+            self.config.all_voice_dataset_dirs()
+            if self.config.get_modality() == Modality.VOICE
+            else ([self.config.dataset_dir] if self.config.dataset_dir.strip() else [])
+        )
+        for d in candidates:
+            try:
+                d_key = str(Path(d).expanduser().resolve()).lower()
+            except OSError:
+                d_key = str(d).strip().rstrip("/\\").lower()
+            if d_key == sess_key:
+                return True
+        return False
+
+    def resume_builder_session(
+        self,
+        modality_value: str,
+        session_path: str,
+        *,
+        attach_policy: str = "ask",
+    ) -> None:
+        """Launch the Guided Dataset Builder with a saved session, never silently hijacking an unrelated open project.
+
+        `attach_policy`: `"ask"` (default interactive prompt when dataset belongs to another project or current project
+        already has a different dataset), `"open_owner"`, `"attach_current"`, or `"cancel"`.
+        """
+        self.flush_autosave()
+        sess_file = Path(session_path)
+        sess_dir = sess_file.parent if sess_file.is_file() else sess_file
+
+        already_attached = self._current_project_owns_dataset(sess_dir)
+        owner = self._find_session_owner_project(sess_dir)
+        cur_has_other_ds = bool(self.config.dataset_dir.strip()) and not already_attached
+        owner_is_other = False
+        if owner is not None:
+            cur_pid = self.config.project_id.strip()
+            cur_pfile = (
+                str(self.project_state.active_project_file.resolve()).lower()
+                if self.project_state.active_project_file is not None
+                else ""
+            )
+            owner_pfile = str(owner.project_file.resolve()).lower()
+            owner_is_other = (bool(cur_pid) and bool(owner.project_id) and cur_pid != owner.project_id) or (
+                owner_pfile != cur_pfile
+            )
+
+        attach_to_current = already_attached or (owner is None and not cur_has_other_ds)
+
+        if not attach_to_current:
+            choice = attach_policy
+            if choice == "ask":
+                msg = QMessageBox(self)
+                msg.setWindowTitle("Which Project Should Open This Dataset?")
+                ds_name = sess_dir.name
+                cur_name = self.config.project_name or "(current project)"
+                if owner is not None and owner_is_other:
+                    msg.setText(
+                        f"The recording session '{ds_name}' belongs to project '{owner.project_name}', "
+                        f"not your currently open project '{cur_name}'."
+                    )
+                    open_btn = msg.addButton(f"Open '{owner.project_name}' && Resume", QMessageBox.ButtonRole.AcceptRole)
+                    attach_btn = msg.addButton(f"Attach to '{cur_name}'", QMessageBox.ButtonRole.ActionRole)
+                    cancel_btn = msg.addButton(QMessageBox.StandardButton.Cancel)
+                    msg.exec()
+                    clicked = msg.clickedButton()
+                    if clicked == open_btn:
+                        choice = "open_owner"
+                    elif clicked == attach_btn:
+                        choice = "attach_current"
+                    else:
+                        choice = "cancel"
+                else:
+                    msg.setText(
+                        f"Your currently open project '{cur_name}' already uses a different dataset "
+                        f"('{Path(self.config.dataset_dir).name}').\n\n"
+                        f"Do you want to edit '{ds_name}' without changing '{cur_name}', or attach '{ds_name}' to '{cur_name}'?"
+                    )
+                    edit_only_btn = msg.addButton("Edit Session Only (Keep Current Project)", QMessageBox.ButtonRole.AcceptRole)
+                    attach_btn = msg.addButton(f"Attach to '{cur_name}'", QMessageBox.ButtonRole.ActionRole)
+                    cancel_btn = msg.addButton(QMessageBox.StandardButton.Cancel)
+                    msg.exec()
+                    clicked = msg.clickedButton()
+                    if clicked == edit_only_btn:
+                        choice = "edit_only"
+                    elif clicked == attach_btn:
+                        choice = "attach_current"
+                    else:
+                        choice = "cancel"
+
+            if choice == "cancel":
+                return
+            if choice == "open_owner" and owner is not None:
+                if self.project_state.load_config_file(owner.project_file, remember=self._persist_enabled):
+                    self._dirty = False
+                    self.setup_page.reset_auto_sync_tracking()
+                    self._sync_all_pages()
+                    self._refresh_project_header()
+                    attach_to_current = True
+            elif choice == "attach_current":
+                attach_to_current = True
+            elif choice == "edit_only":
+                attach_to_current = False
+
         try:
             mod = Modality(modality_value)
         except Exception:
@@ -333,14 +619,14 @@ class MainWindow(QMainWindow):
             mod,
             current_model=cur_model,
             current_preset=cur_preset,
-            project_name=self.config.project_name,
+            project_name=self.config.project_name if attach_to_current else sess_dir.name,
             initial_trigger_word=self.config.trigger_word,
-            initial_speaker_name=self.config.speaker_name,
-            resume_session_path=Path(session_path),
+            initial_speaker_name=self.config.speaker_name if attach_to_current else sess_dir.name,
+            resume_session_path=sess_file,
             parent=self,
         )
         accepted = dlg.exec() == DatasetBuilderDialog.DialogCode.Accepted and dlg.result_data is not None
-        if accepted and dlg.result_data is not None:
+        if accepted and dlg.result_data is not None and attach_to_current:
             if self.config.get_modality() != mod:
                 gpu_gb = self.gpu_info.vram_total_gb if self.gpu_info.available else 0.0
                 self.project_state.set_modality(mod, gpu_vram_gb=gpu_gb)
@@ -348,12 +634,15 @@ class MainWindow(QMainWindow):
             self._sync_all_pages()
             if self._persist_enabled:
                 self.project_state.save_current_project(remember=True)
+                self._dirty = False
+            self._refresh_project_header()
             self.select_page(2)
         elif self.stack.currentIndex() == 0:
             self.projects_page.refresh_async()
 
     def _sync_all_pages(self) -> None:
         self._refresh_mode_pill()
+        self._refresh_project_header()
         self.setup_page.refresh_from_config()
         self.dataset_page.refresh_from_config()
         self.settings_page.refresh_from_config()
@@ -365,13 +654,16 @@ class MainWindow(QMainWindow):
         self.dataset_page.sync_trigger_display()
         self.settings_page.refresh_from_config()
         self.train_page.schedule_preflight()
+        self._schedule_autosave()
 
     def _on_dataset_or_settings_changed(self) -> None:
         self.setup_page.refresh_from_config()
         # Debounced so typing in Settings or Dataset never triggers synchronous scans per keystroke
         self.train_page.schedule_preflight()
+        self._schedule_autosave()
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._autosave_timer.stop()
         if self._persist_enabled and self.config.project_name.strip():
             try:
                 self.project_state.save_current_project(remember=True)

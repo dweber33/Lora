@@ -602,7 +602,7 @@ def recommend_voice_training_epochs(
         elif n >= 120:
             rec_ep = 5 if preset == QualityPreset.HIGH_QUALITY else 4
             rec_save = 1
-            tier_lbl = "Medium (180–250 clips)"
+            tier_lbl = "Medium (120–349 clips)"
             reason = (
                 f"With {n} clips, {rec_ep} epochs keeps total optimizer steps in {engine_lbl}'s sweet spot "
                 "so expressive cadence shines without memorizing individual takes."
@@ -621,7 +621,7 @@ def recommend_voice_training_epochs(
         elif n >= 120:
             rec_ep = 20
             rec_save = 5
-            tier_lbl = "Medium (180–250 clips)"
+            tier_lbl = "Medium (120–349 clips)"
             reason = f"With {n} clips, {rec_ep} epochs balances SpeechT5 adaptation speed and clarity."
         else:
             rec_ep = hp.epochs
@@ -638,7 +638,7 @@ def recommend_voice_training_epochs(
         elif n >= 120:
             rec_ep = 4
             rec_save = 1
-            tier_lbl = "Medium (180–250 clips)"
+            tier_lbl = "Medium (120–349 clips)"
             reason = f"With {n} clips, {rec_ep} epochs keeps Whisper accurate and prevents memorization."
         else:
             rec_ep = hp.epochs
@@ -654,3 +654,45 @@ def recommend_voice_training_epochs(
         reason=reason,
         should_adjust=should_adjust,
     )
+
+
+def estimate_voice_time_hint(
+    model_family: ModelFamily,
+    preset: QualityPreset,
+    clip_count: int,
+    epochs: int,
+) -> str:
+    """Scale estimated training duration dynamically with actual active clip count & epochs (never stuck on '(60 clips)')."""
+    hp = get_preset_params(model_family, preset)
+    n = max(0, int(clip_count or 0))
+    if n <= 0:
+        return hp.estimated_time_hint
+    base_clips = 50.0 if model_family in (ModelFamily.WHISPER_SMALL, ModelFamily.WHISPER_MEDIUM) else 60.0
+    base_ep = max(1.0, float(hp.epochs))
+    cur_ep = max(1.0, float(epochs or hp.epochs))
+    # Rough minutes at baseline preset
+    base_lo_hi = {
+        (ModelFamily.VOXCPM2, QualityPreset.BEGINNER): (8.0, 15.0),
+        (ModelFamily.VOXCPM2, QualityPreset.BALANCED): (12.0, 22.0),
+        (ModelFamily.VOXCPM2, QualityPreset.HIGH_QUALITY): (18.0, 32.0),
+        (ModelFamily.ORPHEUS_3B, QualityPreset.BEGINNER): (8.0, 14.0),
+        (ModelFamily.ORPHEUS_3B, QualityPreset.BALANCED): (12.0, 20.0),
+        (ModelFamily.ORPHEUS_3B, QualityPreset.HIGH_QUALITY): (18.0, 30.0),
+        (ModelFamily.SPEECHT5_TTS, QualityPreset.BEGINNER): (4.0, 8.0),
+        (ModelFamily.SPEECHT5_TTS, QualityPreset.BALANCED): (8.0, 15.0),
+        (ModelFamily.SPEECHT5_TTS, QualityPreset.HIGH_QUALITY): (12.0, 22.0),
+        (ModelFamily.WHISPER_SMALL, QualityPreset.BEGINNER): (3.0, 6.0),
+        (ModelFamily.WHISPER_SMALL, QualityPreset.BALANCED): (6.0, 12.0),
+        (ModelFamily.WHISPER_SMALL, QualityPreset.HIGH_QUALITY): (10.0, 18.0),
+        (ModelFamily.WHISPER_MEDIUM, QualityPreset.BEGINNER): (6.0, 12.0),
+        (ModelFamily.WHISPER_MEDIUM, QualityPreset.BALANCED): (12.0, 22.0),
+        (ModelFamily.WHISPER_MEDIUM, QualityPreset.HIGH_QUALITY): (20.0, 35.0),
+    }
+    lo_b, hi_b = base_lo_hi.get((model_family, preset), (8.0, 15.0))
+    scale = (n / base_clips) * (cur_ep / base_ep)
+    # Fixed startup/load overhead (~2 min) + scaled training time
+    lo_m = max(2, int(round(2.0 + max(0.0, lo_b - 2.0) * scale)))
+    hi_m = max(lo_m + 2, int(round(2.0 + max(0.0, hi_b - 2.0) * scale)))
+    if hi_m >= 90:
+        return f"~{lo_m / 60.0:.1f}-{hi_m / 60.0:.1f} hr ({n} clips)"
+    return f"~{lo_m}-{hi_m} min ({n} clips)"
