@@ -2,6 +2,16 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.21.0] — 2026-12-13
+
+### Added
+- **VoxCPM2 (`openbmb/VoxCPM2`) Native 48 kHz Voice LoRA Training, Evaluation & Export (`lora_studio/core/voxcpm_bridge.py`, `presets.py`, `trainer.py`, `inference.py`, `export_tools.py`, `project_tracker.py`, `system_info.py`, `setup_page.py`, `settings_page.py`, `train_page.py`, `test_page.py`):**
+  - Added **VoxCPM2 (48 kHz Studio Voice Cloning)** as a first-class Voice model on Step 1 with **Beginner**, **Balanced**, and **High Quality** presets, LoRA anatomy / VRAM breakdown estimates, `48000 Hz` sample-rate support in Step 3, and smart dataset-size epoch scaling (~60 / ~200 / 400+ clips).
+  - **16 GB GPU-Friendly Real LoRA Training:** Pre-encodes all training & validation clips once through VoxCPM2's **AudioVAE V2**, offloads the frozen AudioVAE to CPU, drops unused inference KV caches, casts frozen base weights to `bf16` while keeping LoRA weights in `fp32`, and enables non-reentrant gradient checkpointing on VoxCPM2's MiniCPM LM blocks so the 2B model fits comfortably in ~10–13 GB VRAM (ideal for 16 GB GPUs like RTX 5070 Ti!). Automatically strips any Orpheus `<gasp>`/`<chuckle>` tags so existing datasets train out of the box.
+  - **Upstream-Compatible LoRA Checkpoints:** Saves `lora_weights.safetensors` + `lora_config.json` per epoch and at completion — loadable directly by both LoRA Studio's **Evaluate & Export** tab and upstream `VoxCPM.from_pretrained(..., lora_weights_path=...)`.
+  - **Instant 48 kHz Base vs. LoRA Comparison + Strength Slider in Step 5:** Loads `openbmb/VoxCPM2` once (`load_denoiser=False`, `optimize=False`), toggles LoRA scaling to `0.0` for Base Voice and `lora_strength` for your Trained Voice, and saves native 48 kHz WAV comparisons plus a ready-to-run `use_my_voice.py` export script.
+  - Added `tests/test_voxcpm2.py` (**108 total tests passing**).
+
 ## [0.20.0] — 2026-12-12
 
 ### Added

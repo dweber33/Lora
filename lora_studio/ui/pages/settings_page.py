@@ -402,7 +402,7 @@ class SettingsPage(QWidget):
         adv_grid.addWidget(self.seq_len_block, 3, 0)
 
         self.sample_rate_combo = QComboBox()
-        for sr in (16000, 22050, 24000):
+        for sr in (16000, 22050, 24000, 48000):
             self.sample_rate_combo.addItem(f"{sr} Hz", sr)
         self.sample_rate_combo.currentIndexChanged.connect(self._write_back)
         self.sample_rate_block = _explained_block(

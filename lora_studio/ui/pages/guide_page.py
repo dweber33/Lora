@@ -34,7 +34,7 @@ GLOSSARY_CARDS = [
         "but each uses its own dataset format and training objective:\n"
         "• Images (SD 1.5, SDXL, Flux): 10–30 photos + .txt captions → .safetensors for ComfyUI / A1111 / Forge.\n"
         "• Text / LLMs (Qwen 2.5, Llama 3.2): JSONL/CSV Prompt → Response examples → PEFT adapter for Transformers / vLLM / Ollama.\n"
-        "• Voice / Audio (Whisper, SpeechT5, Orpheus): 3–15s clean .wav clips + exact transcripts → PEFT audio adapter.",
+        "• Voice / Audio (VoxCPM2 48 kHz, Orpheus 3B 24 kHz, SpeechT5, Whisper): 3–15s clean .wav clips + exact transcripts → Voice LoRA adapter.",
     ),
     (
         "Tips for Image LoRAs (Trigger Words & Captions)",

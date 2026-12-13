@@ -44,8 +44,8 @@ def discover_run_checkpoints(lora_or_run_path: str | Path) -> List[CheckpointEnt
         if not m:
             continue
         ep = int(m.group(1))
-        # PEFT adapters (adapter_config.json) MUST load from the directory; Diffusers Image LoRAs load the .safetensors file
-        if (child / "adapter_config.json").is_file():
+        # PEFT adapters (adapter_config.json) and VoxCPM2 LoRAs (lora_config.json) load from their directory
+        if (child / "adapter_config.json").is_file() or (child / "lora_config.json").is_file():
             target = child
         else:
             st_files = sorted(child.glob("*.safetensors"))
@@ -56,7 +56,7 @@ def discover_run_checkpoints(lora_or_run_path: str | Path) -> List[CheckpointEnt
 
     # Final adapter in run_dir
     final_target: Optional[Path] = None
-    if (run_dir / "adapter_config.json").is_file():
+    if (run_dir / "adapter_config.json").is_file() or (run_dir / "lora_config.json").is_file():
         final_target = run_dir
     elif p.is_file() and p.parent == run_dir:
         final_target = p
@@ -499,7 +499,32 @@ def export_lora_package(
         fam = config.get_model_family() if config is not None else ModelFamily.SPEECHT5_TTS
         base_id = config.base_model if config else "microsoft/speecht5_tts"
         script = export_folder / "use_my_voice.py"
-        if fam == ModelFamily.ORPHEUS_3B:
+        if fam == ModelFamily.VOXCPM2:
+            script.write_text(
+                f'"""Quick-start script to speak with your 48 kHz VoxCPM2 Voice LoRA ({slug})."""\n\n'
+                f"import json\n"
+                f"from pathlib import Path\n"
+                f"import soundfile as sf\n"
+                f"from voxcpm import VoxCPM\n"
+                f"from voxcpm.model.voxcpm2 import LoRAConfig\n\n"
+                f"ADAPTER_DIR = Path(__file__).parent\n"
+                f'meta_path = ADAPTER_DIR / "lora_config.json"\n'
+                f"meta = json.loads(meta_path.read_text(encoding='utf-8')) if meta_path.is_file() else {{}}\n"
+                f'lc = meta.get("lora_config", {{"enable_lm": True, "enable_dit": True, "r": 32, "alpha": 32}})\n'
+                f"lora_cfg = LoRAConfig(**lc)\n"
+                f"model = VoxCPM.from_pretrained(\n"
+                f'    "{base_id}",\n'
+                f"    load_denoiser=False,\n"
+                f"    optimize=False,\n"
+                f"    lora_config=lora_cfg,\n"
+                f"    lora_weights_path=str(ADAPTER_DIR),\n"
+                f")\n"
+                f'wav = model.generate(text="Hello! This is my custom 48 kHz VoxCPM2 studio voice.", cfg_value=2.0, inference_timesteps=10)\n'
+                f'sf.write("sample_output_48k.wav", wav, model.tts_model.sample_rate)\n'
+                f'print(f"Saved sample_output_48k.wav ({{model.tts_model.sample_rate}} Hz)")\n',
+                encoding="utf-8",
+            )
+        elif fam == ModelFamily.ORPHEUS_3B:
             speaker_lbl = (config.speaker_name if config else "") or slug
             script.write_text(
                 f'"""Quick-start script to speak with your 24 kHz Orpheus 3B Voice LoRA ({slug})."""\n\n'

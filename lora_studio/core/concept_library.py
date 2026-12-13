@@ -128,6 +128,7 @@ _MODEL_ARCH_PARAMS: Dict[ModelFamily, Dict[str, float | int]] = {
     ModelFamily.QWEN25_3B: {"base_m": 3090.0, "d_in": 2048, "d_out": 2048, "layers": 252},
     ModelFamily.LLAMA32_3B: {"base_m": 3210.0, "d_in": 3072, "d_out": 3072, "layers": 196},
     ModelFamily.QWEN25_7B: {"base_m": 7610.0, "d_in": 3584, "d_out": 3584, "layers": 196},
+    ModelFamily.VOXCPM2: {"base_m": 2000.0, "d_in": 1536, "d_out": 1536, "layers": 144},
     ModelFamily.ORPHEUS_3B: {"base_m": 3300.0, "d_in": 3072, "d_out": 3072, "layers": 196},
     ModelFamily.SPEECHT5_TTS: {"base_m": 144.0, "d_in": 768, "d_out": 768, "layers": 108},
     ModelFamily.WHISPER_SMALL: {"base_m": 244.0, "d_in": 768, "d_out": 768, "layers": 72},

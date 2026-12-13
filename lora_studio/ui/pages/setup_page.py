@@ -414,7 +414,7 @@ class SetupPage(QWidget):
             q_note = ", 4-Bit QLoRA ON" if self.config.use_4bit_qlora else ""
             tier_hint = (
                 " • Smart Epochs: ~60 clips→6–8 ep, ~200→4–5 ep, 400+→2–3 ep"
-                if current_model == ModelFamily.ORPHEUS_3B
+                if current_model in (ModelFamily.ORPHEUS_3B, ModelFamily.VOXCPM2)
                 else ""
             )
             detail_part = f"Sample Rate {self.config.sample_rate} Hz, Max Clip {self.config.max_audio_seconds}s{q_note}{tier_hint}"

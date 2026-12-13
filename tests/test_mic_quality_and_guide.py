@@ -169,6 +169,7 @@ def test_gui_voice_teleprompter_mic_picker_capture_rate_badge_and_mic_help_dialo
     # Dropdown shows each device's true native rate
     assert dlg.v_mic_combo.itemText(0) == "Headset Microphone (Jabra Evolve2 55) — 48.0 kHz"
     assert dlg.v_mic_combo.itemText(1) == "Headset (Jabra Evolve2 55 Dweb) — 16.0 kHz"
+    dlg.v_mic_combo.setCurrentIndex(0)
     assert "48.0 kHz Native — Studio HD" in dlg.v_mic_quality_badge.text()
 
     # Switch to 16 kHz Bluetooth headset -> amber badge + USB note + Auto stays at 16 kHz

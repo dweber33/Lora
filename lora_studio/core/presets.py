@@ -23,6 +23,7 @@ class ModelFamily(str, Enum):
     LLAMA32_3B = "llama32_3b"
     QWEN25_7B = "qwen25_7b"
     # Voice / Audio models (real audio-grounded models only)
+    VOXCPM2 = "voxcpm2"
     ORPHEUS_3B = "orpheus_3b"
     SPEECHT5_TTS = "speecht5_tts"
     WHISPER_SMALL = "whisper_small"
@@ -254,6 +255,29 @@ MODEL_SPECS: Dict[ModelFamily, ModelSpec] = {
         supports_qlora=True,
     ),
     # --- VOICE / AUDIO MODELS ---
+    ModelFamily.VOXCPM2: ModelSpec(
+        id=ModelFamily.VOXCPM2,
+        modality=Modality.VOICE,
+        name="VoxCPM2 (48 kHz Studio Voice Cloning)",
+        short_name="VoxCPM2",
+        default_repo_id="openbmb/VoxCPM2",
+        badge_meta="48 kHz • 10+ GB VRAM • Ultra HD",
+        resolution=0,
+        max_seq_length=2048,
+        sample_rate=48000,
+        min_vram_gb=10.0,
+        recommended_vram_gb=14.0,
+        summary="OpenBMB's 2B tokenizer-free diffusion-autoregressive TTS with native 48 kHz studio output and official LoRA support (no HF token needed).",
+        best_for="Studio-grade 48 kHz voice cloning, expressive narration, and ultra-crisp vocal timbre from 5+ minutes of clean speech.",
+        beginner_note=(
+            "Pre-caches AudioVAE V2 features, unloads the VAE to CPU, and trains native LoRA layers across VoxCPM2's LM + DiT "
+            "in BF16 with gradient checkpointing (~10–13 GB VRAM — fits comfortably on 16 GB GPUs like RTX 5070 Ti!)."
+        ),
+        default_precision="bf16",
+        lora_target_modules=("q_proj", "k_proj", "v_proj", "o_proj"),
+        supports_qlora=False,
+        requires_hf_token=False,
+    ),
     ModelFamily.ORPHEUS_3B: ModelSpec(
         id=ModelFamily.ORPHEUS_3B,
         modality=Modality.VOICE,
@@ -400,6 +424,7 @@ PRESET_SPECS: Dict[QualityPreset, PresetSpec] = {
             ModelFamily.LLAMA32_3B: _hp(rank=8, alpha=16, lr=2e-4, epochs=3, batch=1, accum=4, sched="cosine", warmup=15, prec="bf16", grad_ckpt=True, seq=512, qlora=False, save_every=1, vram=9.5, time_hint="~3-8 min (200 rows)"),
             ModelFamily.QWEN25_7B: _hp(rank=8, alpha=16, lr=1.5e-4, epochs=2, batch=1, accum=4, sched="cosine", warmup=15, prec="bf16", grad_ckpt=True, seq=512, qlora=True, save_every=1, vram=10.5, time_hint="~6-12 min (4-bit QLoRA)"),
             # Voice / Audio
+            ModelFamily.VOXCPM2: _hp(rank=16, alpha=16, lr=1e-4, epochs=6, batch=1, accum=4, sched="cosine", warmup=20, prec="bf16", grad_ckpt=True, seq=2048, sr=48000, qlora=False, save_every=1, vram=10.5, time_hint="~8-15 min (60 clips)"),
             ModelFamily.ORPHEUS_3B: _hp(rank=16, alpha=32, lr=2e-4, epochs=6, batch=1, accum=4, sched="cosine", warmup=10, prec="bf16", grad_ckpt=True, seq=2048, sr=24000, qlora=True, save_every=1, vram=7.5, time_hint="~8-14 min (60 clips)"),
             ModelFamily.SPEECHT5_TTS: _hp(rank=16, alpha=32, lr=2e-4, epochs=20, batch=1, accum=2, sched="cosine", warmup=25, prec="fp32", grad_ckpt=False, sr=16000, save_every=5, vram=5.5, time_hint="~4-8 min (60 clips)"),
             ModelFamily.WHISPER_SMALL: _hp(rank=8, alpha=16, lr=5e-4, epochs=4, batch=2, accum=2, sched="cosine", warmup=15, prec="bf16", grad_ckpt=False, sr=16000, save_every=2, vram=4.5, time_hint="~3-6 min (50 clips)"),
@@ -427,6 +452,7 @@ PRESET_SPECS: Dict[QualityPreset, PresetSpec] = {
             ModelFamily.LLAMA32_3B: _hp(rank=16, alpha=32, lr=1.5e-4, epochs=4, batch=1, accum=8, sched="cosine", warmup=30, prec="bf16", grad_ckpt=True, seq=1024, qlora=False, save_every=1, vram=11.0, time_hint="~8-18 min (500 rows)"),
             ModelFamily.QWEN25_7B: _hp(rank=16, alpha=32, lr=1e-4, epochs=3, batch=1, accum=8, sched="cosine", warmup=30, prec="bf16", grad_ckpt=True, seq=1024, qlora=True, save_every=1, vram=12.5, time_hint="~15-30 min (4-bit QLoRA)"),
             # Voice / Audio
+            ModelFamily.VOXCPM2: _hp(rank=32, alpha=32, lr=1e-4, epochs=7, batch=1, accum=8, sched="cosine", warmup=30, prec="bf16", grad_ckpt=True, seq=2048, sr=48000, qlora=False, save_every=1, vram=11.5, time_hint="~12-22 min (60 clips)"),
             ModelFamily.ORPHEUS_3B: _hp(rank=32, alpha=64, lr=1.5e-4, epochs=7, batch=1, accum=4, sched="cosine", warmup=15, prec="bf16", grad_ckpt=True, seq=2048, sr=24000, qlora=True, save_every=1, vram=8.5, time_hint="~12-20 min (60 clips)"),
             ModelFamily.SPEECHT5_TTS: _hp(rank=24, alpha=48, lr=1.5e-4, epochs=40, batch=1, accum=2, sched="cosine", warmup=30, prec="fp32", grad_ckpt=False, sr=16000, save_every=10, vram=6.0, time_hint="~8-15 min (60 clips)"),
             ModelFamily.WHISPER_SMALL: _hp(rank=16, alpha=32, lr=3e-4, epochs=6, batch=2, accum=4, sched="cosine", warmup=30, prec="bf16", grad_ckpt=False, sr=16000, save_every=2, vram=5.5, time_hint="~6-12 min (100 clips)"),
@@ -454,6 +480,7 @@ PRESET_SPECS: Dict[QualityPreset, PresetSpec] = {
             ModelFamily.LLAMA32_3B: _hp(rank=32, alpha=64, lr=8e-5, epochs=5, batch=1, accum=8, sched="cosine", warmup=50, prec="bf16", grad_ckpt=True, seq=2048, qlora=False, save_every=1, vram=13.5, time_hint="~20-40 min (1k rows)"),
             ModelFamily.QWEN25_7B: _hp(rank=32, alpha=64, lr=6e-5, epochs=4, batch=1, accum=8, sched="cosine", warmup=50, prec="bf16", grad_ckpt=True, seq=2048, qlora=True, save_every=1, vram=14.5, time_hint="~35-65 min (4-bit QLoRA)"),
             # Voice / Audio
+            ModelFamily.VOXCPM2: _hp(rank=64, alpha=64, lr=8e-5, epochs=8, batch=1, accum=8, sched="cosine", warmup=40, prec="bf16", grad_ckpt=True, seq=2048, sr=48000, qlora=False, save_every=1, vram=13.0, time_hint="~18-32 min (60 clips)"),
             ModelFamily.ORPHEUS_3B: _hp(rank=64, alpha=64, lr=1e-4, epochs=8, batch=1, accum=4, sched="cosine", warmup=20, prec="bf16", grad_ckpt=True, seq=2048, sr=24000, qlora=True, save_every=1, vram=9.5, time_hint="~18-30 min (60 clips)"),
             ModelFamily.SPEECHT5_TTS: _hp(rank=32, alpha=64, lr=1e-4, epochs=60, batch=1, accum=2, sched="cosine", warmup=40, prec="fp32", grad_ckpt=False, sr=16000, save_every=15, vram=6.5, time_hint="~12-22 min (60 clips)"),
             ModelFamily.WHISPER_SMALL: _hp(rank=32, alpha=64, lr=1.5e-4, epochs=10, batch=2, accum=4, sched="cosine", warmup=50, prec="bf16", grad_ckpt=False, sr=16000, save_every=2, vram=6.5, time_hint="~15-25 min (200 clips)"),
@@ -562,7 +589,8 @@ def recommend_voice_training_epochs(
     hp = get_preset_params(model_family, preset)
     n = max(0, int(clip_count))
 
-    if model_family == ModelFamily.ORPHEUS_3B:
+    if model_family in (ModelFamily.ORPHEUS_3B, ModelFamily.VOXCPM2):
+        engine_lbl = "VoxCPM2" if model_family == ModelFamily.VOXCPM2 else "Orpheus 3B"
         if n >= 350:
             rec_ep = 2 if (n >= 700 or preset == QualityPreset.BEGINNER) else 3
             rec_save = 1
@@ -576,7 +604,7 @@ def recommend_voice_training_epochs(
             rec_save = 1
             tier_lbl = "Medium (180–250 clips)"
             reason = (
-                f"With {n} clips, {rec_ep} epochs keeps total optimizer steps in Orpheus 3B's sweet spot "
+                f"With {n} clips, {rec_ep} epochs keeps total optimizer steps in {engine_lbl}'s sweet spot "
                 "so expressive cadence shines without memorizing individual takes."
             )
         else:

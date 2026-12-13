@@ -202,6 +202,7 @@ def test_setup_page_voice_renders_4_models_in_2x2_grid_and_test_page_passes_spea
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
 
+    from lora_studio.core.presets import get_models_for_modality
     from lora_studio.ui.pages.setup_page import SetupPage
     from lora_studio.ui.pages.test_page import TestLoRAPage
 
@@ -211,7 +212,8 @@ def test_setup_page_voice_renders_4_models_in_2x2_grid_and_test_page_passes_spea
     cfg.speaker_name = "daniel"
 
     setup = SetupPage(cfg, GpuInfo(available=True, name="RTX 5070 Ti", vram_total_mb=16384))
-    assert len(setup._model_cards) == 4
+    assert len(setup._model_cards) == len(get_models_for_modality(Modality.VOICE))
+    assert ModelFamily.VOXCPM2 in setup._model_cards
     assert ModelFamily.ORPHEUS_3B in setup._model_cards
     assert setup.model_grid.itemAtPosition(0, 0) is not None
     assert setup.model_grid.itemAtPosition(0, 1) is not None

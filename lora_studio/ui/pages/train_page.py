@@ -384,6 +384,7 @@ class TrainPage(QWidget):
             modality,
             require_qlora=self.config.use_4bit_qlora,
             require_snac=(self.config.get_model_family() == ModelFamily.ORPHEUS_3B),
+            require_voxcpm=(self.config.get_model_family() == ModelFamily.VOXCPM2),
         )
 
         mod_spec = get_modality_spec(modality)

@@ -635,6 +635,8 @@ def _check_ml_imports(config: TrainingConfig) -> Tuple[bool, List[str]]:
         required.append("bitsandbytes")
     if config.get_model_family() == ModelFamily.ORPHEUS_3B:
         required.append("snac")
+    if config.get_model_family() == ModelFamily.VOXCPM2:
+        required.append("voxcpm")
     missing: List[str] = []
     for mod in required:
         try:
@@ -1936,6 +1938,185 @@ def _run_voice_training(
         def save_fn(path: Path) -> None:
             model.save_pretrained(str(path))
             tokenizer.save_pretrained(str(path))
+
+    elif model_family == ModelFamily.VOXCPM2:
+        from huggingface_hub import snapshot_download
+        from voxcpm.model.voxcpm2 import LoRAConfig as VoxCPMLoRAConfig  # type: ignore
+        from voxcpm.model.voxcpm2 import VoxCPM2Model  # type: ignore
+
+        from lora_studio.core.phonetics import clean_text_for_tts
+        from lora_studio.core.voxcpm_bridge import (
+            VOXCPM2_ENCODE_SAMPLE_RATE,
+            collate_voxcpm_batch,
+            enable_voxcpm_gradient_checkpointing,
+            pack_voxcpm_tts_sample,
+            save_voxcpm_lora_checkpoint,
+        )
+
+        repo_or_dir = config.base_model.strip()
+        if Path(repo_or_dir).is_dir():
+            local_vox_dir = repo_or_dir
+        else:
+            emit_event("stage", stage=f"Downloading {model_spec.short_name} snapshot ({repo_or_dir})...")
+            local_vox_dir = snapshot_download(repo_id=repo_or_dir)
+
+        emit_event("stage", stage=f"Loading {model_spec.short_name} (2B 48 kHz TTS) with native LoRA layers...")
+        vox_lora_cfg = VoxCPMLoRAConfig(
+            enable_lm=True,
+            enable_dit=True,
+            enable_proj=False,
+            r=int(config.lora_rank),
+            alpha=int(config.lora_alpha),
+            dropout=0.05,
+        )
+        model = VoxCPM2Model.from_local(
+            local_vox_dir,
+            optimize=False,
+            training=True,
+            device=str(device),
+            lora_config=vox_lora_cfg,
+        )
+        encode_sr = int(getattr(model.audio_vae, "sample_rate", VOXCPM2_ENCODE_SAMPLE_RATE))
+        patch_size = int(getattr(model, "patch_size", 4))
+        max_seq = max(512, int(config.max_seq_length or 2048))
+
+        # Pre-encode all training & validation clips once through AudioVAEV2, then offload VAE to CPU to save VRAM!
+        emit_event("stage", stage=f"Pre-encoding voice clips with VoxCPM2 AudioVAE V2 ({encode_sr} Hz -> 48 kHz latents)...")
+        model.audio_vae = model.audio_vae.to(device, dtype=torch.float32).eval()
+
+        def _pack_vox_clips(clip_list):
+            packed_rows: List[Dict[str, Any]] = []
+            skipped = 0
+            for idx_c, clip in enumerate(clip_list):
+                if _flag_set(cancel_flag):
+                    return None, skipped
+                clean_tx = clean_text_for_tts(clip.transcript).strip()
+                if not clean_tx:
+                    skipped += 1
+                    continue
+                wav_enc = _load_audio_mono(clip.audio_path, encode_sr, effective_max_sec)
+                text_ids = list(model.text_tokenizer(clean_tx))
+                sample = pack_voxcpm_tts_sample(
+                    text_ids,
+                    wav_enc,
+                    model.audio_vae,
+                    patch_size=patch_size,
+                    encode_sample_rate=encode_sr,
+                    max_len=max_seq,
+                )
+                if sample is None:
+                    skipped += 1
+                    continue
+                packed_rows.append(sample)
+                if (idx_c + 1) % 10 == 0 or (idx_c + 1) == len(clip_list):
+                    emit_event("log", message=f"Encoded {idx_c + 1}/{len(clip_list)} voice clips with AudioVAE V2.")
+            return packed_rows, skipped
+
+        vox_train_rows, vox_skipped = _pack_vox_clips(transcribed)
+        if vox_train_rows is None:
+            emit_event("cancelled", message="Training cancelled during VoxCPM2 AudioVAE encoding.")
+            return 0
+        vox_val_rows: List[Dict[str, Any]] = []
+        if val_voice_clips:
+            vr, _ = _pack_vox_clips(val_voice_clips)
+            if vr is None:
+                emit_event("cancelled", message="Training cancelled during VoxCPM2 validation encoding.")
+                return 0
+            vox_val_rows = vr
+
+        if not vox_train_rows:
+            emit_event("error", message="No audio clips produced valid VoxCPM2 AudioVAE features. Verify your .wav files contain audible speech.")
+            return 1
+        if vox_skipped:
+            emit_event("log", message=f"Skipped {vox_skipped} short or empty clip(s) during VoxCPM2 AudioVAE encoding.")
+
+        # Offload frozen AudioVAE to CPU and drop unused inference KV caches (~2.5 GB VRAM saved for 16 GB GPUs!)
+        model.audio_vae = model.audio_vae.to("cpu")
+        if hasattr(model, "base_lm"):
+            model.base_lm.kv_cache = None
+        if hasattr(model, "residual_lm"):
+            model.residual_lm.kv_cache = None
+
+        # Cast frozen base model weights to BF16/FP16 on GPU, keeping trainable LoRA A/B weights in FP32
+        dtype_name = "bfloat16" if weight_dtype == torch.bfloat16 else ("float16" if weight_dtype == torch.float16 else "float32")
+        model.config.dtype = dtype_name
+        for name, param in model.named_parameters():
+            if name.startswith("audio_vae."):
+                param.requires_grad = False
+                continue
+            if "lora_" in name:
+                param.data = param.data.to(device=device, dtype=torch.float32)
+                param.requires_grad = True
+            else:
+                param.data = param.data.to(device=device, dtype=weight_dtype)
+                param.requires_grad = False
+        for name, buf in model.named_buffers():
+            if name.startswith("audio_vae."):
+                continue
+            if buf.is_floating_point():
+                buf.data = buf.data.to(device=device, dtype=weight_dtype)
+            else:
+                buf.data = buf.data.to(device=device)
+
+        if config.gradient_checkpointing:
+            enable_voxcpm_gradient_checkpointing(model)
+            emit_event("log", message="Enabled non-reentrant gradient checkpointing on VoxCPM2 MiniCPM blocks.")
+
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+        class VoxCPMDataset(Dataset):
+            def __init__(self, rows: List[Dict[str, Any]]) -> None:
+                self._rows = rows
+
+            def __len__(self) -> int:
+                return len(self._rows)
+
+            def __getitem__(self, idx: int):
+                return self._rows[idx]
+
+        dataloader = DataLoader(
+            VoxCPMDataset(vox_train_rows),
+            batch_size=config.batch_size,
+            shuffle=True,
+            collate_fn=collate_voxcpm_batch,
+        )
+        if vox_val_rows:
+            val_voice_loader = DataLoader(
+                VoxCPMDataset(vox_val_rows),
+                batch_size=1,
+                shuffle=False,
+                collate_fn=collate_voxcpm_batch,
+            )
+
+        amp_enabled = device.type == "cuda" and weight_dtype in (torch.bfloat16, torch.float16)
+
+        def forward_step(b):
+            with torch.amp.autocast(device_type=device.type, dtype=weight_dtype, enabled=amp_enabled):
+                outputs = model(
+                    text_tokens=b["text_tokens"],
+                    text_mask=b["text_mask"],
+                    audio_feats=b["audio_feats"],
+                    audio_mask=b["audio_mask"],
+                    loss_mask=b["loss_mask"],
+                    position_ids=b["position_ids"],
+                    labels=b["labels"],
+                )
+                return outputs["loss/diff"] + outputs["loss/stop"]
+
+        def save_fn(path: Path) -> None:
+            save_voxcpm_lora_checkpoint(
+                model,
+                path,
+                base_model=config.base_model.strip(),
+                r=int(config.lora_rank),
+                alpha=int(config.lora_alpha),
+                dropout=0.05,
+                enable_lm=True,
+                enable_dit=True,
+                enable_proj=False,
+            )
     else:
         emit_event("error", message=f"Unsupported voice model family: {config.model_family}")
         return 1

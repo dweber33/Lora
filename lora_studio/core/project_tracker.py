@@ -357,7 +357,7 @@ def _parse_run_dir(run_dir: Path) -> Optional[TrainingRunRecord]:
         if cand.exists():
             output_file = cand
     if output_file is None:
-        if (run_dir / "adapter_model.safetensors").is_file():
+        if (run_dir / "adapter_model.safetensors").is_file() or (run_dir / "lora_weights.safetensors").is_file():
             output_file = run_dir
         else:
             st_files = sorted(run_dir.glob("*.safetensors"))
@@ -366,10 +366,10 @@ def _parse_run_dir(run_dir: Path) -> Optional[TrainingRunRecord]:
 
     is_adapter_ready = False
     if not dry_run:
-        if (run_dir / "adapter_model.safetensors").is_file():
+        if (run_dir / "adapter_model.safetensors").is_file() or (run_dir / "lora_weights.safetensors").is_file():
             is_adapter_ready = True
-            if output_file is None or output_file.name == "adapter_model.safetensors":
-                # PEFT adapters are loaded from their containing folder
+            if output_file is None or output_file.name in ("adapter_model.safetensors", "lora_weights.safetensors"):
+                # PEFT & VoxCPM2 adapters are loaded from their containing folder
                 output_file = run_dir
         elif output_file is not None and output_file.is_file() and output_file.suffix.lower() == ".safetensors":
             is_adapter_ready = True

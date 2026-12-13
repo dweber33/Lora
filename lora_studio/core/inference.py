@@ -191,7 +191,15 @@ def _run_dry_inference(req: InferenceRequest) -> int:
         emit_event("infer_result", modality="voice_asr", lora_text=lora_tx, base_text=base_tx)
         return 0
 
-    sr = ORPHEUS_SAMPLE_RATE if req.model_family == ModelFamily.ORPHEUS_3B.value else 16000
+    if req.model_family == ModelFamily.VOXCPM2.value:
+        sr = 48000
+        engine = "voxcpm2"
+    elif req.model_family == ModelFamily.ORPHEUS_3B.value:
+        sr = ORPHEUS_SAMPLE_RATE
+        engine = "orpheus_3b"
+    else:
+        sr = 16000
+        engine = "speecht5_tts"
     lora_wav = out_dir / "speech_with_lora.wav"
     _write_dry_run_wav(lora_wav, freq_hz=440.0, sr=sr)
     base_wav_str = ""
@@ -199,7 +207,7 @@ def _run_dry_inference(req: InferenceRequest) -> int:
         base_wav = out_dir / "speech_base.wav"
         _write_dry_run_wav(base_wav, freq_hz=330.0, sr=sr)
         base_wav_str = str(base_wav)
-    emit_event("infer_result", modality="voice_tts", lora_audio=str(lora_wav), base_audio=base_wav_str, sample_rate=sr)
+    emit_event("infer_result", modality="voice_tts", lora_audio=str(lora_wav), base_audio=base_wav_str, sample_rate=sr, engine=engine)
     return 0
 
 
@@ -415,6 +423,84 @@ def run_inference(req: InferenceRequest) -> int:
                 ids = peft_model.generate(feats, **gen_kwargs_w)
             lora_tx = processor.batch_decode(ids, skip_special_tokens=True)[0].strip()
             emit_event("infer_result", modality="voice_asr", lora_text=lora_tx, base_text=base_tx)
+            return 0
+
+        if model_family == ModelFamily.VOXCPM2:
+            import soundfile as sf  # type: ignore
+            from voxcpm import VoxCPM  # type: ignore
+            from voxcpm.model.voxcpm2 import LoRAConfig as VoxCPMLoRAConfig  # type: ignore
+
+            from lora_studio.core.voxcpm_bridge import (
+                VOXCPM2_OUTPUT_SAMPLE_RATE,
+                load_voxcpm_lora_config_dict,
+                resolve_voxcpm_weights_path,
+                set_voxcpm_lora_strength,
+            )
+
+            meta = load_voxcpm_lora_config_dict(adapter_dir)
+            lc_raw = meta.get("lora_config") if isinstance(meta.get("lora_config"), dict) else {}
+            vox_lora_cfg = VoxCPMLoRAConfig(
+                enable_lm=bool(lc_raw.get("enable_lm", True)),
+                enable_dit=bool(lc_raw.get("enable_dit", True)),
+                enable_proj=bool(lc_raw.get("enable_proj", False)),
+                r=int(lc_raw.get("r", 32)),
+                alpha=int(lc_raw.get("alpha", 32)),
+                dropout=float(lc_raw.get("dropout", 0.0)),
+            )
+            weights_file = resolve_voxcpm_weights_path(adapter_dir)
+            if weights_file is None:
+                raise FileNotFoundError(
+                    f"Could not find VoxCPM2 LoRA weights (lora_weights.safetensors) in: {adapter_dir}"
+                )
+
+            emit_event("stage", stage="Loading VoxCPM2 (48 kHz studio TTS) + Voice LoRA adapter...")
+            vox_model = VoxCPM.from_pretrained(
+                hf_model_id=req.base_model,
+                load_denoiser=False,
+                optimize=False,
+                device=str(device),
+                lora_config=vox_lora_cfg,
+                lora_weights_path=str(weights_file),
+            )
+            sr_out = int(getattr(vox_model.tts_model, "sample_rate", VOXCPM2_OUTPUT_SAMPLE_RATE))
+            text_to_speak = req.prompt.strip() or "Hello! This is a quick test of my custom 48 kHz VoxCPM2 voice."
+
+            base_wav_str = ""
+            if req.compare_base:
+                emit_event("stage", stage="Synthesizing Base VoxCPM2 48 kHz voice (LoRA disabled)...")
+                set_voxcpm_lora_strength(vox_model.tts_model, 0.0)
+                _reseed_torch(req.seed)
+                wav_b = vox_model.generate(
+                    text=text_to_speak,
+                    cfg_value=2.0,
+                    inference_timesteps=10,
+                )
+                bp = out_dir / "speech_base.wav"
+                sf.write(str(bp), wav_b, sr_out)
+                base_wav_str = str(bp)
+
+            emit_event(
+                "stage",
+                stage=f"Synthesizing your 48 kHz VoxCPM2 Voice LoRA (strength {req.lora_strength:.2f})...",
+            )
+            set_voxcpm_lora_strength(vox_model.tts_model, req.lora_strength)
+            _reseed_torch(req.seed)
+            wav_l = vox_model.generate(
+                text=text_to_speak,
+                cfg_value=2.0,
+                inference_timesteps=10,
+            )
+            lp = out_dir / "speech_with_lora.wav"
+            sf.write(str(lp), wav_l, sr_out)
+            emit_event(
+                "infer_result",
+                modality="voice_tts",
+                lora_audio=str(lp),
+                base_audio=base_wav_str,
+                has_speaker_embedding=False,
+                sample_rate=sr_out,
+                engine="voxcpm2",
+            )
             return 0
 
         if model_family == ModelFamily.ORPHEUS_3B:

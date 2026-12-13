@@ -224,6 +224,7 @@ class EnvironmentStatus:
         modality: Modality,
         require_qlora: bool = False,
         require_snac: bool = False,
+        require_voxcpm: bool = False,
     ) -> List[str]:
         required = ["torch", "peft", "transformers", "accelerate", "safetensors"]
         if modality == Modality.IMAGE:
@@ -232,6 +233,8 @@ class EnvironmentStatus:
             required.append("bitsandbytes")
         if require_snac:
             required.append("snac")
+        if require_voxcpm:
+            required.append("voxcpm")
         return [pkg for pkg in required if self.packages.get(pkg) is None]
 
     def ready_for_modality(
@@ -239,8 +242,19 @@ class EnvironmentStatus:
         modality: Modality,
         require_qlora: bool = False,
         require_snac: bool = False,
+        require_voxcpm: bool = False,
     ) -> bool:
-        return len(self.missing_packages_for(modality, require_qlora=require_qlora, require_snac=require_snac)) == 0
+        return (
+            len(
+                self.missing_packages_for(
+                    modality,
+                    require_qlora=require_qlora,
+                    require_snac=require_snac,
+                    require_voxcpm=require_voxcpm,
+                )
+            )
+            == 0
+        )
 
     @property
     def ml_packages_installed(self) -> bool:
@@ -325,6 +339,7 @@ def inspect_environment(check_path: Path | None = None, gpu_override: GpuInfo | 
         "bitsandbytes",
         "speechbrain",
         "snac",
+        "voxcpm",
     ]
     packages = {pkg: get_package_version(pkg) for pkg in tracked}
     torch_ver = packages.get("torch") or ""

@@ -704,8 +704,9 @@ class TestLoRAPage(QWidget):
             self._grid_mode = False
             self.mode_single_btn.setChecked(True)
             self.mode_grid_btn.setChecked(False)
-        self.strength_lbl.setVisible(is_img and not self._grid_mode)
-        self.strength_slider.setVisible(is_img and not self._grid_mode)
+        supports_strength = (is_img or fam == ModelFamily.VOXCPM2) and not self._grid_mode
+        self.strength_lbl.setVisible(supports_strength)
+        self.strength_slider.setVisible(supports_strength)
         self.compare_check.setVisible(not self._grid_mode)
         self.use_4bit_check.setVisible(mspec.supports_qlora or is_txt)
         self.use_4bit_check.setChecked(bool(eff["use_4bit_qlora"]))
@@ -716,8 +717,12 @@ class TestLoRAPage(QWidget):
 
         # Modality-tailored subtitle & metadata line
         if is_tts:
-            is_orpheus = fam == ModelFamily.ORPHEUS_3B
-            base_lbl = "Orpheus 3B ('tara')" if is_orpheus else "SpeechT5"
+            if fam == ModelFamily.VOXCPM2:
+                base_lbl = "VoxCPM2 (48 kHz)"
+            elif fam == ModelFamily.ORPHEUS_3B:
+                base_lbl = "Orpheus 3B ('tara')"
+            else:
+                base_lbl = "SpeechT5"
             self.page_subtitle.setText(
                 f"Type any sentence (or click a sample below) and listen to your Trained Voice vs Base {base_lbl} right inside LoRA Studio."
             )
@@ -1141,7 +1146,9 @@ class TestLoRAPage(QWidget):
                 if lora_ok:
                     dur_l, sr_l = self.lora_waveform.load_wav(self._last_lora_audio)
                     engine = evt.get("engine", "")
-                    if engine == "orpheus_3b":
+                    if engine == "voxcpm2":
+                        emb_note = " • ✓ 48 kHz VoxCPM2 Studio Codec"
+                    elif engine == "orpheus_3b":
                         emb_note = " • ✓ 24 kHz SNAC Studio Codec"
                     elif has_emb:
                         emb_note = " • ✓ Saved speaker x-vector loaded"
