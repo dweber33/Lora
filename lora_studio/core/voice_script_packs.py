@@ -133,7 +133,7 @@ def tier_for_clip_target(num_clips: int) -> VoiceDatasetTier:
     n = int(num_clips or 60)
     if n <= 80:
         return VoiceDatasetTier.BASE
-    if n <= 350:
+    if n <= 240:
         return VoiceDatasetTier.MEDIUM
     return VoiceDatasetTier.PRO
 
@@ -637,8 +637,9 @@ def generate_tier_raw_entries(
     directly to preserve 100% backwards compatibility with existing scripts and tests.
     """
     spec = get_voice_tier_spec(tier)
+    max_allowed = 1200 if num_lines is not None else spec.max_clips
     target = int(num_lines) if num_lines is not None else spec.default_clips
-    target = max(1, min(spec.max_clips, target))
+    target = max(1, min(max_allowed, target))
 
     seen_lower: Set[str] = {str(t).strip().lower() for t in (exclude_texts or ()) if str(t).strip()}
 
@@ -671,10 +672,16 @@ def generate_tier_raw_entries(
         )
         per_cat[cat.key] = [(cat.key, cat.label, txt, cue) for txt, cue in pairs]
 
-    # Top up across remaining categories if any single bucket hit its pool limit under heavy exclude_texts
+    # Top up across remaining categories (and full Pro pool if needed) so untagged requests always hit exact target
     total_got = sum(len(v) for v in per_cat.values())
     if total_got < target:
-        for cat in cats:
+        fallback_cats = list(cats)
+        seen_cat_keys = {c.key for c in fallback_cats}
+        for pro_cat in TIER_SPECS[VoiceDatasetTier.PRO].categories:
+            if pro_cat.key not in seen_cat_keys and (include_expressive_tags or pro_cat.key != "orpheus_tags"):
+                fallback_cats.append(pro_cat)
+                seen_cat_keys.add(pro_cat.key)
+        for cat in fallback_cats:
             shortfall = target - total_got
             if shortfall <= 0:
                 break
@@ -684,8 +691,12 @@ def generate_tier_raw_entries(
                 seen_lower,
                 allow_expressive_tags=include_expressive_tags,
             )
-            per_cat[cat.key].extend((cat.key, cat.label, txt, cue) for txt, cue in extra)
-            total_got += len(extra)
+            if extra:
+                if cat.key not in per_cat:
+                    per_cat[cat.key] = []
+                    cats.append(cat)
+                per_cat[cat.key].extend((cat.key, cat.label, txt, cue) for txt, cue in extra)
+                total_got += len(extra)
 
     # Interleave categories smoothly in small blocks so recording feels varied and lively (not 120 anchor lines in a row!)
     interleaved: List[Tuple[str, str, str, str]] = []

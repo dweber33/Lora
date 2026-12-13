@@ -287,20 +287,20 @@ def test_switching_base_to_pro_and_clicking_build_preserves_recorded_transcripts
     assert len(base_texts) == 60
 
     for i in range(1, 6):
-        _write_test_wav(ws / f"voicetierrepro_{i:03d}.wav")
+        _write_test_wav(ws / f"voicetierrepro_easy_{i:03d}.wav")
 
     # 2. Switch tier card to Pro on Stage 2 -> preview MUST keep Base lines 0..59 locked and append Pro at 60..549
     dlg.select_voice_tier(VoiceDatasetTier.PRO)
     assert len(dlg._voice_drafts) == 550
     assert [d.line.text for d in dlg._voice_drafts[:60]] == base_texts
-    assert dlg._voice_drafts[60].line.clip_filename == "voicetierrepro_061.wav"
+    assert dlg._voice_drafts[60].line.clip_filename == "voicetierrepro_easy_061.wav"
 
     # 3. Click 'Build / Update Script' -> routes through upgrade_voice_workspace_tier, preserving 1..60 and writing 61..550!
     dlg._run_voice_workspace_build()
     for i in range(1, 61):
-        assert (ws / f"voicetierrepro_{i:03d}.txt").read_text(encoding="utf-8").strip() == base_texts[i - 1]
-    assert (ws / "voicetierrepro_061.txt").is_file()
-    assert (ws / "voicetierrepro_550.txt").is_file()
+        assert (ws / f"voicetierrepro_easy_{i:03d}.txt").read_text(encoding="utf-8").strip() == base_texts[i - 1]
+    assert (ws / "voicetierrepro_easy_061.txt").is_file()
+    assert (ws / "voicetierrepro_easy_550.txt").is_file()
 
     sess = load_voice_session(ws)
     assert sess is not None
@@ -370,7 +370,7 @@ def test_switching_tier_up_and_back_down_adjusts_clip_count_without_losing_recor
     assert dlg.v_count_spin.value() == 60
     dlg._run_voice_workspace_build()
     for i in range(1, 6):
-        _write_test_wav(ws / f"tierroundtrip_{i:03d}.wav")
+        _write_test_wav(ws / f"tierroundtrip_easy_{i:03d}.wav")
 
     # 2. Switch UP to Pro (550) and build
     dlg.select_voice_tier(VoiceDatasetTier.PRO)
@@ -385,7 +385,7 @@ def test_switching_tier_up_and_back_down_adjusts_clip_count_without_losing_recor
     dlg._run_voice_workspace_build()
     assert len(dlg._voice_drafts) == 60
     for i in range(1, 6):
-        assert (ws / f"tierroundtrip_{i:03d}.wav").is_file()
+        assert (ws / f"tierroundtrip_easy_{i:03d}.wav").is_file()
 
     # 4. Switch UP to Pro (550) again: all 550 texts restore identically (lossless round-trip!)
     dlg.select_voice_tier(VoiceDatasetTier.PRO)
@@ -397,7 +397,7 @@ def test_switching_tier_up_and_back_down_adjusts_clip_count_without_losing_recor
     # 5. Record past Base's 60-clip target (clips 6..75) -> stepping down to Medium (200) and Base (60)
     # MUST keep all 75 recordings safe while hiding only unrecorded lines!
     for i in range(6, 76):
-        _write_test_wav(ws / f"tierroundtrip_{i:03d}.wav")
+        _write_test_wav(ws / f"tierroundtrip_easy_{i:03d}.wav")
 
     dlg.select_voice_tier(VoiceDatasetTier.MEDIUM)
     assert len(dlg._voice_drafts) == 200
@@ -476,14 +476,14 @@ def test_custom_script_splitter_and_append_ui_preserves_recorded_clips(tmp_path:
     assert hasattr(dlg, "v_import_script_btn")
 
     # Record clip 1 with a custom transcript and verify import leaves it untouched
-    _write_test_wav(ws / "customscripttest_001.wav")
-    orig_txt_1 = (ws / "customscripttest_001.txt").read_text(encoding="utf-8")
+    _write_test_wav(ws / "customscripttest_easy_001.wav")
+    orig_txt_1 = (ws / "customscripttest_easy_001.txt").read_text(encoding="utf-8")
 
     added = dlg.import_custom_script_text(prose)
     assert added == len(split_lines)
     assert len(dlg._voice_drafts) == 10 + added
-    assert (ws / "customscripttest_001.txt").read_text(encoding="utf-8") == orig_txt_1
-    assert (ws / "customscripttest_011.txt").read_text(encoding="utf-8").strip() == split_lines[0]
+    assert (ws / "customscripttest_easy_001.txt").read_text(encoding="utf-8") == orig_txt_1
+    assert (ws / "customscripttest_easy_011.txt").read_text(encoding="utf-8").strip() == split_lines[0]
 
     dlg.close()
     app.processEvents()

@@ -561,7 +561,7 @@ def test_startup_landing_new_project_and_project_name_sync(tmp_path: Path):
     )
     assert dlg_voice.v_speaker_edit.text() == "narrator_voice"
     assert Path(dlg_voice.v_out_edit.text()).name == "narrator_voice"
-    assert "narrator_voice_001.wav" in dlg_voice.tp_filename_lbl.text()
+    assert "narrator_voice_easy_001.wav" in dlg_voice.tp_filename_lbl.text()
     dlg_voice.close()
 
     # 3. Custom trigger edited on Step 3 is preserved if user later renames project on Step 1

@@ -584,7 +584,7 @@ def test_voice_teleprompter_recording_ui_states_and_progress(tmp_path: Path):
     script_text = (out_dir / "RECORDING_SCRIPT.txt").read_text(encoding="utf-8")
     assert "--- Everyday Stories & Moments ---" in script_text
     assert (out_dir / "metadata.csv").exists()
-    assert (out_dir / "clip_001.txt").exists()
+    assert (out_dir / "clip_easy_001.txt").exists()
 
     # Live meter updates react cleanly to ideal, clipped, and loud room noise signals
     ideal_chunk = _make_sine(440.0, 0.05, sample_rate=16000, amplitude=0.25)  # ~ -12 dBFS
@@ -612,12 +612,12 @@ def test_voice_teleprompter_recording_ui_states_and_progress(tmp_path: Path):
     QApplication.sendEvent(dlg.voice_clip_list, space_ev)
 
     assert dlg._audio_ctrl.is_recording is False
-    assert (out_dir / "clip_001.wav").exists()
+    assert (out_dir / "clip_easy_001.wav").exists()
     assert dlg._voice_drafts[0].recorded is True
     assert dlg._voice_drafts[0].warnings == []
     assert dlg.v_play_btn.isEnabled() is True
     assert dlg.v_rerecord_btn.isEnabled() is True
-    assert dlg.voice_clip_list.item(0).text().startswith("✓ clip_001.wav")
+    assert dlg.voice_clip_list.item(0).text().startswith("✓ clip_easy_001.wav")
     assert "Recorded: 1 / 12 clips" in dlg.voice_progress_summary_lbl.text()
 
     # Spacebar while focused in QLineEdit must NOT trigger recording
@@ -633,11 +633,11 @@ def test_voice_teleprompter_recording_ui_states_and_progress(tmp_path: Path):
     dlg._audio_ctrl.inject_test_audio_chunk(_make_sine(440.0, 1.5, sample_rate=16000, amplitude=1.0), 16000)
     dlg.v_record_btn.click()
     assert dlg._voice_drafts[0].clipped is True
-    assert dlg.voice_clip_list.item(0).text().startswith("⚠ clip_001.wav")
+    assert dlg.voice_clip_list.item(0).text().startswith("⚠ clip_easy_001.wav")
     assert "Clipped audio" in dlg.v_clip_diag_lbl.text()
 
-    # External Audacity drop-in workflow: save clip_002.wav externally and click Scan WAVs
-    save_recorded_wav(_make_sine(330.0, 2.5, sample_rate=16000, amplitude=0.25), 16000, out_dir / "clip_002.wav")
+    # External Audacity drop-in workflow: save clip_easy_002.wav externally and click Scan WAVs
+    save_recorded_wav(_make_sine(330.0, 2.5, sample_rate=16000, amplitude=0.25), 16000, out_dir / "clip_easy_002.wav")
     dlg.v_scan_btn.click()
     assert dlg._voice_drafts[1].recorded is True
     assert "Recorded: 2 / 12 clips" in dlg.voice_progress_summary_lbl.text()

@@ -196,17 +196,137 @@ def test_tab2_autodetects_expressive_tags_from_model_and_switches_packs_safely(t
     dlg_vox.v_out_edit.setText(str(easy_ws))
     dlg_vox.set_voice_clip_target(25)
     dlg_vox._run_voice_workspace_build()
-    _write_wav(easy_ws / "voxtest_001.wav", seconds=2.0)
-    orig_txt = (easy_ws / "voxtest_001.txt").read_text(encoding="utf-8")
+    assert dlg_vox._voice_drafts[0].line.clip_filename == "voxtest_easy_001.wav"
+    assert (easy_ws / "voxtest_easy_001.txt").is_file()
+    assert "voxtest_easy_001.wav" in (easy_ws / "metadata.csv").read_text(encoding="utf-8")
+    _write_wav(easy_ws / "voxtest_easy_001.wav", seconds=2.0)
+    orig_txt = (easy_ws / "voxtest_easy_001.txt").read_text(encoding="utf-8")
 
     dlg_vox.select_voice_script_pack(VoiceScriptPack.CLASSIC)
     new_dir = Path(dlg_vox.v_out_edit.text().strip())
     assert new_dir != easy_ws
     assert new_dir.name.endswith("_classic")
-    assert (easy_ws / "voxtest_001.txt").read_text(encoding="utf-8") == orig_txt
+    assert (easy_ws / "voxtest_easy_001.txt").read_text(encoding="utf-8") == orig_txt
 
     dlg_vox.close()
     app.processEvents()
+
+
+def test_opening_builder_on_legacy_classic_folder_syncs_tab2_and_roundtrips_easy_back_to_classic(tmp_path: Path):
+    """Regression: opening on legacy Classic folder must default Tab 2 to Classic, switch to _easy, and switch BACK to Classic!"""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    from lora_studio.core.dataset_builder import create_voice_workspace
+    from lora_studio.ui.dataset_builder_dialog import DatasetBuilderDialog
+
+    app = QApplication.instance() or QApplication([])
+
+    # Build a legacy Studio Classic folder (60 clips, 5 recorded, voice_session.json WITHOUT script_pack_id)
+    classic_dir = tmp_path / "DanielVoice"
+    classic_lines = generate_tiered_voice_script(
+        VoiceDatasetTier.BASE,
+        num_lines=60,
+        filename_prefix="DanielVoice",
+        script_pack_id=VoiceScriptPack.CLASSIC,
+    )
+    assert classic_lines[0].clip_filename == "danielvoice_001.wav"
+    create_voice_workspace(classic_dir, [ln.text for ln in classic_lines], speaker_name="DanielVoice", categorized_lines=classic_lines)
+    for i in range(1, 6):
+        _write_wav(classic_dir / f"danielvoice_{i:03d}.wav", seconds=2.0, sr=48000)
+    legacy_payload = {
+        "schema_version": 1,
+        "modality": "voice",
+        "blueprint_id": "voice_tts",
+        "dataset_tier": "base",
+        "speaker_name": "DanielVoice",
+        "custom_terms": [],
+        "current_index": 5,
+        "updated_at": "2026-12-12T08:30:00",
+        "script_lines": [
+            {
+                "index": ln.index,
+                "clip_filename": ln.clip_filename,
+                "category_key": ln.category_key,
+                "category_label": ln.category_label,
+                "text": ln.text,
+                "delivery_cue": ln.delivery_cue,
+                "recorded": ln.index <= 5,
+                "duration_sec": 2.0 if ln.index <= 5 else 0.0,
+            }
+            for ln in classic_lines
+        ],
+    }
+    (classic_dir / VOICE_SESSION_FILENAME).write_text(json.dumps(legacy_payload), encoding="utf-8")
+    orig_txt_1 = (classic_dir / "danielvoice_001.txt").read_text(encoding="utf-8")
+
+    # 1. Open Builder pointing at DanielVoice under VoxCPM2 -> MUST sync Tab 2 & Tab 3 to Studio Classic + 5 recorded clips!
+    dlg = DatasetBuilderDialog(
+        Modality.VOICE,
+        current_model=ModelFamily.VOXCPM2,
+        project_name="DanielVoice",
+        initial_dataset_dir=classic_dir,
+    )
+    assert dlg._voice_script_pack == VoiceScriptPack.CLASSIC
+    assert Path(dlg.v_out_edit.text().strip()) == classic_dir
+    assert len(dlg._voice_drafts) == 60
+    assert sum(1 for d in dlg._voice_drafts if d.recorded) == 5
+    assert "Resuming existing session" in dlg.voice_pack_folder_note.text()
+    assert "Studio Classic" in dlg.voice_progress_pills_row.itemAt(0).widget().text()
+
+    # 2. Switch to Everyday Easy -> moves cleanly to DanielVoice_easy with danielvoice_easy_001.wav & 0 recorded!
+    dlg.select_voice_script_pack(VoiceScriptPack.EVERYDAY_EASY)
+    easy_dir = Path(dlg.v_out_edit.text().strip())
+    assert easy_dir == tmp_path / "DanielVoice_easy"
+    assert dlg._voice_script_pack == VoiceScriptPack.EVERYDAY_EASY
+    assert dlg.voice_expressive_tags_check.isChecked() is False
+    assert sum(1 for d in dlg._voice_drafts if d.recorded) == 0
+    assert dlg._voice_drafts[0].line.clip_filename == "danielvoice_easy_001.wav"
+    assert "New sibling folder" in dlg.voice_pack_folder_note.text()
+    assert "Studio Classic" in dlg.voice_pack_folder_note.text()
+    assert (classic_dir / "danielvoice_001.txt").read_text(encoding="utf-8") == orig_txt_1
+
+    # 3. Switch RIGHT BACK to Studio Classic -> MUST return to DanielVoice and restore all 5 recorded clips!
+    dlg.select_voice_script_pack(VoiceScriptPack.CLASSIC)
+    assert Path(dlg.v_out_edit.text().strip()) == classic_dir
+    assert dlg._voice_script_pack == VoiceScriptPack.CLASSIC
+    assert len(dlg._voice_drafts) == 60
+    assert sum(1 for d in dlg._voice_drafts if d.recorded) == 5
+    assert dlg._voice_drafts[0].line.clip_filename == "danielvoice_001.wav"
+    assert "Resuming existing session" in dlg.voice_pack_folder_note.text()
+    assert "Studio Classic" in dlg.voice_progress_pills_row.itemAt(0).widget().text()
+
+    dlg.close()
+    app.processEvents()
+
+
+def test_classic_untagged_hits_exact_300_550_1000_targets_and_pack_unique_filenames():
+    from lora_studio.core.dataset_builder import tier_for_clip_target
+
+    for target in (300, 550, 1000):
+        tier = tier_for_clip_target(target)
+        lines = generate_tiered_voice_script(
+            tier,
+            num_lines=target,
+            filename_prefix="DanielVoice",
+            script_pack_id=VoiceScriptPack.CLASSIC,
+            include_expressive_tags=False,
+        )
+        assert len(lines) == target, f"Classic untagged expected {target} lines, got {len(lines)}"
+        assert len({ln.text.strip().lower() for ln in lines}) == target
+        assert not any(has_inline_expressive_tags(ln.text) for ln in lines)
+        assert lines[0].clip_filename == "danielvoice_001.wav"
+
+    easy_lines = generate_tiered_voice_script(
+        tier_for_clip_target(300),
+        num_lines=300,
+        filename_prefix="DanielVoice",
+        script_pack_id=VoiceScriptPack.EVERYDAY_EASY,
+        include_expressive_tags=False,
+    )
+    assert len(easy_lines) == 300
+    assert easy_lines[0].clip_filename == "danielvoice_easy_001.wav"
+    assert easy_lines[299].clip_filename == "danielvoice_easy_300.wav"
 
 
 def test_suggest_voice_dataset_dir_keeps_both_packs_side_by_side(tmp_path: Path):

@@ -218,7 +218,7 @@ def test_gui_teleprompter_phonetic_helper_hear_line_and_coverage_pill(tmp_path: 
     assert "Rhythm &amp; Style:" in dlg.tp_pacing_lbl.text()
     assert dlg.tp_sounds_lbl.isHidden()
     # Saved .txt must NOT contain '= ZY-fruh' or phonetic markup
-    saved_txt = (ws / "phoneticsmoke_001.txt").read_text(encoding="utf-8")
+    saved_txt = (ws / "phoneticsmoke_easy_001.txt").read_text(encoding="utf-8")
     assert "Zyphra" in saved_txt
     assert "ZY-fruh" not in saved_txt
     assert "=" not in saved_txt

@@ -1422,6 +1422,19 @@ def generate_categorized_voice_script(
     return result
 
 
+def pack_voice_filename_prefix(filename_prefix: str, script_pack_id: VoiceScriptPack | str) -> str:
+    """Return pack-unique clip filename prefix so Everyday Easy and Studio Classic clips never collide.
+
+    - Studio Classic: `<slug>` (e.g. `danielvoice` -> `danielvoice_001.wav`) — preserves all existing datasets untouched.
+    - Everyday Easy: `<slug>_easy` (e.g. `danielvoice_easy` -> `danielvoice_easy_001.wav`).
+    """
+    pack = VoiceScriptPack(script_pack_id) if isinstance(script_pack_id, str) else script_pack_id
+    slug = _slugify_voice_prefix(filename_prefix)
+    if pack == VoiceScriptPack.EVERYDAY_EASY:
+        return slug if slug.endswith("_easy") else f"{slug}_easy"
+    return slug
+
+
 def generate_tiered_voice_script(
     tier: VoiceDatasetTier | str = VoiceDatasetTier.BASE,
     *,
@@ -1442,7 +1455,7 @@ def generate_tiered_voice_script(
     pack_enum = VoiceScriptPack(script_pack_id) if isinstance(script_pack_id, str) else script_pack_id
     spec = get_voice_tier_spec(t_enum)
     target = int(num_lines) if num_lines is not None else spec.default_clips
-    slug = _slugify_voice_prefix(filename_prefix)
+    slug = pack_voice_filename_prefix(filename_prefix, pack_enum)
 
     # Default expressive tag flag: True for Classic legacy callers, False for Everyday Easy unless requested
     eff_include_tags = (
@@ -2513,12 +2526,12 @@ def upgrade_voice_workspace_tier(
         if include_expressive_tags is not None
         else (loaded_sess.include_expressive_tags if loaded_sess is not None else (eff_pack == VoiceScriptPack.CLASSIC))
     )
-    max_cap = 1000 if eff_pack == VoiceScriptPack.EVERYDAY_EASY else spec.max_clips
+    max_cap = 1000 if eff_pack == VoiceScriptPack.EVERYDAY_EASY else max(spec.max_clips, 1000)
     desired_total = int(target_total_lines) if target_total_lines is not None else spec.default_clips
     desired_total = max(1, min(max_cap, desired_total))
 
     base_drafts: List[VoiceClipDraft] = []
-    detected_prefix = _slugify_voice_prefix(speaker_name)
+    detected_prefix = pack_voice_filename_prefix(speaker_name, eff_pack)
     if existing_drafts is not None and len(existing_drafts) > 0:
         base_drafts = list(existing_drafts)
     else:
@@ -2695,6 +2708,29 @@ def upgrade_voice_workspace_tier(
     return combined, len(new_drafts)
 
 
+def detect_voice_folder_pack(folder: Path) -> Optional[VoiceScriptPack]:
+    """Detect which script pack a voice folder belongs to from `voice_session.json` or recorded clip filenames.
+
+    Returns None when the folder does not exist or has neither a session file nor any `.wav` clips.
+    """
+    if not folder or not folder.is_dir():
+        return None
+    sess = load_voice_session(folder)
+    if sess is not None:
+        try:
+            return VoiceScriptPack(sess.script_pack_id)
+        except Exception:
+            return VoiceScriptPack.CLASSIC
+    wavs = sorted(folder.glob("*.wav"))
+    if not wavs:
+        return None
+    if all("_easy_" in w.name.lower() for w in wavs):
+        return VoiceScriptPack.EVERYDAY_EASY
+    if folder.name.lower().endswith("_easy"):
+        return VoiceScriptPack.EVERYDAY_EASY
+    return VoiceScriptPack.CLASSIC
+
+
 def suggest_voice_dataset_dir(
     base_name: str,
     script_pack_id: VoiceScriptPack | str,
@@ -2702,35 +2738,49 @@ def suggest_voice_dataset_dir(
 ) -> Path:
     """Suggest a clean dataset folder path for a chosen script pack without clobbering existing recordings.
 
-    If `current_dir` already exists and has recorded `.wav` clips from a DIFFERENT pack, returns a clean
-    sibling folder with the pack suffix (e.g. `MyVoice_easy` or `MyVoice_classic`) so both packs stay side-by-side.
+    Rules:
+      1. If `current_dir` already exists and belongs to `script_pack_id`, keep `current_dir`.
+      2. If the base folder (`<parent>/<base_slug>`) already belongs to `script_pack_id`, return it (allows
+         switching Classic -> Easy -> Classic to return cleanly to the original Classic folder!).
+      3. If the pack sibling (`<parent>/<base_slug>_<suffix>`) already belongs to `script_pack_id`, return it.
+      4. If the base folder (or `current_dir`) has recorded `.wav` clips from a DIFFERENT pack, return the
+         clean sibling folder (`<base_slug>_easy` or `<base_slug>_classic`) so existing takes stay untouched.
+      5. Otherwise (no conflicting recordings yet), return the clean base folder `<parent>/<base_slug>`.
     """
     pack = VoiceScriptPack(script_pack_id) if isinstance(script_pack_id, str) else script_pack_id
     spec = get_voice_script_pack_spec(pack)
-    slug = re.sub(r"[^A-Za-z0-9_-]+", "_", (base_name or "MyVoice").strip()).strip("_") or "MyVoice"
-    # Strip any prior pack suffix so switching easy <-> classic never produces MyVoice_easy_classic
+
+    # Prefer deriving base_slug from current_dir's folder name so custom folder names stay symmetric across switches
+    raw_name = (current_dir.name if (current_dir is not None and current_dir.name) else "") or base_name or "MyVoice"
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "_", raw_name.strip()).strip("_") or "MyVoice"
     base_slug = re.sub(r"_(?:easy|classic)$", "", slug, flags=re.IGNORECASE) or slug
     parent = current_dir.parent if current_dir is not None and current_dir.parent else default_datasets_dir()
 
     plain_dir = parent / base_slug
-    if current_dir is not None and current_dir.is_dir():
-        sess = load_voice_session(current_dir)
-        has_wavs = any(current_dir.glob("*.wav"))
-        if sess is not None and sess.script_pack_id == pack.value:
-            return current_dir
-        if has_wavs and (sess is None or sess.script_pack_id != pack.value):
-            return parent / f"{base_slug}_{spec.folder_suffix}"
+    sibling_dir = parent / f"{base_slug}_{spec.folder_suffix}"
 
-    # Check if plain_dir already belongs to the OTHER pack with recorded clips
-    if plain_dir.is_dir():
-        plain_sess = load_voice_session(plain_dir)
-        if any(plain_dir.glob("*.wav")) and (plain_sess is None or plain_sess.script_pack_id != pack.value):
-            return parent / f"{base_slug}_{spec.folder_suffix}"
+    # 1. Current folder already matches this pack
+    if current_dir is not None and detect_voice_folder_pack(current_dir) == pack:
+        return current_dir
 
-    if pack == VoiceScriptPack.EVERYDAY_EASY and current_dir is not None and current_dir.name.lower().endswith("_classic"):
-        return parent / f"{base_slug}_{spec.folder_suffix}"
-    if pack == VoiceScriptPack.CLASSIC and current_dir is not None and current_dir.name.lower().endswith("_easy"):
-        return parent / f"{base_slug}_{spec.folder_suffix}"
+    # 2. Base folder already belongs to this pack -> switch cleanly back to it!
+    plain_pack = detect_voice_folder_pack(plain_dir)
+    if plain_pack == pack:
+        return plain_dir
+
+    # 3. Sibling folder already belongs to this pack -> resume it!
+    if detect_voice_folder_pack(sibling_dir) == pack:
+        return sibling_dir
+
+    # 4. Protect existing recorded clips from a DIFFERENT pack by using sibling folder
+    if plain_pack is not None and plain_pack != pack:
+        return sibling_dir
+    if current_dir is not None:
+        cur_pack = detect_voice_folder_pack(current_dir)
+        if cur_pack is not None and cur_pack != pack:
+            return sibling_dir
+
+    # 5. Brand-new unused folders -> clean base path
     return plain_dir
 
 

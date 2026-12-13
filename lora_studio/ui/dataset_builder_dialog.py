@@ -84,6 +84,7 @@ from lora_studio.core.dataset_builder import (
     create_voice_workspace,
     default_datasets_dir,
     default_include_expressive_tags_for_model,
+    detect_voice_folder_pack,
     find_next_unrecorded_index,
     generate_categorized_voice_script,
     generate_tiered_voice_script,
@@ -716,6 +717,7 @@ class DatasetBuilderDialog(QDialog):
         project_name: str = "",
         initial_trigger_word: str = "",
         initial_speaker_name: str = "",
+        initial_dataset_dir: Optional[Path | str] = None,
         resume_session_path: Optional[Path] = None,
         parent: QWidget | None = None,
     ) -> None:
@@ -726,6 +728,7 @@ class DatasetBuilderDialog(QDialog):
         self.project_name = project_name.strip()
         self._initial_trigger_word = initial_trigger_word.strip()
         self._initial_speaker_name = initial_speaker_name.strip()
+        self._initial_dataset_dir = str(initial_dataset_dir or "").strip()
         self.result_data: Optional[DatasetBuilderResult] = None
 
         self._blueprints = get_blueprints_for_modality(modality)
@@ -753,6 +756,7 @@ class DatasetBuilderDialog(QDialog):
         self._voice_tier: VoiceDatasetTier = VoiceDatasetTier.MEDIUM
         self._voice_script_pack: VoiceScriptPack = VoiceScriptPack.EVERYDAY_EASY
         self._voice_include_expressive_tags: bool = default_include_expressive_tags_for_model(current_model)
+        self._voice_tags_user_overridden: bool = False
         self._voice_target_clips: int = 300
         self._voice_tier_cards: Dict[VoiceDatasetTier, SelectableCard] = {}
         self._voice_pack_cards: Dict[VoiceScriptPack, SelectableCard] = {}
@@ -866,7 +870,39 @@ class DatasetBuilderDialog(QDialog):
         if isinstance(resume_session_path, (str, Path)) and str(resume_session_path).strip() and self.resume_session(Path(resume_session_path)):
             self.go_to_stage(2)
         else:
+            self._sync_initial_voice_session_if_present()
             self.go_to_stage(0)
+
+    def _sync_initial_voice_session_if_present(self) -> None:
+        """If the initial voice folder already contains a saved session or recorded WAVs, sync Tab 2 & Tab 3 on open."""
+        if self.modality != Modality.VOICE or not hasattr(self, "v_out_edit"):
+            return
+        # Only auto-sync on open when an explicit dataset folder or project name was given
+        # (prevents brand-new unnamed dialogs from accidentally loading a stray generic 'my_voice_dataset' folder).
+        if not self._initial_dataset_dir and not self.project_name:
+            return
+        if self._initial_dataset_dir:
+            init_path = Path(self._initial_dataset_dir)
+            if init_path.is_dir():
+                self._syncing_voice_ui = True
+                try:
+                    self.v_out_edit.setText(str(init_path))
+                finally:
+                    self._syncing_voice_ui = False
+        cur_txt = self.v_out_edit.text().strip()
+        if not cur_txt:
+            return
+        cur_dir = Path(cur_txt)
+        if (cur_dir / VOICE_SESSION_FILENAME).is_file():
+            self.resume_voice_session(cur_dir)
+            return
+        if cur_dir.is_dir() and self._folder_has_recorded_wavs(cur_dir):
+            det_pack = detect_voice_folder_pack(cur_dir)
+            if det_pack is not None:
+                self._voice_script_pack = det_pack
+            self._sync_voice_tier_cards()
+            self._populate_coach_stage()
+            self._preview_voice_script_without_disk_write()
 
     def _apply_project_name_defaults(self) -> None:
         """Seed Stage 3 folder, trigger word, and speaker defaults from Step 1's LoRA Name."""
@@ -2344,12 +2380,12 @@ class DatasetBuilderDialog(QDialog):
                 f"✓ Multi-Session Auto-Save ON • Pause & resume across days (~{est_lo}–{est_hi} min)"
             )
 
-        # Folder note for side-by-side pack clarity
+        # Folder note for side-by-side pack clarity (resuming vs. sibling vs. fresh)
         if hasattr(self, "voice_pack_folder_note") and hasattr(self, "v_out_edit"):
-            pspec = get_voice_script_pack_spec(self._voice_script_pack)
-            cur_dir_txt = self.v_out_edit.text().strip() or str(default_datasets_dir() / "my_voice_dataset")
-            self.voice_pack_folder_note.setText(
-                f"Recording folder ({pspec.short_title}):  {cur_dir_txt}"
+            note_txt, note_color = self._format_voice_pack_folder_status()
+            self.voice_pack_folder_note.setText(note_txt)
+            self.voice_pack_folder_note.setStyleSheet(
+                f"font-size: 11px; font-weight: 600; color: {note_color}; background: transparent;"
             )
 
         # Expressive cue tag checkbox + model-aware explanation
@@ -2405,26 +2441,96 @@ class DatasetBuilderDialog(QDialog):
         if update_script and hasattr(self, "v_count_spin"):
             self._preview_voice_script_without_disk_write()
 
+    def _format_voice_pack_folder_status(self) -> Tuple[str, str]:
+        """Return `(status_text, hex_color)` showing active target folder and resume vs. new sibling status."""
+        cur_txt = self.v_out_edit.text().strip() if hasattr(self, "v_out_edit") else ""
+        cur_dir = Path(cur_txt) if cur_txt else (default_datasets_dir() / "my_voice_dataset")
+        cur_pack = detect_voice_folder_pack(cur_dir)
+
+        # Case 1: Active folder already has a saved session or recorded WAVs for this pack -> Resuming!
+        if cur_pack == self._voice_script_pack:
+            rec_cnt = 0
+            total_cnt = 0
+            if self._built_voice_dir == cur_dir and self._voice_drafts:
+                rec_cnt = sum(1 for d in self._voice_drafts if d.recorded)
+                total_cnt = len(self._voice_drafts)
+            else:
+                sess = load_voice_session(cur_dir)
+                if sess is not None:
+                    rec_cnt = sum(1 for d in sess.drafts if d.recorded)
+                    total_cnt = len(sess.drafts)
+                else:
+                    rec_cnt = len(list(cur_dir.glob("*.wav")))
+                    total_cnt = rec_cnt
+            clip_detail = f"{rec_cnt} recorded clip(s)" if total_cnt == rec_cnt else f"{rec_cnt}/{total_cnt} recorded clip(s)"
+            return (f"Target Folder: {cur_dir}  •  ✓ Resuming existing session ({clip_detail})", "#6EE7B7")
+
+        # Case 2: New sibling folder protecting existing recordings in the base folder
+        base_name_clean = re.sub(r"_(?:easy|classic)$", "", cur_dir.name, flags=re.IGNORECASE)
+        if base_name_clean and base_name_clean != cur_dir.name:
+            plain_dir = cur_dir.parent / base_name_clean
+            other_pack = detect_voice_folder_pack(plain_dir)
+            if other_pack is not None and other_pack != self._voice_script_pack:
+                other_spec = get_voice_script_pack_spec(other_pack)
+                other_sess = load_voice_session(plain_dir)
+                other_cnt = (
+                    sum(1 for d in other_sess.drafts if d.recorded)
+                    if other_sess is not None
+                    else len(list(plain_dir.glob("*.wav")))
+                )
+                return (
+                    f"Target Folder: {cur_dir}  •  New sibling folder (keeps your {other_cnt} {other_spec.short_title} clip(s) untouched)",
+                    "#93C5FD",
+                )
+
+        # Case 3: Brand-new folder ready to start fresh
+        return (f"Target Folder: {cur_dir}  •  New recording folder (starts fresh)", "#94A3B8")
+
     def select_voice_script_pack(self, pack_id: VoiceScriptPack | str, *, update_script: bool = True) -> None:
-        """Switch between 'everyday_easy' and 'classic' script packs, suggesting a clean sibling folder if needed."""
+        """Switch between 'everyday_easy' and 'classic' script packs, freely switching between sibling & base folders."""
         p_enum = VoiceScriptPack(pack_id) if isinstance(pack_id, str) else pack_id
         self._voice_script_pack = p_enum
+        resumed_existing = False
+
         if hasattr(self, "v_out_edit"):
             cur_txt = self.v_out_edit.text().strip()
             cur_dir = Path(cur_txt) if cur_txt else None
             base_name = self.project_name or (self.v_speaker_edit.text().strip() if hasattr(self, "v_speaker_edit") else "MyVoice")
             suggested = suggest_voice_dataset_dir(base_name, p_enum, current_dir=cur_dir)
-            if cur_dir is not None and suggested != cur_dir and self._folder_has_recorded_wavs(cur_dir):
+
+            cur_has_wavs = cur_dir is not None and self._folder_has_recorded_wavs(cur_dir)
+            cur_has_session = cur_dir is not None and (cur_dir / VOICE_SESSION_FILENAME).is_file()
+            cur_pack = detect_voice_folder_pack(cur_dir) if cur_dir is not None else None
+            sug_has_session = (suggested / VOICE_SESSION_FILENAME).is_file()
+            sug_pack = detect_voice_folder_pack(suggested)
+
+            should_switch = (
+                cur_dir is None
+                or suggested != cur_dir
+            ) and (
+                (cur_has_wavs and cur_pack != p_enum)
+                or ((sug_has_session or sug_pack is not None) and sug_pack == p_enum)
+                or (not cur_has_wavs and not cur_has_session)
+            )
+            if should_switch:
                 self._syncing_voice_ui = True
                 try:
                     self.v_out_edit.setText(str(suggested))
                 finally:
                     self._syncing_voice_ui = False
                 self._built_voice_dir = None
-        self._sync_voice_tier_cards()
-        self._populate_coach_stage()
-        if update_script and hasattr(self, "v_count_spin"):
-            self._preview_voice_script_without_disk_write()
+
+            active_dir = Path(self.v_out_edit.text().strip()) if self.v_out_edit.text().strip() else suggested
+            if (active_dir / VOICE_SESSION_FILENAME).is_file() and detect_voice_folder_pack(active_dir) == p_enum:
+                resumed_existing = self.resume_voice_session(active_dir)
+
+        if not resumed_existing:
+            if not self._voice_tags_user_overridden:
+                self._voice_include_expressive_tags = default_include_expressive_tags_for_model(self.current_model)
+            self._sync_voice_tier_cards()
+            self._populate_coach_stage()
+            if update_script and hasattr(self, "v_count_spin"):
+                self._preview_voice_script_without_disk_write()
 
     def _on_voice_pack_clicked(self, key: str) -> None:
         self.select_voice_script_pack(key, update_script=True)
@@ -2432,6 +2538,7 @@ class DatasetBuilderDialog(QDialog):
     def _on_voice_expressive_tags_toggled(self, checked: bool) -> None:
         if self._syncing_voice_ui:
             return
+        self._voice_tags_user_overridden = True
         self._voice_include_expressive_tags = bool(checked)
         self._populate_coach_stage()
         if hasattr(self, "v_count_spin"):
@@ -3259,6 +3366,9 @@ class DatasetBuilderDialog(QDialog):
         self._voice_categorized_lines = [d.line for d in data.drafts]
         self._voice_script_lines = [d.line.text for d in data.drafts]
         self._voice_line_idx = data.current_index
+
+        self._sync_voice_tier_cards()
+        self._populate_coach_stage()
 
         self._rebuild_voice_clip_list(preserve_row=data.current_index)
         self.tp_prev_btn.setEnabled(bool(self._voice_drafts))

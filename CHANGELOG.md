@@ -2,6 +2,19 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.23.1] — 2026-12-13
+
+### Fixed
+- **Voice Builder Tab 2 Folder-Switching & Open-Time Session Sync (`dataset_builder.py`, `dataset_builder_dialog.py`, `dataset_page.py`):**
+  - Fixed the one-way folder trap in `select_voice_script_pack()` & `suggest_voice_dataset_dir()`: switching `Studio Classic` → `Everyday Easy` (`DanielVoice_easy`) and back to `Studio Classic` now switches cleanly back to `DanielVoice` and immediately resumes the existing session (restoring recorded clip counts, clip target, and `Studio Classic` badge).
+  - Opening the Guided Dataset Builder on an existing Voice dataset folder (passed via `initial_dataset_dir` from Step 2 or inferred from `project_name`) now automatically syncs Tab 2's selected Script Style card, clip target, Expressive Tags checkbox, and Tab 3's pack badge from the existing `voice_session.json` (defaulting legacy sessions safely to `Studio Classic`).
+  - Added a color-coded **Target Folder** status line right below the Script Style cards on Tab 2 clearly showing whether the chosen folder is **Resuming an existing session** (emerald), creating a **New sibling folder** that protects existing clips from the other pack (sky blue), or starting fresh.
+- **Classic Clip Count When Expressive Tags Unchecked (`voice_script_packs.py`):**
+  - Fixed `Studio Classic` clamping `300 clips` down to `240` when `Include expressive cue tags` was unchecked — selecting `300`, `550`, or `1,000` clips on Classic without tags now pulls from the full non-tagged corpus and hits the exact requested count with zero `<tag>` markers.
+- **Pack-Unique Clip Filenames (`dataset_builder.py`):**
+  - Preserved existing `Studio Classic` filenames untouched (`<slug>_001.wav`, e.g. `danielvoice_001.wav`) while prefixing new `Everyday Easy` workspaces with `<slug>_easy_001.wav` (e.g. `danielvoice_easy_001.wav` + matching `.txt` and `metadata.csv` entries) so clips from both packs are always visually distinguishable and never collide even if manually copied together.
+  - Added full regression coverage in `tests/test_everyday_easy_and_multidataset.py` (**121 total tests passing**).
+
 ## [0.23.0] — 2026-12-13
 
 ### Added

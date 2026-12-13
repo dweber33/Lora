@@ -664,6 +664,7 @@ class DatasetPage(QWidget):
             project_name=self.config.project_name,
             initial_trigger_word=self.config.trigger_word,
             initial_speaker_name=self.config.speaker_name,
+            initial_dataset_dir=self.config.dataset_dir,
             resume_session_path=resume_session_path,
             parent=self,
         )

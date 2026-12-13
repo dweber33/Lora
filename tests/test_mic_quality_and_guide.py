@@ -291,7 +291,7 @@ def test_recording_buffer_helper_lead_in_tail_hold_and_edge_cut_warnings(tmp_pat
     dlg.v_record_btn.click()
     assert dlg._rec_phase == "idle"
     assert dlg._audio_ctrl.is_recording is False
-    assert not (ws / "buftest_001.wav").exists()
+    assert not (ws / "buftest_easy_001.wav").exists()
 
     # Start again and step lead-in timer to 0 -> begins actual capture with SPEAK NOW cue
     dlg.v_record_btn.click()
@@ -321,7 +321,7 @@ def test_recording_buffer_helper_lead_in_tail_hold_and_edge_cut_warnings(tmp_pat
 
     assert dlg._rec_phase == "idle"
     assert dlg._audio_ctrl.is_recording is False
-    assert (ws / "buftest_001.wav").exists()
+    assert (ws / "buftest_easy_001.wav").exists()
     assert dlg._voice_drafts[0].recorded is True
     assert dlg._voice_drafts[0].cut_start is False
     assert dlg._voice_drafts[0].cut_end is False
