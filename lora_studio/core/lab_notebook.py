@@ -277,6 +277,14 @@ def generate_lab_notebook(
             )
         voice_filter_html = f"      <tr><th>Voice Dataset Filters</th><td>{html.escape(vf_text)}</td></tr>\n"
         voice_filter_md = f"- **Voice Dataset Filters:** {vf_text}\n"
+        vf_folders = (vf.get("dataset_folders") if isinstance(vf, dict) else None) or config.enabled_voice_dataset_dirs()
+        if isinstance(vf_folders, list) and len(vf_folders) > 1:
+            f_joined = ", ".join(Path(str(fp)).name or str(fp) for fp in vf_folders)
+            voice_filter_html += (
+                f"      <tr><th>Combined Voice Datasets ({len(vf_folders)})</th>"
+                f"<td>{html.escape(f_joined)}</td></tr>\n"
+            )
+            voice_filter_md += f"- **Combined Voice Datasets ({len(vf_folders)}):** {f_joined}\n"
 
     html_doc = f"""<!DOCTYPE html>
 <html lang="en">

@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from PySide6.QtCore import QBuffer, QByteArray, QEvent, QIODevice, QObject, QRectF, QSize, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QImageReader, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QButtonGroup,
     QCheckBox,
@@ -23,6 +24,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -35,6 +37,8 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QSplitter,
     QStackedWidget,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -56,6 +60,7 @@ except Exception:  # pragma: no cover - defensive fallback if QtTextToSpeech plu
 
 from lora_studio.core.dataset_builder import (
     BUILDER_SESSION_FILENAME,
+    VOICE_CLIP_TARGET_PRESETS,
     VOICE_SCRIPT_CATEGORY_MAP,
     VOICE_SESSION_FILENAME,
     GoalBlueprint,
@@ -63,6 +68,7 @@ from lora_studio.core.dataset_builder import (
     VoiceClipDraft,
     VoiceDatasetTier,
     VoiceScriptLine,
+    VoiceScriptPack,
     analyze_photo_drafts,
     append_custom_script_lines,
     apply_base_caption_to_unedited,
@@ -77,12 +83,15 @@ from lora_studio.core.dataset_builder import (
     compute_voice_progress,
     create_voice_workspace,
     default_datasets_dir,
+    default_include_expressive_tags_for_model,
     find_next_unrecorded_index,
     generate_categorized_voice_script,
     generate_tiered_voice_script,
     get_blueprint,
     get_blueprints_for_modality,
+    get_voice_script_pack_spec,
     get_voice_tier_spec,
+    list_voice_script_pack_specs,
     list_voice_tier_specs,
     load_image_builder_session,
     load_text_builder_session,
@@ -98,6 +107,8 @@ from lora_studio.core.dataset_builder import (
     scan_voice_drafts_from_disk,
     split_custom_script_into_lines,
     suggest_trigger_word,
+    suggest_voice_dataset_dir,
+    tier_for_clip_target,
     trim_unrecorded_voice_drafts,
     upgrade_voice_workspace_tier,
 )
@@ -739,8 +750,12 @@ class DatasetBuilderDialog(QDialog):
         self._built_text_file: Optional[Path] = None
 
         # Voice teleprompter & built-in recording studio state
-        self._voice_tier: VoiceDatasetTier = VoiceDatasetTier.BASE
+        self._voice_tier: VoiceDatasetTier = VoiceDatasetTier.MEDIUM
+        self._voice_script_pack: VoiceScriptPack = VoiceScriptPack.EVERYDAY_EASY
+        self._voice_include_expressive_tags: bool = default_include_expressive_tags_for_model(current_model)
+        self._voice_target_clips: int = 300
         self._voice_tier_cards: Dict[VoiceDatasetTier, SelectableCard] = {}
+        self._voice_pack_cards: Dict[VoiceScriptPack, SelectableCard] = {}
         self._voice_script_lines: List[str] = []
         self._voice_categorized_lines: List[VoiceScriptLine] = []
         self._voice_drafts: List[VoiceClipDraft] = []
@@ -800,7 +815,7 @@ class DatasetBuilderDialog(QDialog):
         step_bar.setSpacing(8)
         self._step_pills: List[QPushButton] = []
         step_labels = (
-            ("1. Choose Your Goal", "2. Phonetic Script Plan", "3. Built-In Recording Coach")
+            ("1. Choose Your Goal", "2. Plan && Script Setup", "3. Built-In Recording Coach")
             if modality == Modality.VOICE
             else ("1. Choose Your Goal", "2. Shot-by-Shot Guide && Rules", "3. Interactive Dataset Coach")
         )
@@ -948,29 +963,81 @@ class DatasetBuilderDialog(QDialog):
         cb_lay.addWidget(self.coach_summary)
         layout.addWidget(self.coach_banner)
 
-        # Voice Dataset Tier Selector (Base / Medium Expressive / Pro Ultimate Clone)
+        # Redesigned Voice Tab 2: 3 Clean Choices (Clip Target Table, Script Style, Expressive Cue Tags)
         self.voice_tier_card = QFrame()
         self.voice_tier_card.setObjectName("Card")
         vt_col = QVBoxLayout(self.voice_tier_card)
-        vt_col.setContentsMargins(16, 12, 16, 12)
-        vt_col.setSpacing(8)
+        vt_col.setContentsMargins(16, 14, 16, 14)
+        vt_col.setSpacing(14)
 
-        vt_hdr_row = QHBoxLayout()
-        vt_hdr = QLabel("Choose Your Voice Dataset Tier")
-        vt_hdr.setObjectName("SectionTitle")
-        vt_hdr_row.addWidget(vt_hdr)
-        vt_hdr_row.addStretch()
+        # Choice 1: How Many Clips Do You Want to Record?
+        c1_hdr_row = QHBoxLayout()
+        c1_hdr = QLabel("1. How Many Clips Do You Want to Record?")
+        c1_hdr.setObjectName("SectionTitle")
+        c1_hdr_row.addWidget(c1_hdr)
+        c1_hdr_row.addStretch()
         self.voice_multisession_badge = QLabel("")
         self.voice_multisession_badge.setStyleSheet(
             "background-color: rgba(16, 185, 129, 36); color: #6EE7B7; border: 1px solid #059669; "
             "border-radius: 9px; padding: 2px 10px; font-size: 11px; font-weight: 700;"
         )
         self.voice_multisession_badge.setVisible(False)
-        vt_hdr_row.addWidget(self.voice_multisession_badge)
-        vt_col.addLayout(vt_hdr_row)
+        c1_hdr_row.addWidget(self.voice_multisession_badge)
+        vt_col.addLayout(c1_hdr_row)
 
-        vt_row = QHBoxLayout()
-        vt_row.setSpacing(10)
+        self.voice_clip_table = QTableWidget(len(VOICE_CLIP_TARGET_PRESETS), 4)
+        self.voice_clip_table.setHorizontalHeaderLabels(["Clips", "Est. Time", "Best For", "Expected Quality"])
+        self.voice_clip_table.verticalHeader().setVisible(False)
+        self.voice_clip_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.voice_clip_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.voice_clip_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.voice_clip_table.setAlternatingRowColors(False)
+        self.voice_clip_table.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.voice_clip_table.setStyleSheet(
+            "QTableWidget { background-color: #0F172A; border: 1px solid #26344C; border-radius: 8px; "
+            "gridline-color: #1E293B; color: #E2E8F0; font-size: 12px; }"
+            "QTableWidget::item { padding: 6px 10px; }"
+            "QTableWidget::item:selected { background-color: rgba(59, 130, 246, 75); color: #FFFFFF; font-weight: 600; }"
+            "QHeaderView::section { background-color: #162033; color: #94A3B8; font-weight: 700; "
+            "font-size: 11px; padding: 6px 10px; border: none; border-bottom: 1px solid #26344C; }"
+        )
+        hdr_view = self.voice_clip_table.horizontalHeader()
+        hdr_view.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr_view.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hdr_view.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        hdr_view.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        for row_i, preset in enumerate(VOICE_CLIP_TARGET_PRESETS):
+            self.voice_clip_table.setRowHeight(row_i, 34)
+            self.voice_clip_table.setItem(row_i, 0, QTableWidgetItem(f"{preset.clips:,} — {preset.label}"))
+            self.voice_clip_table.setItem(row_i, 1, QTableWidgetItem(preset.est_time))
+            self.voice_clip_table.setItem(row_i, 2, QTableWidgetItem(preset.best_for))
+            self.voice_clip_table.setItem(row_i, 3, QTableWidgetItem(preset.expected_quality))
+        self.voice_clip_table.setFixedHeight(34 * len(VOICE_CLIP_TARGET_PRESETS) + 34)
+        self.voice_clip_table.cellClicked.connect(self._on_voice_clip_table_row_clicked)
+        vt_col.addWidget(self.voice_clip_table)
+
+        custom_row = QHBoxLayout()
+        custom_row.setSpacing(8)
+        custom_lbl = QLabel("Custom clip target (10–1,000):")
+        custom_lbl.setStyleSheet("font-size: 12px; font-weight: 600; color: #CBD5E1; background: transparent;")
+        custom_row.addWidget(custom_lbl)
+        self.voice_plan_count_spin = QSpinBox()
+        self.voice_plan_count_spin.setRange(10, 1000)
+        self.voice_plan_count_spin.setSingleStep(10)
+        self.voice_plan_count_spin.setValue(self._voice_target_clips)
+        self.voice_plan_count_spin.setSuffix(" clips")
+        self.voice_plan_count_spin.setFixedWidth(120)
+        self.voice_plan_count_spin.valueChanged.connect(self._on_voice_plan_count_changed)
+        custom_row.addWidget(self.voice_plan_count_spin)
+        self.voice_plan_time_hint = QLabel("Click any row above or enter your own count — multi-session auto-save lets you pause & resume anytime.")
+        self.voice_plan_time_hint.setWordWrap(True)
+        self.voice_plan_time_hint.setStyleSheet("font-size: 11px; color: #94A3B8; background: transparent;")
+        custom_row.addWidget(self.voice_plan_time_hint, 1)
+        vt_col.addLayout(custom_row)
+
+        # Hidden legacy tier card bridge (keeps programmatic select_voice_tier() & tests 100% compatible)
+        self._legacy_tier_holder = QWidget()
+        self._legacy_tier_holder.setVisible(False)
         for tspec in list_voice_tier_specs():
             tcard = SelectableCard(
                 key=tspec.id.value,
@@ -980,12 +1047,74 @@ class DatasetBuilderDialog(QDialog):
                 body=f"Unlocks: {tspec.unlocks}",
                 footer=f"{tspec.estimated_time_label} • Recommended Orpheus: {tspec.recommended_orpheus_epochs}",
                 accent_hex=tspec.accent_hex,
-                compact=False,
+                compact=True,
+                parent=self._legacy_tier_holder,
             )
             tcard.clicked.connect(self._on_voice_tier_clicked)
             self._voice_tier_cards[tspec.id] = tcard
-            vt_row.addWidget(tcard, 1)
-        vt_col.addLayout(vt_row)
+
+        # Choice 2: Choose Your Script Style
+        c2_hdr = QLabel("2. Choose Your Script Style")
+        c2_hdr.setObjectName("SectionTitle")
+        vt_col.addWidget(c2_hdr)
+
+        pack_row = QHBoxLayout()
+        pack_row.setSpacing(10)
+        for pspec in list_voice_script_pack_specs():
+            pcard = SelectableCard(
+                key=pspec.id.value,
+                title=pspec.title,
+                badge=pspec.badge,
+                subtitle=pspec.summary,
+                body=f"Best for: {pspec.best_for}",
+                footer="Side-by-side safe — switch packs freely without altering earlier recordings",
+                accent_hex=pspec.accent_hex,
+                compact=False,
+            )
+            pcard.clicked.connect(self._on_voice_pack_clicked)
+            self._voice_pack_cards[pspec.id] = pcard
+            pack_row.addWidget(pcard, 1)
+        vt_col.addLayout(pack_row)
+
+        folder_row = QHBoxLayout()
+        folder_row.setSpacing(8)
+        self.voice_pack_folder_note = QLabel("")
+        self.voice_pack_folder_note.setWordWrap(True)
+        self.voice_pack_folder_note.setStyleSheet("font-size: 11px; color: #94A3B8; background: transparent;")
+        folder_row.addWidget(self.voice_pack_folder_note, 1)
+        self.voice_pack_change_dir_btn = QPushButton("Change Folder…")
+        self.voice_pack_change_dir_btn.setObjectName("SecondaryButton")
+        self.voice_pack_change_dir_btn.setFixedHeight(28)
+        self.voice_pack_change_dir_btn.clicked.connect(self._browse_voice_out)
+        folder_row.addWidget(self.voice_pack_change_dir_btn)
+        vt_col.addLayout(folder_row)
+
+        # Choice 3: Expressive Cue Tags (<gasp>, <laugh>, <sigh>, <chuckle>)
+        c3_hdr = QLabel("3. Expressive Cue Tags (<gasp>, <laugh>, <sigh>, <chuckle>)")
+        c3_hdr.setObjectName("SectionTitle")
+        vt_col.addWidget(c3_hdr)
+
+        tag_box = QFrame()
+        tag_box.setStyleSheet(
+            "QFrame { background-color: #0F172A; border: 1px solid #26344C; border-radius: 8px; }"
+        )
+        tag_lay = QVBoxLayout(tag_box)
+        tag_lay.setContentsMargins(12, 10, 12, 10)
+        tag_lay.setSpacing(4)
+        self.voice_expressive_tags_check = QCheckBox(
+            "Include expressive cue tags like <gasp>, <laugh>, <sigh>, <chuckle>"
+        )
+        self.voice_expressive_tags_check.setChecked(self._voice_include_expressive_tags)
+        self.voice_expressive_tags_check.setStyleSheet("font-size: 12px; font-weight: 600; color: #F1F5F9;")
+        self.voice_expressive_tags_check.toggled.connect(self._on_voice_expressive_tags_toggled)
+        tag_lay.addWidget(self.voice_expressive_tags_check)
+
+        self.voice_expressive_tags_note = QLabel("")
+        self.voice_expressive_tags_note.setWordWrap(True)
+        self.voice_expressive_tags_note.setStyleSheet("font-size: 11px; color: #94A3B8; background: transparent;")
+        tag_lay.addWidget(self.voice_expressive_tags_note)
+        vt_col.addWidget(tag_box)
+
         self.voice_tier_card.setVisible(self.modality == Modality.VOICE)
         layout.addWidget(self.voice_tier_card)
 
@@ -2051,7 +2180,7 @@ class DatasetBuilderDialog(QDialog):
         pspec = get_preset_spec(bp.recommended_preset)
 
         if self.modality == Modality.VOICE:
-            self.coach_title.setText(f"Built-In Phonetic Script Plan: {bp.title} ({bp.ideal_count_label})")
+            self.coach_title.setText(f"Plan & Script Setup: {bp.title}")
             self.golden_hdr.setText("★  Golden Rules of Clean Voice Recording")
         elif self.modality == Modality.TEXT:
             self.coach_title.setText(f"Dataset Plan: {bp.title} ({bp.ideal_count_label})")
@@ -2087,53 +2216,28 @@ class DatasetBuilderDialog(QDialog):
 
         if bp.shot_categories and self.modality == Modality.VOICE:
             self._sync_voice_tier_cards()
-            tspec = get_voice_tier_spec(self._voice_tier)
-            if self._voice_tier == VoiceDatasetTier.BASE:
-                hdr = QLabel("Built-In 5-Category Phonetic & Prosody Script (Base Tier — Ready in Stage 3)")
-            else:
-                hdr = QLabel(f"{tspec.title} — Script Plan ({tspec.badge})")
+            pspec = get_voice_script_pack_spec(self._voice_script_pack)
+            clip_cnt = self._voice_target_clips
+            est_min_lo = max(1, int(round(clip_cnt * 0.10)))
+            est_min_hi = max(est_min_lo + 1, int(round(clip_cnt * 0.13)))
+            tag_summary = "Included (<gasp>, <laugh>, <sigh>, <chuckle>)" if self._voice_include_expressive_tags else "Off (pure natural speech)"
+            hdr = QLabel(f"Your Recording Plan Summary — {pspec.short_title} ({clip_cnt:,} clips)")
             hdr.setObjectName("SectionTitle")
             self.checklist_layout.addWidget(hdr)
 
             ready_note = QLabel(
-                f"✓  You don't need to write a script or install Audacity — Stage 3 includes the full {tspec.short_title} script "
-                "with per-line Delivery Cues, live dBFS volume & clipping meter, 1-click recording + playback, native mic-rate WAV capture, "
-                "automatic silence trim, -18 dBFS RMS loudness matching, and automatic multi-session save/resume."
+                f"✓  Ready in Stage 3: {clip_cnt:,} unique {pspec.short_title} lines (~{est_min_lo}–{est_min_hi} min total)  •  "
+                f"Expressive Cue Tags: {tag_summary}.\n"
+                "Built-in Teleprompter includes per-line Delivery Cues, full-sentence pronunciation respelling, "
+                "Start/End buffer helper, live dBFS volume & clipping meter, native mic-rate WAV capture, "
+                "and automatic multi-session save/resume."
             )
             ready_note.setWordWrap(True)
             ready_note.setStyleSheet(
                 "font-size: 12px; color: #A7F3D0; background-color: rgba(16, 185, 129, 24); "
-                "border: 1px solid #059669; border-radius: 8px; padding: 8px 10px;"
+                "border: 1px solid #059669; border-radius: 8px; padding: 10px 12px;"
             )
             self.checklist_layout.addWidget(ready_note)
-
-            if self._voice_tier == VoiceDatasetTier.BASE:
-                for cat in bp.shot_categories:
-                    cat_hdr = QLabel(f"{cat.label} — Target: {cat.target_count} clips")
-                    cat_hdr.setStyleSheet("font-size: 13px; font-weight: 700; color: #C4B5FD; padding-top: 6px;")
-                    self.checklist_layout.addWidget(cat_hdr)
-
-                    why = QLabel(f"Why it matters: {cat.why_it_matters}")
-                    why.setWordWrap(True)
-                    why.setStyleSheet("font-size: 11px; color: #94A3B8; padding-bottom: 2px;")
-                    self.checklist_layout.addWidget(why)
-
-                    for sample in cat.concrete_shots:
-                        s_lbl = QLabel(f"   •  {sample}")
-                        s_lbl.setWordWrap(True)
-                        s_lbl.setStyleSheet("font-size: 12px; color: #E2E8F0;")
-                        self.checklist_layout.addWidget(s_lbl)
-            else:
-                for tcat in tspec.categories:
-                    est_n = max(1, int(round(tspec.default_clips * tcat.weight)))
-                    cat_hdr = QLabel(f"{tcat.label} — ~{est_n} clips ({int(round(tcat.weight * 100))}%)")
-                    cat_hdr.setStyleSheet("font-size: 13px; font-weight: 700; color: #C4B5FD; padding-top: 6px;")
-                    self.checklist_layout.addWidget(cat_hdr)
-
-                    why = QLabel(f"Why it matters: {tcat.why_it_matters}  •  Default Cue: {tcat.default_cue}")
-                    why.setWordWrap(True)
-                    why.setStyleSheet("font-size: 11px; color: #94A3B8; padding-bottom: 2px;")
-                    self.checklist_layout.addWidget(why)
         elif bp.shot_categories:
             hdr = QLabel("Concrete Shot-by-Shot Guide (check off shots as you capture or gather them)")
             hdr.setObjectName("SectionTitle")
@@ -2194,32 +2298,160 @@ class DatasetBuilderDialog(QDialog):
             self._rebuild_caption_tag_chips(bp)
             self._refresh_coverage_bar()
         elif self.modality == Modality.VOICE and hasattr(self, "v_count_spin"):
-            if self._voice_tier == VoiceDatasetTier.BASE:
-                self.v_count_spin.setValue(60 if bp.id == "voice_tts" else 30)
-            else:
-                self.v_count_spin.setValue(get_voice_tier_spec(self._voice_tier).default_clips)
+            target_n = self._voice_target_clips if bp.id == "voice_tts" else min(self._voice_target_clips, 60)
+            self._syncing_voice_ui = True
+            try:
+                self.v_count_spin.setValue(target_n)
+                if hasattr(self, "voice_plan_count_spin"):
+                    self.voice_plan_count_spin.setValue(target_n)
+            finally:
+                self._syncing_voice_ui = False
+            self._sync_voice_tier_cards()
             self._preview_voice_script_without_disk_write()
 
     def _sync_voice_tier_cards(self) -> None:
         for tid, card in self._voice_tier_cards.items():
             card.set_selected(tid == self._voice_tier)
+        for pid, pcard in self._voice_pack_cards.items():
+            pcard.set_selected(pid == self._voice_script_pack)
+
+        # Highlight matching row in the Recommendations Table
+        if hasattr(self, "voice_clip_table"):
+            self._syncing_voice_ui = True
+            try:
+                matched_row = -1
+                for r_idx, preset in enumerate(VOICE_CLIP_TARGET_PRESETS):
+                    if preset.clips == self._voice_target_clips:
+                        matched_row = r_idx
+                        break
+                if matched_row >= 0:
+                    self.voice_clip_table.selectRow(matched_row)
+                else:
+                    self.voice_clip_table.clearSelection()
+                if hasattr(self, "voice_plan_count_spin") and self.voice_plan_count_spin.value() != self._voice_target_clips:
+                    self.voice_plan_count_spin.setValue(max(10, min(1000, self._voice_target_clips)))
+            finally:
+                self._syncing_voice_ui = False
+
+        # Multi-session badge
         tspec = get_voice_tier_spec(self._voice_tier)
-        self.voice_multisession_badge.setVisible(tspec.multi_session_recommended)
-        if tspec.multi_session_recommended:
+        show_multi = self._voice_target_clips >= 100 or tspec.multi_session_recommended
+        self.voice_multisession_badge.setVisible(show_multi)
+        if show_multi:
+            est_lo = max(1, int(round(self._voice_target_clips * 0.10)))
+            est_hi = max(est_lo + 1, int(round(self._voice_target_clips * 0.13)))
             self.voice_multisession_badge.setText(
-                f"✓ Multi-Session Auto-Save ON • Pause & resume across days ({tspec.estimated_time_label})"
+                f"✓ Multi-Session Auto-Save ON • Pause & resume across days (~{est_lo}–{est_hi} min)"
             )
+
+        # Folder note for side-by-side pack clarity
+        if hasattr(self, "voice_pack_folder_note") and hasattr(self, "v_out_edit"):
+            pspec = get_voice_script_pack_spec(self._voice_script_pack)
+            cur_dir_txt = self.v_out_edit.text().strip() or str(default_datasets_dir() / "my_voice_dataset")
+            self.voice_pack_folder_note.setText(
+                f"Recording folder ({pspec.short_title}):  {cur_dir_txt}"
+            )
+
+        # Expressive cue tag checkbox + model-aware explanation
+        if hasattr(self, "voice_expressive_tags_check"):
+            self._syncing_voice_ui = True
+            try:
+                self.voice_expressive_tags_check.setChecked(self._voice_include_expressive_tags)
+            finally:
+                self._syncing_voice_ui = False
+        if hasattr(self, "voice_expressive_tags_note"):
+            model_name = (
+                get_model_spec(self.current_model).short_name
+                if self.current_model is not None
+                else "your voice model"
+            )
+            default_on = default_include_expressive_tags_for_model(self.current_model)
+            if default_on:
+                self.voice_expressive_tags_note.setText(
+                    f"Auto-checked for {model_name}: Orpheus 3B natively trains on inline cue tags like <gasp>, <laugh>, and <sigh>. "
+                    "Uncheck if you prefer pure natural speech without performance tags."
+                )
+            else:
+                self.voice_expressive_tags_note.setText(
+                    f"Auto-unchecked for {model_name}: this model trains best on clean natural speech without <gasp>/<laugh> tags. "
+                    "Enable only if you also plan to train Orpheus 3B on this same dataset (VoxCPM2/SpeechT5/Whisper can auto-skip tagged clips in Step 2)."
+                )
+
+    def _on_voice_clip_table_row_clicked(self, row: int, _col: int) -> None:
+        if 0 <= row < len(VOICE_CLIP_TARGET_PRESETS):
+            preset = VOICE_CLIP_TARGET_PRESETS[row]
+            self.set_voice_clip_target(preset.clips, update_script=True)
+
+    def _on_voice_plan_count_changed(self, value: int) -> None:
+        if self._syncing_voice_ui:
+            return
+        self.set_voice_clip_target(value, update_script=True)
+
+    def set_voice_clip_target(self, clip_count: int, *, update_script: bool = True) -> None:
+        """Select a target clip count (10–1,000), sync tier & spinboxes, and refresh Tab 2 / Tab 3 preview."""
+        target = max(10, min(1000, int(clip_count)))
+        self._voice_target_clips = target
+        self._voice_tier = tier_for_clip_target(target)
+        self._syncing_voice_ui = True
+        try:
+            if hasattr(self, "v_count_spin"):
+                self.v_count_spin.setValue(target)
+            if hasattr(self, "voice_plan_count_spin"):
+                self.voice_plan_count_spin.setValue(target)
+        finally:
+            self._syncing_voice_ui = False
+        self._sync_voice_tier_cards()
+        self._populate_coach_stage()
+        if update_script and hasattr(self, "v_count_spin"):
+            self._preview_voice_script_without_disk_write()
+
+    def select_voice_script_pack(self, pack_id: VoiceScriptPack | str, *, update_script: bool = True) -> None:
+        """Switch between 'everyday_easy' and 'classic' script packs, suggesting a clean sibling folder if needed."""
+        p_enum = VoiceScriptPack(pack_id) if isinstance(pack_id, str) else pack_id
+        self._voice_script_pack = p_enum
+        if hasattr(self, "v_out_edit"):
+            cur_txt = self.v_out_edit.text().strip()
+            cur_dir = Path(cur_txt) if cur_txt else None
+            base_name = self.project_name or (self.v_speaker_edit.text().strip() if hasattr(self, "v_speaker_edit") else "MyVoice")
+            suggested = suggest_voice_dataset_dir(base_name, p_enum, current_dir=cur_dir)
+            if cur_dir is not None and suggested != cur_dir and self._folder_has_recorded_wavs(cur_dir):
+                self._syncing_voice_ui = True
+                try:
+                    self.v_out_edit.setText(str(suggested))
+                finally:
+                    self._syncing_voice_ui = False
+                self._built_voice_dir = None
+        self._sync_voice_tier_cards()
+        self._populate_coach_stage()
+        if update_script and hasattr(self, "v_count_spin"):
+            self._preview_voice_script_without_disk_write()
+
+    def _on_voice_pack_clicked(self, key: str) -> None:
+        self.select_voice_script_pack(key, update_script=True)
+
+    def _on_voice_expressive_tags_toggled(self, checked: bool) -> None:
+        if self._syncing_voice_ui:
+            return
+        self._voice_include_expressive_tags = bool(checked)
+        self._populate_coach_stage()
+        if hasattr(self, "v_count_spin"):
+            self._preview_voice_script_without_disk_write()
 
     def select_voice_tier(self, tier: VoiceDatasetTier | str, *, update_script: bool = True) -> None:
         t_enum = VoiceDatasetTier(tier) if isinstance(tier, str) else tier
         self._voice_tier = t_enum
-        self._sync_voice_tier_cards()
         tspec = get_voice_tier_spec(t_enum)
-        if hasattr(self, "v_count_spin"):
-            if t_enum == VoiceDatasetTier.BASE:
-                self.v_count_spin.setValue(60 if self._selected_bp.id == "voice_tts" else 30)
-            else:
-                self.v_count_spin.setValue(tspec.default_clips)
+        target_n = (60 if self._selected_bp.id == "voice_tts" else 30) if t_enum == VoiceDatasetTier.BASE else tspec.default_clips
+        self._voice_target_clips = target_n
+        self._syncing_voice_ui = True
+        try:
+            if hasattr(self, "v_count_spin"):
+                self.v_count_spin.setValue(target_n)
+            if hasattr(self, "voice_plan_count_spin"):
+                self.voice_plan_count_spin.setValue(max(10, min(1000, target_n)))
+        finally:
+            self._syncing_voice_ui = False
+        self._sync_voice_tier_cards()
         self._populate_coach_stage()
         if update_script and hasattr(self, "v_count_spin"):
             self._preview_voice_script_without_disk_write()
@@ -2311,7 +2543,7 @@ class DatasetBuilderDialog(QDialog):
         self.finish_btn.setVisible(idx == 2)
         if idx == 0:
             self.next_btn.setText(
-                "Next: View Phonetic Script Plan →" if self.modality == Modality.VOICE else "Next: View Shot-by-Shot Guide →"
+                "Next: Plan && Script Setup →" if self.modality == Modality.VOICE else "Next: View Shot-by-Shot Guide →"
             )
         elif idx == 1:
             self.next_btn.setText(
@@ -3004,15 +3236,23 @@ class DatasetBuilderDialog(QDialog):
             self._voice_tier = VoiceDatasetTier(data.dataset_tier)
         except Exception:
             self._voice_tier = VoiceDatasetTier.BASE
-        self._sync_voice_tier_cards()
+        try:
+            self._voice_script_pack = VoiceScriptPack(data.script_pack_id)
+        except Exception:
+            self._voice_script_pack = VoiceScriptPack.CLASSIC
+        self._voice_include_expressive_tags = bool(data.include_expressive_tags)
+        self._voice_target_clips = max(10, min(1000, len(data.drafts)))
         self._syncing_voice_ui = True
         try:
             self.v_speaker_edit.setText(data.speaker_name)
             self.v_terms_edit.setText(", ".join(data.custom_terms))
             self.v_count_spin.setValue(max(5, min(1200, len(data.drafts))))
+            if hasattr(self, "voice_plan_count_spin"):
+                self.voice_plan_count_spin.setValue(self._voice_target_clips)
             self.v_out_edit.setText(str(data.dataset_dir))
         finally:
             self._syncing_voice_ui = False
+        self._sync_voice_tier_cards()
 
         self._built_voice_dir = data.dataset_dir
         self._voice_drafts = data.drafts
@@ -3049,6 +3289,8 @@ class DatasetBuilderDialog(QDialog):
                 drafts=self._voice_drafts,
                 current_index=self._voice_line_idx,
                 dataset_tier=self._voice_tier,
+                script_pack_id=self._voice_script_pack,
+                include_expressive_tags=self._voice_include_expressive_tags,
             )
         except Exception:
             pass
@@ -3329,6 +3571,8 @@ class DatasetBuilderDialog(QDialog):
                         filename_prefix=det_prefix,
                         start_index=max_idx + 1,
                         exclude_texts=excl,
+                        script_pack_id=self._voice_script_pack,
+                        include_expressive_tags=self._voice_include_expressive_tags,
                     )
                     for ln in cand_lines:
                         eff_txt = ln.text
@@ -3363,6 +3607,8 @@ class DatasetBuilderDialog(QDialog):
                 num_lines=desired_total,
                 custom_terms=terms,
                 filename_prefix=prefix,
+                script_pack_id=self._voice_script_pack,
+                include_expressive_tags=self._voice_include_expressive_tags,
             )
             self._voice_script_lines = [ln.text for ln in self._voice_categorized_lines]
             self._voice_drafts = build_voice_clip_drafts(out_dir, self._voice_categorized_lines)
@@ -3398,6 +3644,8 @@ class DatasetBuilderDialog(QDialog):
             num_lines=self.v_count_spin.value(),
             custom_terms=terms,
             filename_prefix=speaker,
+            script_pack_id=self._voice_script_pack,
+            include_expressive_tags=self._voice_include_expressive_tags,
         )
         self._voice_script_lines = [ln.text for ln in self._voice_categorized_lines]
         script_file, count = create_voice_workspace(
@@ -3463,6 +3711,8 @@ class DatasetBuilderDialog(QDialog):
             speaker_name=speaker,
             custom_terms=terms,
             blueprint_id=self._selected_bp.id,
+            script_pack_id=self._voice_script_pack,
+            include_expressive_tags=self._voice_include_expressive_tags,
         )
         self._voice_tier = t_enum
         self._sync_voice_tier_cards()
@@ -3676,6 +3926,8 @@ class DatasetBuilderDialog(QDialog):
                     num_lines=self.v_count_spin.value(),
                     custom_terms=terms,
                     filename_prefix=speaker,
+                    script_pack_id=self._voice_script_pack,
+                    include_expressive_tags=self._voice_include_expressive_tags,
                 )
                 self._voice_script_lines = [ln.text for ln in self._voice_categorized_lines]
             script_file, count = create_voice_workspace(
@@ -3765,9 +4017,10 @@ class DatasetBuilderDialog(QDialog):
         tspec = get_voice_tier_spec(self._voice_tier)
         tier_cat_short = {c.key: c.short_label for c in tspec.categories}
 
-        tier_pill = QLabel(f"Tier: {tspec.short_title}")
+        pspec = get_voice_script_pack_spec(self._voice_script_pack)
+        tier_pill = QLabel(f"{pspec.short_title} • {tspec.short_title}")
         tier_pill.setStyleSheet(
-            f"background-color: rgba(59, 130, 246, 40); color: #93C5FD; border: 1px solid {tspec.accent_hex}; "
+            f"background-color: rgba(59, 130, 246, 40); color: #93C5FD; border: 1px solid {pspec.accent_hex}; "
             "border-radius: 9px; padding: 3px 9px; font-size: 11px; font-weight: 700;"
         )
         self.voice_progress_pills_row.addWidget(tier_pill)

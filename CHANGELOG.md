@@ -2,6 +2,21 @@
 
 All notable changes to **LoRA Studio** are documented in this file.
 
+## [0.23.0] — 2026-12-13
+
+### Added
+- **New 1,000-Line `"Everyday Easy"` (5th-Grade Reading Level) Voice Script Pack (`lora_studio/core/voice_script_easy.py`, `voice_script_packs.py`, `dataset_builder.py`):**
+  - Added 1,005 completely unique, natural everyday conversational sentences (~12–22 words, zero jargon, zero tongue-twisters, zero duplicates, full 8/8 English sound-group coverage) plus a separate optional pool of 65 easy expressive-tag lines (`<laugh>`, `<chuckle>`, `<sigh>`, `<gasp>`) ONLY mixed in when Expressive Cue Tags are enabled.
+  - Preserved the original 1,000-line script 100% untouched as **`Studio Classic (Original)`** (`pack_id="classic"`), defaulting legacy `voice_session.json` files safely to `classic` + `include_expressive_tags=True` so existing datasets never shift.
+  - Persisted `script_pack_id` and `include_expressive_tags` in `voice_session.json` and added smart side-by-side folder suggestions (`<project>_easy` vs `<project>_classic`) when switching packs over an already-recorded folder.
+- **Redesigned Guided Voice Builder Tab 2 (`"2. Plan & Script Setup"`) (`dataset_builder_dialog.py`):**
+  - Streamlined Tab 2 around 3 visual choices: (1) a clickable **Clip Recommendations Table** (`60` Quick Test, `150` Starter, `300` Balanced, `550` Pro Studio, `1,000` Master Archive) + custom clip target spinbox (`10–1,000`), (2) **Script Style** selector cards (`Everyday Easy` vs. `Studio Classic`), and (3) **Expressive Cue Tags** checkbox that auto-defaults from the active model (`True` for Orpheus 3B; `False` for VoxCPM2, SpeechT5, and Whisper).
+- **Multi-Dataset Voice Folder Support (`config.py`, `voice_dataset.py`, `trainer.py`, `lab_notebook.py`, `dataset_page.py`, `train_page.py`, `test_page.py`):**
+  - Added backward-compatible `extra_voice_dataset_dirs` and `disabled_voice_dataset_dirs` to `TrainingConfig` so users can train on a single folder or combine multiple voice datasets (e.g., Studio Classic + Everyday Easy) seamlessly.
+  - Added the **"Included Voice Datasets"** panel in Step 2 with **`+ Add Dataset Folder…`**, per-folder enable/disable checkboxes, per-folder clip counts & duration, and `Remove` for extra folders.
+  - Added collision-safe `clip_key` (`<folder>/<filename>`) provenance so identically named clips across folders never collide in manual exclusion or filtering, and wired combined folders cleanly through Step 4 preflight, `trainer.py`, VoxCPM2 reference clip auto-pick, `training_summary.json`, and `lab_notebook.md` / `.html`.
+  - Added `tests/test_everyday_easy_and_multidataset.py` (**119 total tests passing**).
+
 ## [0.22.0] — 2026-12-13
 
 ### Added

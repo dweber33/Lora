@@ -94,10 +94,19 @@ class VoiceClip:
     inline_tags: List[str] = field(default_factory=list)
     included: bool = True
     exclude_reasons: List[str] = field(default_factory=list)
+    source_folder: Optional[Path] = None
+    source_label: str = ""
 
     @property
     def filename(self) -> str:
         return self.audio_path.name
+
+    @property
+    def clip_key(self) -> str:
+        """Collision-safe clip identifier (`<source_label>/<filename>` when source_label is set, else filename)."""
+        if self.source_label:
+            return f"{self.source_label}/{self.filename}"
+        return self.filename
 
     @property
     def has_transcript(self) -> bool:
@@ -110,6 +119,27 @@ class VoiceClip:
     @property
     def primary_exclude_reason(self) -> str:
         return self.exclude_reasons[0] if self.exclude_reasons else ""
+
+
+@dataclass
+class VoiceFolderStat:
+    folder: Path
+    label: str
+    is_primary: bool
+    enabled: bool
+    exists: bool
+    total_clips: int = 0
+    active_clips: int = 0
+    total_duration_sec: float = 0.0
+    active_duration_sec: float = 0.0
+
+    @property
+    def total_minutes(self) -> float:
+        return self.total_duration_sec / 60.0
+
+    @property
+    def active_minutes(self) -> float:
+        return self.active_duration_sec / 60.0
 
 
 @dataclass
@@ -129,6 +159,7 @@ class VoiceFilterStats:
     min_sample_rate: int = 0
     excluded_categories: List[str] = field(default_factory=list)
     excluded_manual_clips: List[str] = field(default_factory=list)
+    dataset_folders: List[str] = field(default_factory=list)
 
     @property
     def active_minutes(self) -> float:
@@ -174,6 +205,7 @@ class VoiceFilterStats:
             "min_sample_rate": self.min_sample_rate,
             "excluded_categories": list(self.excluded_categories),
             "excluded_manual_count": len(self.excluded_manual_clips),
+            "dataset_folders": list(self.dataset_folders),
             "summary_text": self.format_summary_banner(),
         }
 
@@ -185,6 +217,14 @@ class VoiceDatasetSummary:
     checks: List[HealthCheck] = field(default_factory=list)
     available_categories: List[Tuple[str, str]] = field(default_factory=list)
     filter_stats: Optional[VoiceFilterStats] = None
+    folders: List[Path] = field(default_factory=list)
+    folder_stats: List[VoiceFolderStat] = field(default_factory=list)
+
+    @property
+    def enabled_folder_count(self) -> int:
+        if self.folder_stats:
+            return sum(1 for fs in self.folder_stats if fs.enabled and fs.exists)
+        return 1 if self.folder is not None else 0
 
     @property
     def active_items(self) -> List[VoiceClip]:
@@ -483,7 +523,16 @@ def apply_voice_dataset_filters(
     )
     min_sr = max(0, int(min_sample_rate or 0))
     excl_cat_set = {str(c).strip() for c in excluded_categories if str(c).strip()}
-    excl_clip_set = {Path(str(f)).name.lower() for f in excluded_clips if str(f).strip()}
+    excl_qualified_set: set[str] = set()
+    excl_bare_set: set[str] = set()
+    for raw_f in excluded_clips:
+        s = str(raw_f or "").strip().replace("\\", "/")
+        if not s:
+            continue
+        if "/" in s:
+            excl_qualified_set.add(s.lower())
+        else:
+            excl_bare_set.add(s.lower())
 
     ex_expr = 0
     ex_sr = 0
@@ -497,9 +546,12 @@ def apply_voice_dataset_filters(
         khz = min_sr / 1000.0
         khz_label = f"< {khz:.0f} kHz" if abs(khz - round(khz)) < 0.05 else f"< {khz:.1f} kHz"
 
+    folder_active_counts: Dict[str, int] = {}
+    folder_active_durs: Dict[str, float] = {}
+
     for clip in summary.items:
         reasons: List[str] = []
-        if clip.filename.lower() in excl_clip_set:
+        if clip.clip_key.lower() in excl_qualified_set or clip.filename.lower() in excl_bare_set:
             reasons.append("Manual")
             ex_man += 1
         if eff_action == "exclude" and clip.has_expressive_tags:
@@ -517,6 +569,17 @@ def apply_voice_dataset_filters(
         if clip.included:
             active_cnt += 1
             active_dur += clip.duration_sec
+            if clip.source_label:
+                folder_active_counts[clip.source_label] = folder_active_counts.get(clip.source_label, 0) + 1
+                folder_active_durs[clip.source_label] = folder_active_durs.get(clip.source_label, 0.0) + clip.duration_sec
+
+    for fs in summary.folder_stats:
+        if fs.enabled:
+            fs.active_clips = folder_active_counts.get(fs.label, 0)
+            fs.active_duration_sec = round(folder_active_durs.get(fs.label, 0.0), 2)
+        else:
+            fs.active_clips = 0
+            fs.active_duration_sec = 0.0
 
     total = len(summary.items)
     stats = VoiceFilterStats(
@@ -534,7 +597,9 @@ def apply_voice_dataset_filters(
         tag_reason_note=reason_note,
         min_sample_rate=min_sr,
         excluded_categories=sorted(excl_cat_set),
-        excluded_manual_clips=sorted(excl_clip_set),
+        excluded_manual_clips=sorted(excl_qualified_set | excl_bare_set),
+        dataset_folders=[str(fs.folder) for fs in summary.folder_stats if fs.enabled and fs.exists]
+        or ([str(summary.folder)] if summary.folder is not None else []),
     )
     summary.filter_stats = stats
     summary.checks = _build_voice_health_checks(
@@ -546,45 +611,17 @@ def apply_voice_dataset_filters(
     return stats
 
 
-def scan_voice_dataset(
-    folder: str | Path,
-    target_sample_rate: int = 16000,
-    max_audio_seconds: int = 15,
-    *,
-    model_family: str | ModelFamily | None = None,
-    expressive_tag_filter: Optional[str] = None,
-    min_sample_rate: int = 0,
-    excluded_categories: Sequence[str] = (),
-    excluded_clips: Sequence[str] = (),
-) -> VoiceDatasetSummary:
-    """Scan a folder of speech clips, load .txt / metadata.csv transcripts, and apply optional non-destructive filters."""
-    if not folder:
-        return VoiceDatasetSummary(
-            folder=None,
-            items=[],
-            checks=[
-                HealthCheck(
-                    status="error",
-                    title="No voice audio folder selected",
-                    detail="Drop a folder containing short 3–15s .wav clips and matching .txt transcripts (or metadata.csv).",
-                )
-            ],
-        )
+def _norm_folder_key(path: str | Path) -> str:
+    try:
+        return str(Path(path).expanduser().resolve()).lower()
+    except Exception:
+        return str(path).strip().rstrip("/\\").lower()
 
-    root = Path(folder)
-    if not root.exists() or not root.is_dir():
-        return VoiceDatasetSummary(
-            folder=root,
-            items=[],
-            checks=[
-                HealthCheck(
-                    status="error",
-                    title="Audio folder not found",
-                    detail=f"The path '{root}' does not exist.",
-                )
-            ],
-        )
 
+def _scan_single_voice_folder(
+    root: Path,
+    source_label: str,
+) -> Tuple[List[VoiceClip], List[Tuple[str, str]], float]:
     audio_files = sorted(
         p for p in root.iterdir()
         if p.is_file() and p.suffix.lower() in SUPPORTED_AUDIO_EXTENSIONS
@@ -594,9 +631,11 @@ def scan_voice_dataset(
 
     items: List[VoiceClip] = []
     present_cat_keys: set[str] = set()
+    total_dur = 0.0
 
     for audio_path in audio_files:
         dur, sr, ch = _inspect_audio_metadata(audio_path)
+        total_dur += dur
         txt_path = transcript_path_for(audio_path)
         if txt_path.exists():
             transcript = txt_path.read_text(encoding="utf-8", errors="replace").strip()
@@ -619,11 +658,146 @@ def scan_voice_dataset(
                 category_key=ckey,
                 category_label=clbl,
                 inline_tags=extract_inline_tags(transcript),
+                source_folder=root,
+                source_label=source_label,
             )
         )
 
     avail_cats = [(k, lbl) for k, lbl in ordered_cats if k in present_cat_keys]
-    summary = VoiceDatasetSummary(folder=root, items=items, checks=[], available_categories=avail_cats)
+    return (items, avail_cats, round(total_dur, 2))
+
+
+def scan_voice_dataset(
+    folder: str | Path,
+    target_sample_rate: int = 16000,
+    max_audio_seconds: int = 15,
+    *,
+    model_family: str | ModelFamily | None = None,
+    expressive_tag_filter: Optional[str] = None,
+    min_sample_rate: int = 0,
+    excluded_categories: Sequence[str] = (),
+    excluded_clips: Sequence[str] = (),
+    extra_folders: Sequence[str | Path] = (),
+    disabled_folders: Sequence[str | Path] = (),
+) -> VoiceDatasetSummary:
+    """Scan one or more folders of speech clips, load transcripts, and apply optional non-destructive filters."""
+    raw_entries: List[Tuple[Path, bool]] = []
+    seen_keys: set[str] = set()
+
+    if folder and str(folder).strip():
+        p_main = Path(folder)
+        raw_entries.append((p_main, True))
+        seen_keys.add(_norm_folder_key(p_main))
+
+    for ex in extra_folders:
+        if not ex or not str(ex).strip():
+            continue
+        p_ex = Path(ex)
+        k = _norm_folder_key(p_ex)
+        if k not in seen_keys:
+            seen_keys.add(k)
+            raw_entries.append((p_ex, False))
+
+    if not raw_entries:
+        return VoiceDatasetSummary(
+            folder=None,
+            items=[],
+            checks=[
+                HealthCheck(
+                    status="error",
+                    title="No voice audio folder selected",
+                    detail="Drop a folder containing short 3–15s .wav clips and matching .txt transcripts (or metadata.csv).",
+                )
+            ],
+        )
+
+    disabled_keys = {_norm_folder_key(d) for d in disabled_folders if d and str(d).strip()}
+    primary_root = raw_entries[0][0]
+
+    # Single-folder missing directory quick error (backwards compatible)
+    if len(raw_entries) == 1 and (not primary_root.exists() or not primary_root.is_dir()):
+        return VoiceDatasetSummary(
+            folder=primary_root,
+            items=[],
+            folders=[primary_root],
+            folder_stats=[
+                VoiceFolderStat(
+                    folder=primary_root,
+                    label=primary_root.name or str(primary_root),
+                    is_primary=True,
+                    enabled=_norm_folder_key(primary_root) not in disabled_keys,
+                    exists=False,
+                )
+            ],
+            checks=[
+                HealthCheck(
+                    status="error",
+                    title="Audio folder not found",
+                    detail=f"The path '{primary_root}' does not exist.",
+                )
+            ],
+        )
+
+    # Disambiguate duplicate folder basenames (e.g., two folders both named "voice" in different parents)
+    label_counts: Dict[str, int] = {}
+    items: List[VoiceClip] = []
+    combined_cats: List[Tuple[str, str]] = []
+    seen_cat_keys: set[str] = set()
+    folder_stats: List[VoiceFolderStat] = []
+    active_folders: List[Path] = []
+
+    for f_path, is_primary in raw_entries:
+        base_lbl = f_path.name or str(f_path)
+        prev_cnt = label_counts.get(base_lbl.lower(), 0)
+        label_counts[base_lbl.lower()] = prev_cnt + 1
+        src_lbl = base_lbl if prev_cnt == 0 else f"{base_lbl} #{prev_cnt + 1}"
+
+        is_enabled = _norm_folder_key(f_path) not in disabled_keys
+        exists = f_path.exists() and f_path.is_dir()
+        if exists:
+            f_clips, f_cats, f_dur = _scan_single_voice_folder(f_path, src_lbl)
+        else:
+            f_clips, f_cats, f_dur = ([], [], 0.0)
+
+        folder_stats.append(
+            VoiceFolderStat(
+                folder=f_path,
+                label=src_lbl,
+                is_primary=is_primary,
+                enabled=is_enabled,
+                exists=exists,
+                total_clips=len(f_clips),
+                active_clips=len(f_clips) if is_enabled else 0,
+                total_duration_sec=f_dur,
+                active_duration_sec=f_dur if is_enabled else 0.0,
+            )
+        )
+        if is_enabled and exists:
+            active_folders.append(f_path)
+            items.extend(f_clips)
+            for ck, cl in f_cats:
+                if ck not in seen_cat_keys:
+                    seen_cat_keys.add(ck)
+                    combined_cats.append((ck, cl))
+
+    summary = VoiceDatasetSummary(
+        folder=primary_root,
+        items=items,
+        checks=[],
+        available_categories=combined_cats,
+        folders=active_folders or [primary_root],
+        folder_stats=folder_stats,
+    )
+
+    if not any(fs.enabled for fs in folder_stats):
+        summary.checks = [
+            HealthCheck(
+                status="error",
+                title="All voice dataset folders are unchecked",
+                detail="Check at least one folder under 'Included Voice Datasets' to train on its clips.",
+            )
+        ]
+        return summary
 
     if not items:
         summary.checks = _build_voice_health_checks([], target_sample_rate=target_sample_rate, max_audio_seconds=max_audio_seconds)
@@ -665,27 +839,30 @@ def pick_best_reference_voice_clip(
     max_sec: float = 8.0,
     preferred_sample_rate: int = 48000,
     excluded_clips: Sequence[str] = (),
+    extra_folders: Sequence[str | Path] = (),
+    disabled_folders: Sequence[str | Path] = (),
 ) -> Optional[VoiceClip]:
     """Auto-pick the cleanest 5–8s recorded voice clip from a dataset for VoxCPM2 reference anchoring.
 
     Prefers highest sample rate (e.g. 48 kHz), clean neutral speech without inline expressive tags
     (`<gasp>`, `<laugh>`, etc.), non-excluded clips, and duration closest to 6.5 seconds.
     """
-    if not folder:
+    if not folder and not extra_folders:
         return None
-    root = Path(folder)
-    if not root.is_dir():
-        return None
-
-    summary = scan_voice_dataset(root)
+    summary = scan_voice_dataset(
+        folder,
+        extra_folders=extra_folders,
+        disabled_folders=disabled_folders,
+    )
     if not summary.items:
         return None
 
-    excl_set = {Path(str(f)).name.lower() for f in excluded_clips if str(f).strip()}
+    excl_qual = {str(f).strip().replace("\\", "/").lower() for f in excluded_clips if "/" in str(f or "").replace("\\", "/")}
+    excl_bare = {Path(str(f)).name.lower() for f in excluded_clips if str(f or "").strip() and "/" not in str(f).replace("\\", "/")}
     target_mid = (min_sec + max_sec) / 2.0
 
     def _score(clip: VoiceClip) -> Tuple[int, int, int, int, float]:
-        is_manual_excl = 1 if clip.filename.lower() in excl_set else 0
+        is_manual_excl = 1 if (clip.clip_key.lower() in excl_qual or clip.filename.lower() in excl_bare) else 0
         has_tags = 1 if clip.has_expressive_tags else 0
         in_ideal_window = 0 if (min_sec <= clip.duration_sec <= max_sec) else (1 if (3.0 <= clip.duration_sec <= 12.0) else 2)
         sr_rank = -(clip.sample_rate if clip.sample_rate > 0 else 0)

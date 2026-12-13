@@ -29,15 +29,25 @@ from lora_studio.core.phonetics import (
 )
 from lora_studio.core.presets import Modality, ModelFamily, QualityPreset
 from lora_studio.core.text_dataset import TextExample
-from lora_studio.core.voice_dataset import write_transcript
+from lora_studio.core.voice_dataset import has_inline_expressive_tags, write_transcript
+from lora_studio.core.voice_script_easy import generate_easy_pack_raw_entries
 from lora_studio.core.voice_script_packs import (
     BASE_CATEGORY_DELIVERY_CUES,
+    SCRIPT_PACK_SPECS,
     TIER_SPECS,
+    VOICE_CLIP_TARGET_PRESETS,
+    VoiceClipTargetPreset,
     VoiceDatasetTier,
+    VoiceScriptPack,
+    VoiceScriptPackSpec,
     VoiceTierSpec,
+    default_include_expressive_tags_for_model,
     generate_tier_raw_entries,
+    get_voice_script_pack_spec,
     get_voice_tier_spec,
+    list_voice_script_pack_specs,
     list_voice_tier_specs,
+    tier_for_clip_target,
 )
 
 
@@ -1420,14 +1430,71 @@ def generate_tiered_voice_script(
     filename_prefix: str = "clip",
     start_index: int = 1,
     exclude_texts: Optional[Sequence[str]] = None,
+    script_pack_id: VoiceScriptPack | str = VoiceScriptPack.CLASSIC,
+    include_expressive_tags: Optional[bool] = None,
 ) -> List[VoiceScriptLine]:
-    """Generate a unique, delivery-cued recording script for Base, Medium (Expressive), or Pro (Ultimate) tiers."""
+    """Generate a unique, delivery-cued recording script for Everyday Easy or Studio Classic packs.
+
+    Defaults (`script_pack_id="classic"`, `include_expressive_tags=None`) preserve 100%
+    byte-for-byte backwards compatibility with existing Studio Classic sessions and tests.
+    """
     t_enum = VoiceDatasetTier(tier) if isinstance(tier, str) else tier
+    pack_enum = VoiceScriptPack(script_pack_id) if isinstance(script_pack_id, str) else script_pack_id
     spec = get_voice_tier_spec(t_enum)
     target = int(num_lines) if num_lines is not None else spec.default_clips
     slug = _slugify_voice_prefix(filename_prefix)
 
-    if t_enum == VoiceDatasetTier.BASE and start_index == 1 and not exclude_texts:
+    # Default expressive tag flag: True for Classic legacy callers, False for Everyday Easy unless requested
+    eff_include_tags = (
+        bool(include_expressive_tags)
+        if include_expressive_tags is not None
+        else (pack_enum == VoiceScriptPack.CLASSIC)
+    )
+
+    # --- Brand-new Everyday Easy (5th-grade natural conversation) 1,000-line pack ---
+    if pack_enum == VoiceScriptPack.EVERYDAY_EASY:
+        cleaned_terms = strip_custom_term_hints(custom_terms)
+        excl_list = list(exclude_texts or ())
+        selected_easy: List[Tuple[str, str, str, str]] = []
+        if cleaned_terms:
+            easy_templates = (
+                ("Today we are practicing clear, natural speech using the word {term}.", "Clear & Friendly — say the custom word naturally"),
+                ("Did you hear how clearly {term} came through when we read that line?", "Curious Question — gentle rise at the end"),
+                ("Everyone on our street kept talking about {term} all weekend long!", "Upbeat & Smiling — warm natural emphasis"),
+                ("Honestly, once you say {term} out loud a few times, it flows smoothly.", "Friendly Chat — relaxed conversational tone"),
+            )
+            excl_set = {e.strip().lower() for e in excl_list}
+            for idx_t, term in enumerate(cleaned_terms[: min(target, len(cleaned_terms))]):
+                tpl, cue = easy_templates[idx_t % len(easy_templates)]
+                line_txt = tpl.format(term=term)
+                if line_txt.strip().lower() not in excl_set:
+                    selected_easy.append(("custom_terms", "Custom Vocabulary", line_txt, cue))
+                    excl_list.append(line_txt)
+                    excl_set.add(line_txt.strip().lower())
+
+        remaining = max(0, target - len(selected_easy))
+        if remaining > 0:
+            selected_easy.extend(
+                generate_easy_pack_raw_entries(
+                    num_lines=remaining,
+                    include_expressive_tags=eff_include_tags,
+                    exclude_texts=excl_list,
+                )
+            )
+        return [
+            VoiceScriptLine(
+                index=start_index + offset,
+                clip_filename=f"{slug}_{start_index + offset:03d}.wav",
+                category_key=cat_key,
+                category_label=cat_label,
+                text=txt,
+                delivery_cue=cue,
+            )
+            for offset, (cat_key, cat_label, txt, cue) in enumerate(selected_easy[:target])
+        ]
+
+    # --- Studio Classic (Original) — 100% preserved for existing sessions & tests ---
+    if t_enum == VoiceDatasetTier.BASE and start_index == 1 and not exclude_texts and eff_include_tags:
         return generate_categorized_voice_script(
             num_lines=target,
             custom_terms=custom_terms,
@@ -1441,7 +1508,12 @@ def generate_tiered_voice_script(
             filename_prefix=filename_prefix,
         )
         excl = {str(x).strip().lower() for x in (exclude_texts or ()) if str(x).strip()}
-        filtered = [ln for ln in base_all if ln.text.strip().lower() not in excl][:target]
+        filtered = [
+            ln
+            for ln in base_all
+            if ln.text.strip().lower() not in excl
+            and (eff_include_tags or not has_inline_expressive_tags(ln.text))
+        ][:target]
         return [
             VoiceScriptLine(
                 index=start_index + i,
@@ -1454,7 +1526,7 @@ def generate_tiered_voice_script(
             for i, ln in enumerate(filtered)
         ]
 
-    # Medium (Expressive) and Pro (Ultimate Clone) tiers
+    # Medium (Expressive) and Pro (Ultimate Clone) Classic tiers
     # Strip optional `Term = PRON-un-see-AY-shun` helper hints so saved transcripts stay pure
     cleaned_terms = strip_custom_term_hints(custom_terms)
     excl_list = list(exclude_texts or ())
@@ -1479,6 +1551,7 @@ def generate_tiered_voice_script(
             t_enum,
             num_lines=remaining,
             exclude_texts=excl_list,
+            include_expressive_tags=eff_include_tags,
         )
         selected.extend(raw_entries)
 
@@ -2148,6 +2221,8 @@ class VoiceSessionData:
     updated_at: str
     drafts: List[VoiceClipDraft]
     dataset_tier: str = VoiceDatasetTier.BASE.value
+    script_pack_id: str = VoiceScriptPack.CLASSIC.value
+    include_expressive_tags: bool = True
 
 
 @dataclass
@@ -2196,6 +2271,8 @@ def save_voice_session(
     drafts: Sequence[VoiceClipDraft],
     current_index: int = 0,
     dataset_tier: VoiceDatasetTier | str = VoiceDatasetTier.BASE,
+    script_pack_id: VoiceScriptPack | str = VoiceScriptPack.CLASSIC,
+    include_expressive_tags: Optional[bool] = None,
 ) -> Path:
     """Save voice recording progress to `<output_dir>/voice_session.json` so sessions can be resumed anytime."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -2204,6 +2281,10 @@ def save_voice_session(
     tier_val = dataset_tier.value if isinstance(dataset_tier, VoiceDatasetTier) else str(dataset_tier or "base")
     if tier_val not in {t.value for t in VoiceDatasetTier}:
         tier_val = VoiceDatasetTier.BASE.value
+    pack_val = script_pack_id.value if isinstance(script_pack_id, VoiceScriptPack) else str(script_pack_id or "classic").strip().lower()
+    if pack_val not in {p.value for p in VoiceScriptPack}:
+        pack_val = VoiceScriptPack.CLASSIC.value
+    eff_tags = bool(include_expressive_tags) if include_expressive_tags is not None else (pack_val == VoiceScriptPack.CLASSIC.value)
 
     serialized_lines: List[Dict[str, Any]] = []
     for d in drafts:
@@ -2236,6 +2317,8 @@ def save_voice_session(
         "modality": Modality.VOICE.value,
         "blueprint_id": blueprint_id,
         "dataset_tier": tier_val,
+        "script_pack_id": pack_val,
+        "include_expressive_tags": eff_tags,
         "speaker_name": speaker_name,
         "custom_terms": [t.strip() for t in custom_terms if t.strip()],
         "current_index": max(0, min(len(drafts) - 1, int(current_index))) if drafts else 0,
@@ -2338,6 +2421,15 @@ def load_voice_session(path_or_dir: Path, max_duration_sec: float = 15.0) -> Opt
     raw_tier = str(raw.get("dataset_tier") or VoiceDatasetTier.BASE.value).strip().lower()
     if raw_tier not in {t.value for t in VoiceDatasetTier}:
         raw_tier = VoiceDatasetTier.BASE.value
+    # Legacy sessions without script_pack_id default safely to "classic" + include_expressive_tags=True
+    raw_pack = str(raw.get("script_pack_id") or VoiceScriptPack.CLASSIC.value).strip().lower()
+    if raw_pack not in {p.value for p in VoiceScriptPack}:
+        raw_pack = VoiceScriptPack.CLASSIC.value
+    raw_inc_tags = raw.get("include_expressive_tags")
+    if isinstance(raw_inc_tags, bool):
+        eff_inc_tags = raw_inc_tags
+    else:
+        eff_inc_tags = raw_pack == VoiceScriptPack.CLASSIC.value
     return VoiceSessionData(
         session_path=session_file,
         dataset_dir=dataset_dir,
@@ -2348,6 +2440,8 @@ def load_voice_session(path_or_dir: Path, max_duration_sec: float = 15.0) -> Opt
         updated_at=str(raw.get("updated_at") or ""),
         drafts=drafts,
         dataset_tier=raw_tier,
+        script_pack_id=raw_pack,
+        include_expressive_tags=eff_inc_tags,
     )
 
 
@@ -2388,6 +2482,8 @@ def upgrade_voice_workspace_tier(
     speaker_name: str = "clip",
     custom_terms: Optional[Sequence[str]] = None,
     blueprint_id: str = "voice_tts",
+    script_pack_id: Optional[VoiceScriptPack | str] = None,
+    include_expressive_tags: Optional[bool] = None,
 ) -> Tuple[List[VoiceClipDraft], int]:
     """Adjust an existing voice folder to Base, Medium, or Pro without ever deleting or overwriting recorded clips.
 
@@ -2402,15 +2498,31 @@ def upgrade_voice_workspace_tier(
     output_dir.mkdir(parents=True, exist_ok=True)
     t_enum = VoiceDatasetTier(target_tier) if isinstance(target_tier, str) else target_tier
     spec = get_voice_tier_spec(t_enum)
+    loaded_sess = load_voice_session(output_dir)
+    eff_pack = (
+        VoiceScriptPack(script_pack_id)
+        if isinstance(script_pack_id, str)
+        else (
+            script_pack_id
+            if script_pack_id is not None
+            else VoiceScriptPack(loaded_sess.script_pack_id if loaded_sess is not None else VoiceScriptPack.CLASSIC.value)
+        )
+    )
+    eff_tags = (
+        bool(include_expressive_tags)
+        if include_expressive_tags is not None
+        else (loaded_sess.include_expressive_tags if loaded_sess is not None else (eff_pack == VoiceScriptPack.CLASSIC))
+    )
+    max_cap = 1000 if eff_pack == VoiceScriptPack.EVERYDAY_EASY else spec.max_clips
     desired_total = int(target_total_lines) if target_total_lines is not None else spec.default_clips
-    desired_total = max(1, min(spec.max_clips, desired_total))
+    desired_total = max(1, min(max_cap, desired_total))
 
     base_drafts: List[VoiceClipDraft] = []
     detected_prefix = _slugify_voice_prefix(speaker_name)
     if existing_drafts is not None and len(existing_drafts) > 0:
         base_drafts = list(existing_drafts)
     else:
-        loaded = load_voice_session(output_dir)
+        loaded = loaded_sess
         if loaded is not None:
             base_drafts = list(loaded.drafts)
             if not speaker_name or speaker_name == "clip":
@@ -2495,6 +2607,8 @@ def upgrade_voice_workspace_tier(
             filename_prefix=detected_prefix,
             start_index=start_index,
             exclude_texts=existing_texts,
+            script_pack_id=eff_pack,
+            include_expressive_tags=eff_tags,
         )
         next_idx = start_index
         for ln in cand_lines:
@@ -2575,8 +2689,49 @@ def upgrade_voice_workspace_tier(
         drafts=combined,
         current_index=first_new_idx,
         dataset_tier=t_enum,
+        script_pack_id=eff_pack,
+        include_expressive_tags=eff_tags,
     )
     return combined, len(new_drafts)
+
+
+def suggest_voice_dataset_dir(
+    base_name: str,
+    script_pack_id: VoiceScriptPack | str,
+    current_dir: Optional[Path] = None,
+) -> Path:
+    """Suggest a clean dataset folder path for a chosen script pack without clobbering existing recordings.
+
+    If `current_dir` already exists and has recorded `.wav` clips from a DIFFERENT pack, returns a clean
+    sibling folder with the pack suffix (e.g. `MyVoice_easy` or `MyVoice_classic`) so both packs stay side-by-side.
+    """
+    pack = VoiceScriptPack(script_pack_id) if isinstance(script_pack_id, str) else script_pack_id
+    spec = get_voice_script_pack_spec(pack)
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "_", (base_name or "MyVoice").strip()).strip("_") or "MyVoice"
+    # Strip any prior pack suffix so switching easy <-> classic never produces MyVoice_easy_classic
+    base_slug = re.sub(r"_(?:easy|classic)$", "", slug, flags=re.IGNORECASE) or slug
+    parent = current_dir.parent if current_dir is not None and current_dir.parent else default_datasets_dir()
+
+    plain_dir = parent / base_slug
+    if current_dir is not None and current_dir.is_dir():
+        sess = load_voice_session(current_dir)
+        has_wavs = any(current_dir.glob("*.wav"))
+        if sess is not None and sess.script_pack_id == pack.value:
+            return current_dir
+        if has_wavs and (sess is None or sess.script_pack_id != pack.value):
+            return parent / f"{base_slug}_{spec.folder_suffix}"
+
+    # Check if plain_dir already belongs to the OTHER pack with recorded clips
+    if plain_dir.is_dir():
+        plain_sess = load_voice_session(plain_dir)
+        if any(plain_dir.glob("*.wav")) and (plain_sess is None or plain_sess.script_pack_id != pack.value):
+            return parent / f"{base_slug}_{spec.folder_suffix}"
+
+    if pack == VoiceScriptPack.EVERYDAY_EASY and current_dir is not None and current_dir.name.lower().endswith("_classic"):
+        return parent / f"{base_slug}_{spec.folder_suffix}"
+    if pack == VoiceScriptPack.CLASSIC and current_dir is not None and current_dir.name.lower().endswith("_easy"):
+        return parent / f"{base_slug}_{spec.folder_suffix}"
+    return plain_dir
 
 
 _ABBREV_RE = re.compile(r"\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|Inc|Ltd|No|Fig|a\.m|p\.m|U\.S)\.$", re.IGNORECASE)

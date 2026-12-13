@@ -270,6 +270,9 @@ class TrainingConfig:
     voice_min_sample_rate: int = 0  # 0 = All, 24000 = >=24kHz, 48000 = 48kHz only
     voice_excluded_categories: List[str] = field(default_factory=list)
     voice_excluded_clips: List[str] = field(default_factory=list)
+    # Multi-dataset Voice support: combine primary dataset_dir with extra folders (toggleable per run)
+    extra_voice_dataset_dirs: List[str] = field(default_factory=list)
+    disabled_voice_dataset_dirs: List[str] = field(default_factory=list)
     lora_rank: int = 8
     lora_alpha: int = 8
     learning_rate: float = 8e-5
@@ -361,6 +364,32 @@ class TrainingConfig:
         self.voice_excluded_categories = []
         self.voice_excluded_clips = []
 
+    @staticmethod
+    def _norm_dir_key(path_str: str) -> str:
+        try:
+            return str(Path(path_str).expanduser().resolve()).lower()
+        except Exception:
+            return str(path_str).strip().rstrip("/\\").lower()
+
+    def all_voice_dataset_dirs(self) -> List[str]:
+        """Return deduplicated list of configured voice folders: primary `dataset_dir` + `extra_voice_dataset_dirs`."""
+        seen: set[str] = set()
+        out: List[str] = []
+        for raw in [self.dataset_dir, *self.extra_voice_dataset_dirs]:
+            s = str(raw or "").strip()
+            if not s:
+                continue
+            key = self._norm_dir_key(s)
+            if key not in seen:
+                seen.add(key)
+                out.append(s)
+        return out
+
+    def enabled_voice_dataset_dirs(self) -> List[str]:
+        """Return currently enabled voice dataset folders (excluding any toggled off in Step 2)."""
+        disabled_keys = {self._norm_dir_key(d) for d in self.disabled_voice_dataset_dirs if str(d or "").strip()}
+        return [d for d in self.all_voice_dataset_dirs() if self._norm_dir_key(d) not in disabled_keys]
+
     def get_modality(self) -> Modality:
         return Modality(self.modality)
 
@@ -420,7 +449,66 @@ class TrainingConfig:
                 )
             )
 
-        if not self.dataset_dir.strip():
+        if modality == Modality.VOICE:
+            all_vdirs = self.all_voice_dataset_dirs()
+            enabled_vdirs = self.enabled_voice_dataset_dirs()
+            if not all_vdirs:
+                issues.append(
+                    ValidationIssue(
+                        level="error",
+                        field="dataset_dir",
+                        message="No voice audio clips folder selected yet.",
+                        suggestion="Go to Step 2 (Dataset) to select or create one.",
+                    )
+                )
+            elif not enabled_vdirs:
+                issues.append(
+                    ValidationIssue(
+                        level="error",
+                        field="dataset_dir",
+                        message="All voice dataset folders are currently unchecked.",
+                        suggestion="Go to Step 2 and check at least one folder under 'Included Voice Datasets'.",
+                    )
+                )
+            else:
+                missing_dirs = [d for d in enabled_vdirs if not Path(d).exists()]
+                not_dirs = [d for d in enabled_vdirs if Path(d).exists() and not Path(d).is_dir()]
+                if missing_dirs:
+                    issues.append(
+                        ValidationIssue(
+                            level="error",
+                            field="dataset_dir",
+                            message=f"Dataset path does not exist: {missing_dirs[0]}",
+                            suggestion="Select an existing dataset folder on Step 2.",
+                        )
+                    )
+                elif not_dirs:
+                    issues.append(
+                        ValidationIssue(
+                            level="error",
+                            field="dataset_dir",
+                            message="Please select a folder (not a single file) for Image/Voice datasets.",
+                        )
+                    )
+                elif count is not None and count == 0:
+                    issues.append(
+                        ValidationIssue(
+                            level="error",
+                            field="dataset_dir",
+                            message="No readable training items were found in the selected dataset.",
+                            suggestion="Open Step 2 to inspect or populate your dataset.",
+                        )
+                    )
+                elif count is not None and count < 10:
+                    issues.append(
+                        ValidationIssue(
+                            level="warning",
+                            field="dataset_dir",
+                            message=f"Only {count} voice clip(s) found — aim for 20+ clean clips (5+ minutes).",
+                            suggestion="Use the Guided Dataset Builder on Step 2 to record more clips.",
+                        )
+                    )
+        elif not self.dataset_dir.strip():
             what = {
                 Modality.IMAGE: "training images folder",
                 Modality.TEXT: "JSONL/CSV text dataset file",

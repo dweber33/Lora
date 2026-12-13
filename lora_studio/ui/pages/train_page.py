@@ -369,11 +369,14 @@ class TrainPage(QWidget):
             min_sample_rate=self.config.voice_min_sample_rate,
             excluded_categories=self.config.voice_excluded_categories,
             excluded_clips=self.config.voice_excluded_clips,
+            extra_folders=self.config.extra_voice_dataset_dirs,
+            disabled_folders=self.config.disabled_voice_dataset_dirs,
         )
+        folder_note = f" across {ds.enabled_folder_count} folders" if ds.enabled_folder_count > 1 else ""
         if ds.clip_count > ds.active_clip_count:
             excl = ds.clip_count - ds.active_clip_count
-            return ds.active_clip_count, f"{ds.active_clip_count}/{ds.clip_count} audio clip(s) ({excl} filtered)"
-        return ds.active_clip_count, f"{ds.active_clip_count} audio clip(s)"
+            return ds.active_clip_count, f"{ds.active_clip_count}/{ds.clip_count} audio clip(s){folder_note} ({excl} filtered)"
+        return ds.active_clip_count, f"{ds.active_clip_count} audio clip(s){folder_note}"
 
     def refresh_preflight(self) -> None:
         self.dry_run_check.blockSignals(True)

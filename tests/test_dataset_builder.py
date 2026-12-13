@@ -565,9 +565,9 @@ def test_voice_teleprompter_recording_ui_states_and_progress(tmp_path: Path):
     # Step 1 model preserved (SpeechT5 not overwritten)
     assert dlg.apply_preset_check.isChecked() is False
 
-    # Stage 2 shows built-in phonetic script plan
+    # Stage 2 shows redesigned Plan & Script Setup
     dlg.go_to_stage(1)
-    assert "Phonetic Script Plan" in dlg.coach_title.text()
+    assert "Plan & Script Setup" in dlg.coach_title.text()
 
     # Stage 3: Build a 12-clip voice workspace
     dlg.go_to_stage(2)
@@ -582,7 +582,7 @@ def test_voice_teleprompter_recording_ui_states_and_progress(tmp_path: Path):
     assert dlg.v_play_btn.isEnabled() is False
     assert dlg.v_rerecord_btn.isEnabled() is False
     script_text = (out_dir / "RECORDING_SCRIPT.txt").read_text(encoding="utf-8")
-    assert "--- Phonetically Balanced Core ---" in script_text
+    assert "--- Everyday Stories & Moments ---" in script_text
     assert (out_dir / "metadata.csv").exists()
     assert (out_dir / "clip_001.txt").exists()
 

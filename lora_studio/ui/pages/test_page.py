@@ -939,8 +939,19 @@ class TestLoRAPage(QWidget):
         from lora_studio.core.voice_dataset import pick_best_reference_voice_clip
 
         ds_dir = str(eff.get("dataset_dir") or self.config.dataset_dir or "").strip()
+        extra_dirs = eff.get("extra_voice_dataset_dirs") if "extra_voice_dataset_dirs" in eff else self.config.extra_voice_dataset_dirs
+        disabled_dirs = eff.get("disabled_voice_dataset_dirs") if "disabled_voice_dataset_dirs" in eff else self.config.disabled_voice_dataset_dirs
         excl = eff.get("voice_excluded_clips") or self.config.voice_excluded_clips or []
-        best = pick_best_reference_voice_clip(ds_dir, excluded_clips=excl) if ds_dir else None
+        best = (
+            pick_best_reference_voice_clip(
+                ds_dir,
+                excluded_clips=excl,
+                extra_folders=extra_dirs or (),
+                disabled_folders=disabled_dirs or (),
+            )
+            if (ds_dir or extra_dirs)
+            else None
+        )
         return str(best.audio_path) if best is not None else ""
 
     def _sync_vox_ref_display(self, eff: Dict[str, Any]) -> None:

@@ -4,15 +4,148 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+import re
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
+from lora_studio.core.presets import ModelFamily
 from lora_studio.core.voice_script_corpus import EXTRA_CORPUS_BY_CATEGORY
+
+_EXPRESSIVE_TAG_RE = re.compile(r"<([a-zA-Z][a-zA-Z0-9_-]{1,24})>")
 
 
 class VoiceDatasetTier(str, Enum):
     BASE = "base"
     MEDIUM = "medium"
     PRO = "pro"
+
+
+class VoiceScriptPack(str, Enum):
+    EVERYDAY_EASY = "everyday_easy"
+    CLASSIC = "classic"
+
+
+@dataclass(frozen=True)
+class VoiceScriptPackSpec:
+    id: VoiceScriptPack
+    title: str
+    short_title: str
+    badge: str
+    summary: str
+    best_for: str
+    folder_suffix: str
+    accent_hex: str
+
+
+@dataclass(frozen=True)
+class VoiceClipTargetPreset:
+    clips: int
+    label: str
+    est_time: str
+    best_for: str
+    expected_quality: str
+    tier: VoiceDatasetTier
+
+
+SCRIPT_PACK_SPECS: Dict[VoiceScriptPack, VoiceScriptPackSpec] = {
+    VoiceScriptPack.EVERYDAY_EASY: VoiceScriptPackSpec(
+        id=VoiceScriptPack.EVERYDAY_EASY,
+        title="Everyday Easy — Natural Conversation (Recommended)",
+        short_title="Everyday Easy",
+        badge="5th-Grade Natural • 1,000 Unique Lines",
+        summary=(
+            "1,000 smooth, everyday sentences written at an easy 5th-grade reading level — zero tongue-twisters, "
+            "zero tech jargon, zero stiff phrasing. Naturally covers every English sound for effortless cadence."
+        ),
+        best_for="Most speakers — relaxed natural delivery on VoxCPM2, Orpheus 3B, SpeechT5 & Whisper.",
+        folder_suffix="easy",
+        accent_hex="#10B981",
+    ),
+    VoiceScriptPack.CLASSIC: VoiceScriptPackSpec(
+        id=VoiceScriptPack.CLASSIC,
+        title="Studio Classic (Original)",
+        short_title="Studio Classic",
+        badge="Original 1,000-Line Phonetic Pack",
+        summary=(
+            "The original LoRA Studio phonetic & expressive recording pack (Base / Medium / Pro). "
+            "Kept 100% untouched for full compatibility with existing voice datasets."
+        ),
+        best_for="Continuing an existing Studio Classic dataset or combining alongside Everyday Easy.",
+        folder_suffix="classic",
+        accent_hex="#3B82F6",
+    ),
+}
+
+
+VOICE_CLIP_TARGET_PRESETS: Tuple[VoiceClipTargetPreset, ...] = (
+    VoiceClipTargetPreset(
+        clips=60,
+        label="Quick Test",
+        est_time="~6–8 min",
+        best_for="Fast pipeline test & first voice check",
+        expected_quality="Good basic voice likeness",
+        tier=VoiceDatasetTier.BASE,
+    ),
+    VoiceClipTargetPreset(
+        clips=150,
+        label="Starter",
+        est_time="~15–20 min",
+        best_for="First real voice LoRA in one relaxed sitting",
+        expected_quality="Clear, natural everyday voice",
+        tier=VoiceDatasetTier.MEDIUM,
+    ),
+    VoiceClipTargetPreset(
+        clips=300,
+        label="Balanced (Recommended)",
+        est_time="~30–40 min",
+        best_for="Sweet spot of recording time & realism (1–2 sessions)",
+        expected_quality="Rich, expressive voice with steady timbre",
+        tier=VoiceDatasetTier.MEDIUM,
+    ),
+    VoiceClipTargetPreset(
+        clips=550,
+        label="Pro Studio",
+        est_time="~55–70 min",
+        best_for="Podcasts, audiobooks & varied narration (multi-session)",
+        expected_quality="Studio-grade clone with natural range",
+        tier=VoiceDatasetTier.PRO,
+    ),
+    VoiceClipTargetPreset(
+        clips=1000,
+        label="Master Archive",
+        est_time="~1.5–2 hrs",
+        best_for="Ultimate long-form voice archive across multiple days",
+        expected_quality="Broadcast-level realism across any prompt",
+        tier=VoiceDatasetTier.PRO,
+    ),
+)
+
+
+def get_voice_script_pack_spec(pack_id: VoiceScriptPack | str) -> VoiceScriptPackSpec:
+    p = VoiceScriptPack(pack_id) if isinstance(pack_id, str) else pack_id
+    return SCRIPT_PACK_SPECS[p]
+
+
+def list_voice_script_pack_specs() -> List[VoiceScriptPackSpec]:
+    return [SCRIPT_PACK_SPECS[VoiceScriptPack.EVERYDAY_EASY], SCRIPT_PACK_SPECS[VoiceScriptPack.CLASSIC]]
+
+
+def tier_for_clip_target(num_clips: int) -> VoiceDatasetTier:
+    n = int(num_clips or 60)
+    if n <= 80:
+        return VoiceDatasetTier.BASE
+    if n <= 350:
+        return VoiceDatasetTier.MEDIUM
+    return VoiceDatasetTier.PRO
+
+
+def default_include_expressive_tags_for_model(model_family: str | ModelFamily | None) -> bool:
+    """Auto-detect whether expressive cue tags (<gasp>, <laugh>, <sigh>) should be ON by default for a model.
+
+    Orpheus 3B natively understands inline expressive tags -> True.
+    VoxCPM2, SpeechT5, and Whisper do not -> False.
+    """
+    fam_str = model_family.value if isinstance(model_family, ModelFamily) else str(model_family or "").strip().lower()
+    return fam_str == ModelFamily.ORPHEUS_3B.value
 
 
 @dataclass(frozen=True)
@@ -474,12 +607,16 @@ def _expand_category_lines(
     cat_key: str,
     needed: int,
     seen_lower: Set[str],
+    *,
+    allow_expressive_tags: bool = True,
 ) -> List[Tuple[str, str]]:
     """Return up to `needed` 100% unique, hand-crafted natural (text, delivery_cue) lines for `cat_key`."""
     out: List[Tuple[str, str]] = []
     for text, cue in _category_handcrafted_pool(cat_key):
         if len(out) >= needed:
             return out
+        if not allow_expressive_tags and _EXPRESSIVE_TAG_RE.search(text):
+            continue
         norm = text.strip().lower()
         if norm and norm not in seen_lower:
             seen_lower.add(norm)
@@ -492,6 +629,7 @@ def generate_tier_raw_entries(
     *,
     num_lines: Optional[int] = None,
     exclude_texts: Optional[Sequence[str]] = None,
+    include_expressive_tags: bool = True,
 ) -> List[Tuple[str, str, str, str]]:
     """Generate unique (category_key, category_label, text, delivery_cue) entries for Medium or Pro tiers.
 
@@ -504,15 +642,20 @@ def generate_tier_raw_entries(
 
     seen_lower: Set[str] = {str(t).strip().lower() for t in (exclude_texts or ()) if str(t).strip()}
 
+    cats = [c for c in spec.categories if include_expressive_tags or c.key != "orpheus_tags"]
+    if not cats:
+        cats = list(spec.categories)
+    total_w = sum(c.weight for c in cats) or 1.0
+
     # Compute exact per-category quotas proportional to tier weights
     quotas: Dict[str, int] = {}
     remaining = target
-    cats = list(spec.categories)
     for i, cat in enumerate(cats):
         if i == len(cats) - 1:
             q = max(0, remaining)
         else:
-            q = max(1, int(round(target * cat.weight)))
+            norm_w = cat.weight / total_w
+            q = max(1, int(round(target * norm_w))) if target >= len(cats) else (1 if remaining > 0 else 0)
             q = min(q, remaining)
         quotas[cat.key] = q
         remaining -= q
@@ -520,7 +663,12 @@ def generate_tier_raw_entries(
     # Pull unique lines per category
     per_cat: Dict[str, List[Tuple[str, str, str, str]]] = {}
     for cat in cats:
-        pairs = _expand_category_lines(cat.key, quotas[cat.key], seen_lower)
+        pairs = _expand_category_lines(
+            cat.key,
+            quotas[cat.key],
+            seen_lower,
+            allow_expressive_tags=include_expressive_tags,
+        )
         per_cat[cat.key] = [(cat.key, cat.label, txt, cue) for txt, cue in pairs]
 
     # Top up across remaining categories if any single bucket hit its pool limit under heavy exclude_texts
@@ -530,7 +678,12 @@ def generate_tier_raw_entries(
             shortfall = target - total_got
             if shortfall <= 0:
                 break
-            extra = _expand_category_lines(cat.key, shortfall, seen_lower)
+            extra = _expand_category_lines(
+                cat.key,
+                shortfall,
+                seen_lower,
+                allow_expressive_tags=include_expressive_tags,
+            )
             per_cat[cat.key].extend((cat.key, cat.label, txt, cue) for txt, cue in extra)
             total_got += len(extra)
 

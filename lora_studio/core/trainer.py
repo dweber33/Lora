@@ -119,6 +119,8 @@ def _scan_voice_with_config_filters(config: TrainingConfig, *, max_audio_seconds
         min_sample_rate=config.voice_min_sample_rate,
         excluded_categories=config.voice_excluded_categories,
         excluded_clips=config.voice_excluded_clips,
+        extra_folders=config.extra_voice_dataset_dirs,
+        disabled_folders=config.disabled_voice_dataset_dirs,
     )
 
 
@@ -132,9 +134,10 @@ def _count_dataset_items(config: TrainingConfig) -> Tuple[int, str]:
         return ds.example_count, f"{ds.example_count} text example(s) (~{ds.avg_tokens} avg tokens)"
     ds = _scan_voice_with_config_filters(config)
     excl_note = f", {ds.clip_count - ds.active_clip_count} filtered out" if ds.active_clip_count < ds.clip_count else ""
+    folder_note = f" across {ds.enabled_folder_count} folders" if ds.enabled_folder_count > 1 else ""
     return (
         ds.active_clip_count,
-        f"{ds.active_clip_count} audio clip(s) ({ds.active_transcribed_count} transcribed, {ds.active_duration_sec:.1f}s{excl_note})",
+        f"{ds.active_clip_count} audio clip(s){folder_note} ({ds.active_transcribed_count} transcribed, {ds.active_duration_sec:.1f}s{excl_note})",
     )
 
 

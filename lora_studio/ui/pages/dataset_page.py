@@ -8,6 +8,7 @@ from typing import List, Optional
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QAction, QColor, QIcon, QImageReader, QPixmap
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QFrame,
@@ -481,6 +482,39 @@ class DatasetPage(QWidget):
         export_csv_btn.clicked.connect(self._export_voice_csv)
         path_row.addWidget(export_csv_btn)
         layout.addLayout(path_row)
+
+        # Multi-Dataset Support: Included Voice Datasets panel (Primary + Extra toggleable folders)
+        self.voice_datasets_card = QFrame()
+        self.voice_datasets_card.setObjectName("Card")
+        vd_col = QVBoxLayout(self.voice_datasets_card)
+        vd_col.setContentsMargins(14, 10, 14, 10)
+        vd_col.setSpacing(6)
+
+        vd_hdr_row = QHBoxLayout()
+        vd_hdr_row.setSpacing(8)
+        vd_title = QLabel("Included Voice Datasets")
+        vd_title.setStyleSheet("font-size: 12px; font-weight: 700; color: #F1F5F9; background: transparent;")
+        vd_hdr_row.addWidget(vd_title)
+
+        self.voice_datasets_badge = QLabel("No folders added yet")
+        self.voice_datasets_badge.setStyleSheet("font-size: 11px; color: #94A3B8; background: transparent;")
+        vd_hdr_row.addWidget(self.voice_datasets_badge, 1)
+
+        self.add_voice_folder_btn = QPushButton("+ Add Dataset Folder…")
+        self.add_voice_folder_btn.setObjectName("SecondaryButton")
+        self.add_voice_folder_btn.setToolTip(
+            "Combine clips from multiple voice dataset folders (for example, your Studio Classic and Everyday Easy recordings) into one training run."
+        )
+        self.add_voice_folder_btn.clicked.connect(self._browse_extra_voice_folder)
+        vd_hdr_row.addWidget(self.add_voice_folder_btn)
+        vd_col.addLayout(vd_hdr_row)
+
+        self.voice_datasets_rows_layout = QVBoxLayout()
+        self.voice_datasets_rows_layout.setContentsMargins(0, 0, 0, 0)
+        self.voice_datasets_rows_layout.setSpacing(4)
+        vd_col.addLayout(self.voice_datasets_rows_layout)
+        self._voice_folder_checkboxes: dict[str, QCheckBox] = {}
+        layout.addWidget(self.voice_datasets_card)
 
         # Model-Aware + Manual Non-Destructive Dataset Filter Bar
         filter_card = QFrame()
@@ -977,7 +1011,7 @@ class DatasetPage(QWidget):
     # VOICE / AUDIO HANDLERS
     # ------------------------------------------------------------------
     def _browse_voice_folder(self) -> None:
-        start = self.config.dataset_dir or str(Path.home())
+        start = self.config.dataset_dir or str(default_datasets_dir())
         folder = QFileDialog.getExistingDirectory(self, "Select Voice Audio Clips Folder", start)
         if folder:
             self._set_voice_folder(folder)
@@ -987,6 +1021,137 @@ class DatasetPage(QWidget):
         self.voice_folder_edit.setText(folder)
         self.refresh_voice_dataset()
         self.dataset_changed.emit()
+
+    def _browse_extra_voice_folder(self) -> None:
+        start = self.config.dataset_dir or str(default_datasets_dir())
+        folder = QFileDialog.getExistingDirectory(self, "Add Another Voice Dataset Folder to Combine", start)
+        if folder:
+            self.add_extra_voice_folder(folder)
+
+    def add_extra_voice_folder(self, folder: str) -> bool:
+        """Attach an extra voice dataset folder (or set as primary if none selected yet)."""
+        cleaned = str(folder or "").strip()
+        if not cleaned:
+            return False
+        if not self.config.dataset_dir.strip():
+            self._set_voice_folder(cleaned)
+            return True
+        norm_new = TrainingConfig._norm_dir_key(cleaned)
+        existing_keys = {TrainingConfig._norm_dir_key(d) for d in self.config.all_voice_dataset_dirs()}
+        if norm_new in existing_keys:
+            # Ensure it's enabled if the user re-picked a previously disabled folder
+            self.set_voice_folder_enabled(cleaned, True)
+            return False
+        self.config.extra_voice_dataset_dirs.append(cleaned)
+        self.config.disabled_voice_dataset_dirs = [
+            d for d in self.config.disabled_voice_dataset_dirs if TrainingConfig._norm_dir_key(d) != norm_new
+        ]
+        self.refresh_voice_dataset()
+        self.dataset_changed.emit()
+        return True
+
+    def remove_extra_voice_folder(self, folder: str) -> None:
+        norm_rm = TrainingConfig._norm_dir_key(folder)
+        self.config.extra_voice_dataset_dirs = [
+            d for d in self.config.extra_voice_dataset_dirs if TrainingConfig._norm_dir_key(d) != norm_rm
+        ]
+        self.config.disabled_voice_dataset_dirs = [
+            d for d in self.config.disabled_voice_dataset_dirs if TrainingConfig._norm_dir_key(d) != norm_rm
+        ]
+        self.refresh_voice_dataset()
+        self.dataset_changed.emit()
+
+    def set_voice_folder_enabled(self, folder: str, enabled: bool) -> None:
+        norm_key = TrainingConfig._norm_dir_key(folder)
+        remaining = [
+            d for d in self.config.disabled_voice_dataset_dirs if TrainingConfig._norm_dir_key(d) != norm_key
+        ]
+        if not enabled:
+            remaining.append(str(folder))
+        self.config.disabled_voice_dataset_dirs = remaining
+        self.refresh_voice_dataset()
+        self.dataset_changed.emit()
+
+    def _rebuild_voice_datasets_panel(self) -> None:
+        while self.voice_datasets_rows_layout.count():
+            child = self.voice_datasets_rows_layout.takeAt(0)
+            if child.widget():
+                w = child.widget()
+                w.setParent(None)
+                w.deleteLater()
+            elif child.layout():
+                sub = child.layout()
+                while sub.count():
+                    sc = sub.takeAt(0)
+                    if sc.widget():
+                        sw = sc.widget()
+                        sw.setParent(None)
+                        sw.deleteLater()
+        self._voice_folder_checkboxes.clear()
+
+        stats = list(self.voice_summary.folder_stats)
+        if not stats:
+            self.voice_datasets_badge.setText(
+                "Pick a primary voice folder above, or click '+ Add Dataset Folder…' to combine multiple voice datasets."
+            )
+            return
+
+        enabled_cnt = sum(1 for fs in stats if fs.enabled and fs.exists)
+        total_cnt = len(stats)
+        if total_cnt == 1:
+            self.voice_datasets_badge.setText(
+                f"{enabled_cnt} of 1 folder active — add another folder anytime to combine datasets"
+            )
+        else:
+            self.voice_datasets_badge.setText(
+                f"{enabled_cnt} of {total_cnt} folders combined for this run"
+            )
+
+        for fs in stats:
+            row_w = QWidget()
+            row_w.setStyleSheet("background: transparent;")
+            row_l = QHBoxLayout(row_w)
+            row_l.setContentsMargins(2, 1, 2, 1)
+            row_l.setSpacing(8)
+
+            role_tag = "Primary" if fs.is_primary else "Extra"
+            cb = QCheckBox(f"{fs.label}  [{role_tag}]")
+            cb.setChecked(fs.enabled)
+            cb.setToolTip(str(fs.folder))
+            cb.setStyleSheet(
+                "font-size: 12px; font-weight: 600; color: #E2E8F0;"
+                if fs.enabled
+                else "font-size: 12px; color: #64748B;"
+            )
+            folder_str = str(fs.folder)
+            cb.toggled.connect(lambda checked=False, f=folder_str: self.set_voice_folder_enabled(f, checked))
+            self._voice_folder_checkboxes[folder_str] = cb
+            row_l.addWidget(cb)
+
+            if not fs.exists:
+                meta_txt = "⚠ Folder not found"
+                meta_col = "#FCA5A5"
+            elif not fs.enabled:
+                meta_txt = f"Unchecked ({fs.total_clips} clips • {fs.total_minutes:.1f} min skipped)"
+                meta_col = "#64748B"
+            else:
+                meta_txt = f"{fs.active_clips}/{fs.total_clips} active clips • {fs.active_minutes:.1f} min"
+                meta_col = "#6EE7B7" if fs.active_clips > 0 else "#FDE68A"
+
+            meta_lbl = QLabel(meta_txt)
+            meta_lbl.setStyleSheet(f"font-size: 11px; color: {meta_col}; background: transparent;")
+            row_l.addWidget(meta_lbl)
+            row_l.addStretch()
+
+            if not fs.is_primary:
+                rm_btn = QPushButton("Remove")
+                rm_btn.setObjectName("SecondaryButton")
+                rm_btn.setFixedHeight(24)
+                rm_btn.setToolTip(f"Remove '{fs.label}' from this run (does not delete any files on disk).")
+                rm_btn.clicked.connect(lambda _c=False, f=folder_str: self.remove_extra_voice_folder(f))
+                row_l.addWidget(rm_btn)
+
+            self.voice_datasets_rows_layout.addWidget(row_w)
 
     def _sync_voice_filter_controls(self) -> None:
         """Sync Step 2 filter dropdowns & category menu from TrainingConfig + scanned categories."""
@@ -1058,13 +1223,20 @@ class DatasetPage(QWidget):
     def _on_voice_item_checked(self, item: QListWidgetItem) -> None:
         if self._syncing_voice_list:
             return
-        fname = item.data(Qt.ItemDataRole.UserRole)
-        if not fname:
+        clip_key = item.data(Qt.ItemDataRole.UserRole)
+        if not clip_key:
             return
         checked = item.checkState() == Qt.CheckState.Checked
-        excl = [f for f in self.config.voice_excluded_clips if f.lower() != str(fname).lower()]
+        key_str = str(clip_key).replace("\\", "/")
+        bare_name = Path(key_str).name.lower()
+        excl = [
+            f
+            for f in self.config.voice_excluded_clips
+            if str(f).replace("\\", "/").lower() != key_str.lower()
+            and not ("/" not in str(f).replace("\\", "/") and str(f).lower() == bare_name and len(self.voice_summary.folder_stats) <= 1)
+        ]
         if not checked:
-            excl.append(str(fname))
+            excl.append(key_str)
         self.config.voice_excluded_clips = sorted(set(excl))
         row = self.voice_list.currentRow()
         self.refresh_voice_dataset(preserve_row=row)
@@ -1080,36 +1252,45 @@ class DatasetPage(QWidget):
             min_sample_rate=self.config.voice_min_sample_rate,
             excluded_categories=self.config.voice_excluded_categories,
             excluded_clips=self.config.voice_excluded_clips,
+            extra_folders=self.config.extra_voice_dataset_dirs,
+            disabled_folders=self.config.disabled_voice_dataset_dirs,
         )
+        self._rebuild_voice_datasets_panel()
         self._sync_voice_filter_controls()
 
+        multi_folder = len(self.voice_summary.folder_stats) > 1
         self._syncing_voice_list = True
         try:
             self.voice_list.clear()
             self._current_voice_clip = None
             active_sec = self.voice_summary.active_duration_sec
+            folder_suffix = f" ({self.voice_summary.enabled_folder_count} folders)" if self.voice_summary.enabled_folder_count > 1 else ""
             self.voice_count_label.setText(
-                f"Audio Clips ({self.voice_summary.active_clip_count}/{self.voice_summary.clip_count} active) "
+                f"Audio Clips ({self.voice_summary.active_clip_count}/{self.voice_summary.clip_count} active{folder_suffix}) "
                 f"— {self.voice_summary.active_transcribed_count} transcribed • {active_sec:.1f}s"
             )
 
-            manual_excl_set = {f.lower() for f in self.config.voice_excluded_clips}
+            excl_qual = {str(f).replace("\\", "/").lower() for f in self.config.voice_excluded_clips if "/" in str(f).replace("\\", "/")}
+            excl_bare = {str(f).lower() for f in self.config.voice_excluded_clips if "/" not in str(f).replace("\\", "/")}
             for clip in self.voice_summary.items:
                 dot = "✓" if clip.has_transcript else "○"
                 sr_txt = f"{clip.sample_rate / 1000.0:.1f} kHz" if clip.sample_rate else "unknown Hz"
                 dur_txt = f"{clip.duration_sec:.1f}s" if clip.duration_sec else "?"
+                src_part = f"[{clip.source_label}] " if (multi_folder and clip.source_label) else ""
                 cat_part = f" • {clip.category_label}" if clip.category_label else ""
                 if clip.included:
-                    row_txt = f"{dot}  {clip.filename}\n     {dur_txt} • {sr_txt}{cat_part}"
+                    row_txt = f"{dot}  {src_part}{clip.filename}\n     {dur_txt} • {sr_txt}{cat_part}"
                 else:
                     reason_str = ", ".join(clip.exclude_reasons)
-                    row_txt = f"⊘  {clip.filename}  [Excluded: {reason_str}]\n     {dur_txt} • {sr_txt}{cat_part}"
+                    row_txt = f"⊘  {src_part}{clip.filename}  [Excluded: {reason_str}]\n     {dur_txt} • {sr_txt}{cat_part}"
 
                 li = QListWidgetItem(row_txt)
                 li.setFlags(li.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                li.setData(Qt.ItemDataRole.UserRole, clip.filename)
+                store_key = clip.clip_key if multi_folder else clip.filename
+                li.setData(Qt.ItemDataRole.UserRole, store_key)
+                is_man_excl = clip.clip_key.lower() in excl_qual or clip.filename.lower() in excl_bare
                 li.setCheckState(
-                    Qt.CheckState.Unchecked if clip.filename.lower() in manual_excl_set else Qt.CheckState.Checked
+                    Qt.CheckState.Unchecked if is_man_excl else Qt.CheckState.Checked
                 )
                 if not clip.included:
                     li.setForeground(QColor("#64748B"))
@@ -1150,11 +1331,12 @@ class DatasetPage(QWidget):
         status_tag = "" if clip.included else f"  [Excluded: {', '.join(clip.exclude_reasons)}]"
         self.voice_clip_title.setText(f"{clip.filename}{status_tag}")
         ch_lbl = "Mono" if clip.channels == 1 else f"{clip.channels}ch" if clip.channels else "?"
+        src_txt = f"  •  Folder: {clip.source_label}" if (len(self.voice_summary.folder_stats) > 1 and clip.source_label) else ""
         cat_txt = f"  •  Category: {clip.category_label}" if clip.category_label else ""
         tag_txt = f"  •  Tags: {', '.join(clip.inline_tags)}" if clip.inline_tags else ""
         self.voice_clip_meta.setText(
             f"Duration: {clip.duration_sec:.2f}s  •  Sample Rate: {clip.sample_rate or '?'} Hz  •  {ch_lbl}  •  "
-            f"{clip.file_size_bytes / 1024.0:.0f} KB{cat_txt}{tag_txt}"
+            f"{clip.file_size_bytes / 1024.0:.0f} KB{src_txt}{cat_txt}{tag_txt}"
         )
         self.voice_transcript_edit.setEnabled(True)
         self.save_voice_btn.setEnabled(True)
